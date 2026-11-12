@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/aivpn-common",
+    "crates/aivpn-desktop-policy",
     "crates/aivpn-client",
     "crates/aivpn-server",
     "crates/aivpn-android-core",

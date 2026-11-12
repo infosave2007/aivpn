@@ -1,0 +1,259 @@
+//! Локальная политика маршрутизации. Данные процессов поставляет системный backend.
+//! Пакет не открывает сокеты, не меняет маршруты и не добавляет метаданные в VPN.
+
+mod matcher;
+mod network;
+mod registry;
+mod validate;
+
+pub use registry::{PolicyRegistry, PreparedPolicy, RegistryError};
+
+use network::Network;
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+use thiserror::Error;
+
+const MAX_DOCUMENT_BYTES: usize = 128 * 1024;
+const MAX_RULES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Platform {
+    Linux,
+    Windows,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Owner {
+    LinuxUser { uid: u32 },
+    WindowsUser { sid: String },
+    Machine,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "route", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    System,
+    Block,
+    Vpn { profile: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Selector {
+    Any,
+    Executable { path: String },
+    WindowsPackage { sid: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DnsPolicy {
+    SharedVpn {
+        profile: String,
+        acknowledge_outage: bool,
+    },
+}
+
+impl DnsPolicy {
+    pub fn profile(&self) -> &str {
+        match self {
+            Self::SharedVpn { profile, .. } => profile,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleDocument {
+    pub id: String,
+    pub application: Selector,
+    pub destination: Option<String>,
+    #[serde(default = "inherit_by_default")]
+    pub inherit_children: bool,
+    pub action: Action,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyDocument {
+    pub version: u32,
+    pub id: String,
+    pub generation: u64,
+    pub platform: Platform,
+    pub owner: Owner,
+    pub default_action: Action,
+    pub dns: DnsPolicy,
+    pub rules: Vec<RuleDocument>,
+}
+
+/// Полномочия берутся из учетных данных IPC, а не из JSON клиента.
+#[derive(Debug, Clone)]
+pub struct Authority {
+    pub user: Owner,
+    pub machine_admin: bool,
+}
+
+/// Идентичность поставляет backend после проверки исполняемого файла средствами ОС.
+/// Пути документа и процесса должны быть приведены им к одному системному виду.
+#[derive(Debug, Clone)]
+pub struct ProcessIdentity {
+    pub owner: Owner,
+    pub canonical_executable: String,
+    pub package_sid: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionReason {
+    MatchedRule,
+    Default,
+    OutsideOwner,
+    VpnUnavailable,
+    UnresolvedIdentity,
+    UnresolvedAncestry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    pub policy_id: String,
+    pub generation: u64,
+    pub rule_id: Option<String>,
+    pub requested: Action,
+    pub effective: Action,
+    pub reason: DecisionReason,
+    pub inherited_depth: Option<u8>,
+}
+
+#[derive(Debug, Error)]
+pub enum PolicyError {
+    #[error("Некорректная политика: {0}")]
+    Invalid(&'static str),
+    #[error("Некорректный JSON политики: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone)]
+pub struct Policy {
+    document: PolicyDocument,
+    networks: Vec<Option<Network>>,
+}
+
+impl Policy {
+    pub fn from_json(text: &str, authority: &Authority) -> Result<Self, PolicyError> {
+        if text.len() > MAX_DOCUMENT_BYTES {
+            return Err(PolicyError::Invalid("превышен размер документа"));
+        }
+        Self::validate(serde_json::from_str(text)?, authority)
+    }
+
+    pub fn validate(document: PolicyDocument, authority: &Authority) -> Result<Self, PolicyError> {
+        validate::document(&document, authority)?;
+        let networks = document
+            .rules
+            .iter()
+            .map(|rule| rule.destination.as_deref().map(Network::parse).transpose())
+            .collect::<Result<Vec<_>, _>>()?;
+        if serde_json::to_vec(&document)?.len() > MAX_DOCUMENT_BYTES {
+            return Err(PolicyError::Invalid("превышен размер документа"));
+        }
+        Ok(Self { document, networks })
+    }
+
+    pub fn document(&self) -> &PolicyDocument {
+        &self.document
+    }
+
+    /// Рассчитывает путь нового соединения. Решения уже открытых потоков хранит backend.
+    /// Готовность VPN проверяется для конкретного адреса, включая его семейство.
+    pub fn decide(
+        &self,
+        process: &ProcessIdentity,
+        destination: IpAddr,
+        vpn_available: impl Fn(&str, IpAddr) -> bool,
+    ) -> Decision {
+        self.decide_with_ancestors(process, &[], destination, vpn_available)
+    }
+
+    /// Предки перечисляются от ближайшего родителя. Смена владельца прерывает наследование.
+    pub fn decide_with_ancestors(
+        &self,
+        process: &ProcessIdentity,
+        ancestors: &[ProcessIdentity],
+        destination: IpAddr,
+        vpn_available: impl Fn(&str, IpAddr) -> bool,
+    ) -> Decision {
+        let destination = network::canonical_ip(destination);
+        let vpn_available = |profile: &str| vpn_available(profile, destination);
+        if self.document.owner != Owner::Machine && self.document.owner != process.owner {
+            return self.decision(
+                None,
+                &Action::System,
+                DecisionReason::OutsideOwner,
+                &vpn_available,
+            );
+        }
+        if ancestors.len() > 32 {
+            return self.decision(
+                None,
+                &Action::Block,
+                DecisionReason::UnresolvedAncestry,
+                &vpn_available,
+            );
+        }
+        if matcher::unresolved_identity(self, process, destination) {
+            return self.decision(
+                None,
+                &Action::Block,
+                DecisionReason::UnresolvedIdentity,
+                &vpn_available,
+            );
+        }
+        if let Some((index, depth)) = matcher::select(self, process, ancestors, destination) {
+            let rule = &self.document.rules[index];
+            let mut decision = self.decision(
+                Some(&rule.id),
+                &rule.action,
+                DecisionReason::MatchedRule,
+                &vpn_available,
+            );
+            decision.inherited_depth = (depth > 0).then_some(depth as u8);
+            return decision;
+        }
+        self.decision(
+            None,
+            &self.document.default_action,
+            DecisionReason::Default,
+            &vpn_available,
+        )
+    }
+
+    fn decision(
+        &self,
+        rule_id: Option<&String>,
+        requested: &Action,
+        mut reason: DecisionReason,
+        available: &impl Fn(&str) -> bool,
+    ) -> Decision {
+        let effective = match requested {
+            Action::Vpn { profile } if !available(profile) => {
+                reason = DecisionReason::VpnUnavailable;
+                Action::Block
+            }
+            action => action.clone(),
+        };
+        Decision {
+            policy_id: self.document.id.clone(),
+            generation: self.document.generation,
+            rule_id: rule_id.cloned(),
+            requested: requested.clone(),
+            effective,
+            reason,
+            inherited_depth: None,
+        }
+    }
+}
+
+fn inherit_by_default() -> bool {
+    true
+}
