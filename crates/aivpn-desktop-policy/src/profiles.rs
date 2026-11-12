@@ -1,0 +1,315 @@
+use crate::{network, validate, Action, Authority, Owner, Platform, Policy, PolicyError};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroU64;
+use std::sync::Arc;
+use thiserror::Error;
+
+const MAX_PROFILES: usize = 256;
+const MAX_GRANTS: usize = 128;
+
+#[derive(Debug, Error)]
+pub enum ProfileError {
+    #[error(transparent)]
+    Policy(#[from] PolicyError),
+    #[error("Профиль не найден")]
+    NotFound,
+    #[error("Профиль недоступен владельцу политики")]
+    AccessDenied,
+    #[error("Достигнут предел профилей или полномочий")]
+    Capacity,
+    #[error("Список доступа содержит повторы или самого владельца")]
+    DuplicateGrant,
+    #[error("Состояние относится к завершенному сеансу профиля")]
+    StaleLease,
+    #[error("Исчерпан счетчик поколений")]
+    GenerationExhausted,
+    #[error("Некорректное назначение адресов или интерфейса VPN")]
+    InvalidAssignment,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfileAssignment {
+    pub interface_id: u64,
+    pub ipv4: Ipv4Addr,
+    pub ipv6: Option<Ipv6Addr>,
+}
+
+impl ProfileAssignment {
+    fn valid(&self) -> bool {
+        let ipv4 = self.ipv4.octets();
+        self.interface_id != 0
+            && ipv4[0] != 0
+            && ipv4[0] != 127
+            && ipv4[0] < 224
+            && self.ipv6.is_none_or(|address| {
+                !address.is_unspecified()
+                    && !address.is_multicast()
+                    && !address.is_loopback()
+                    && address.to_ipv4_mapped().is_none()
+            })
+    }
+}
+
+#[derive(Debug)]
+struct SessionIdentity;
+
+#[derive(Debug)]
+struct PreparationIdentity;
+
+/// Право обновлять готовность выдает служба конкретному сеансу. Из IPC оно не читается.
+#[derive(Debug, Clone)]
+pub struct ProfileLease {
+    profile: String,
+    identity: Arc<SessionIdentity>,
+}
+
+/// Назначение подготавливается до изменения ОС и становится готовым только после проверки backend.
+#[derive(Debug)]
+pub struct PreparedAssignment {
+    lease: ProfileLease,
+    identity: Arc<PreparationIdentity>,
+    previous_generation: u64,
+    generation: u64,
+    assignment: ProfileAssignment,
+}
+
+impl PreparedAssignment {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn assignment(&self) -> ProfileAssignment {
+        self.assignment
+    }
+}
+
+#[derive(Debug)]
+struct Record {
+    owner: Owner,
+    consumers: HashSet<Owner>,
+    session: Option<Session>,
+    assignment_generation: u64,
+    assignment: Option<ProfileAssignment>,
+}
+
+#[derive(Debug)]
+struct Session {
+    identity: Arc<SessionIdentity>,
+    preparation: Option<Arc<PreparationIdentity>>,
+    ready: bool,
+}
+
+/// Идентификаторы относятся ко всей службе, а не к именам профилей отдельных пользователей.
+/// Namespace создает доверенный backend из свежих случайных 128 бит для нового каталога.
+#[derive(Debug)]
+pub struct ProfileCatalog {
+    platform: Platform,
+    namespace: u128,
+    next_id: NonZeroU64,
+    records: HashMap<String, Record>,
+}
+
+impl ProfileCatalog {
+    pub fn new(platform: Platform, namespace: [u8; 16]) -> Self {
+        Self {
+            platform,
+            namespace: u128::from_be_bytes(namespace),
+            next_id: NonZeroU64::MIN,
+            records: HashMap::new(),
+        }
+    }
+
+    pub fn register(
+        &mut self,
+        authority: &Authority,
+        owner: Owner,
+        consumers: Vec<Owner>,
+    ) -> Result<String, ProfileError> {
+        validate::owner(&owner, self.platform)?;
+        validate::authorize(&owner, authority)?;
+        let consumers = self.validate_grants(&owner, consumers, authority)?;
+        if self.records.len() >= MAX_PROFILES {
+            return Err(ProfileError::Capacity);
+        }
+        let next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or(ProfileError::GenerationExhausted)?;
+        let id = format!("p{:032x}-{:016x}", self.namespace, self.next_id.get());
+        self.records.insert(
+            id.clone(),
+            Record {
+                owner,
+                consumers,
+                session: None,
+                assignment_generation: 0,
+                assignment: None,
+            },
+        );
+        self.next_id = next_id;
+        Ok(id)
+    }
+
+    fn validate_grants(
+        &self,
+        owner: &Owner,
+        consumers: Vec<Owner>,
+        authority: &Authority,
+    ) -> Result<HashSet<Owner>, ProfileError> {
+        if consumers.len() > MAX_GRANTS {
+            return Err(ProfileError::Capacity);
+        }
+        if !consumers.is_empty() && !authority.machine_admin {
+            return Err(ProfileError::AccessDenied);
+        }
+        let mut grants = HashSet::new();
+        for consumer in consumers {
+            validate::owner(&consumer, self.platform)?;
+            if &consumer == owner || !grants.insert(consumer) {
+                return Err(ProfileError::DuplicateGrant);
+            }
+        }
+        Ok(grants)
+    }
+
+    pub fn authorize_policy(
+        &self,
+        policy: &Policy,
+        authority: &Authority,
+    ) -> Result<(), ProfileError> {
+        let doc = policy.document();
+        if doc.platform != self.platform {
+            return Err(ProfileError::AccessDenied);
+        }
+        validate::authorize(&doc.owner, authority)?;
+        self.authorize_consumer(doc.dns.profile(), &doc.owner)?;
+        for action in
+            std::iter::once(&doc.default_action).chain(doc.rules.iter().map(|rule| &rule.action))
+        {
+            if let Action::Vpn { profile } = action {
+                self.authorize_consumer(profile, &doc.owner)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn authorize_consumer(&self, profile: &str, owner: &Owner) -> Result<(), ProfileError> {
+        let record = self.records.get(profile).ok_or(ProfileError::NotFound)?;
+        if &record.owner != owner && !record.consumers.contains(owner) {
+            return Err(ProfileError::AccessDenied);
+        }
+        Ok(())
+    }
+
+    pub fn begin_session(
+        &mut self,
+        profile: &str,
+        authority: &Authority,
+    ) -> Result<ProfileLease, ProfileError> {
+        let record = self
+            .records
+            .get_mut(profile)
+            .ok_or(ProfileError::NotFound)?;
+        validate::authorize(&record.owner, authority)?;
+        let identity = Arc::new(SessionIdentity);
+        record.session = Some(Session {
+            identity: identity.clone(),
+            preparation: None,
+            ready: false,
+        });
+        Ok(ProfileLease {
+            profile: profile.to_owned(),
+            identity,
+        })
+    }
+
+    fn leased_record(&mut self, lease: &ProfileLease) -> Result<&mut Record, ProfileError> {
+        let record = self
+            .records
+            .get_mut(&lease.profile)
+            .ok_or(ProfileError::NotFound)?;
+        if !record
+            .session
+            .as_ref()
+            .is_some_and(|session| Arc::ptr_eq(&session.identity, &lease.identity))
+        {
+            return Err(ProfileError::StaleLease);
+        }
+        Ok(record)
+    }
+
+    /// Подготовка закрывает готовность. Backend устанавливает guard и новое назначение,
+    /// затем проверяет их и вызывает commit_ready с тем же объектом подготовки.
+    pub fn prepare_assignment(
+        &mut self,
+        lease: &ProfileLease,
+        assignment: ProfileAssignment,
+    ) -> Result<PreparedAssignment, ProfileError> {
+        let record = self.leased_record(lease)?;
+        let session = record.session.as_mut().ok_or(ProfileError::StaleLease)?;
+        session.ready = false;
+        session.preparation = None;
+        if !assignment.valid() {
+            return Err(ProfileError::InvalidAssignment);
+        }
+        let generation = if record.assignment == Some(assignment) {
+            record.assignment_generation
+        } else {
+            record
+                .assignment_generation
+                .checked_add(1)
+                .ok_or(ProfileError::GenerationExhausted)?
+        };
+        let identity = Arc::new(PreparationIdentity);
+        session.preparation = Some(identity.clone());
+        Ok(PreparedAssignment {
+            lease: lease.clone(),
+            identity,
+            previous_generation: record.assignment_generation,
+            generation,
+            assignment,
+        })
+    }
+
+    pub fn commit_ready(&mut self, prepared: PreparedAssignment) -> Result<(), ProfileError> {
+        let record = self.leased_record(&prepared.lease)?;
+        let session = record.session.as_mut().ok_or(ProfileError::StaleLease)?;
+        if !session
+            .preparation
+            .as_ref()
+            .is_some_and(|identity| Arc::ptr_eq(identity, &prepared.identity))
+            || record.assignment_generation != prepared.previous_generation
+        {
+            return Err(ProfileError::StaleLease);
+        }
+        record.assignment_generation = prepared.generation;
+        record.assignment = Some(prepared.assignment);
+        session.preparation = None;
+        session.ready = true;
+        Ok(())
+    }
+
+    pub fn disconnect(&mut self, lease: &ProfileLease) -> Result<(), ProfileError> {
+        let record = self.leased_record(lease)?;
+        record.session = None;
+        Ok(())
+    }
+
+    pub fn available(&self, profile: &str, destination: IpAddr) -> bool {
+        let Some(record) = self.records.get(profile) else {
+            return false;
+        };
+        record.session.as_ref().is_some_and(|session| session.ready)
+            && record.assignment.is_some_and(|assignment| {
+                network::canonical_ip(destination).is_ipv4() || assignment.ipv6.is_some()
+            })
+    }
+
+    /// Вызывается после запрета передачи и очистки ресурсов профиля в backend.
+    pub fn remove(&mut self, profile: &str, authority: &Authority) -> Result<(), ProfileError> {
+        let record = self.records.get(profile).ok_or(ProfileError::NotFound)?;
+        validate::authorize(&record.owner, authority)?;
+        self.records.remove(profile);
+        Ok(())
+    }
+}

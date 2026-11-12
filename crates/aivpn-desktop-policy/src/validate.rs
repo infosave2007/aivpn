@@ -32,7 +32,7 @@ fn rules(rules: &[RuleDocument], platform: Platform) -> Result<(), PolicyError> 
     Ok(())
 }
 
-fn authorize(owner: &Owner, authority: &Authority) -> Result<(), PolicyError> {
+pub(crate) fn authorize(owner: &Owner, authority: &Authority) -> Result<(), PolicyError> {
     if owner == &Owner::Machine {
         if !authority.machine_admin {
             return Err(PolicyError::Invalid(
@@ -47,7 +47,7 @@ fn authorize(owner: &Owner, authority: &Authority) -> Result<(), PolicyError> {
     Ok(())
 }
 
-fn owner(owner: &Owner, platform: Platform) -> Result<(), PolicyError> {
+pub(crate) fn owner(owner: &Owner, platform: Platform) -> Result<(), PolicyError> {
     match (owner, platform) {
         (Owner::LinuxUser { .. }, Platform::Linux) | (Owner::Machine, _) => Ok(()),
         (Owner::WindowsUser { sid }, Platform::Windows) if valid_sid(sid) => Ok(()),

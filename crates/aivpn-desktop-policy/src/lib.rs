@@ -3,9 +3,13 @@
 
 mod matcher;
 mod network;
+mod profiles;
 mod registry;
 mod validate;
 
+pub use profiles::{
+    PreparedAssignment, ProfileAssignment, ProfileCatalog, ProfileError, ProfileLease,
+};
 pub use registry::{PolicyRegistry, PreparedPolicy, RegistryError};
 
 use network::Network;
