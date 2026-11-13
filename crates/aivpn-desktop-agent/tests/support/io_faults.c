@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -49,7 +51,21 @@ int getsockopt(int fd,int level,int option,void *value,socklen_t *length)
 {
     int (*real_getsockopt)(int,int,int,void*,socklen_t*)=dlsym(RTLD_NEXT,"getsockopt");
     if(level==SOL_SOCKET && option==SO_PEERCRED && mode("peer_denied")) {errno=EACCES;return -1;}
+    if(level==SOL_SOCKET && option==AIVPN_SO_PEERPIDFD) {
+        if(mode("pidfd_denied")) {errno=EACCES;return -1;}
+        if(mode("pidfd_unsupported")) {errno=ENOPROTOOPT;return -1;}
+    }
     int result=real_getsockopt(fd,level,option,value,length);
+    if(!result && level==SOL_SOCKET && option==AIVPN_SO_PEERPIDFD && *length==sizeof(int)) {
+        int descriptor=*(int*)value;
+        if(mode("pidfd_short"))*length=sizeof(int)-1;
+        if(mode("pidfd_negative")) {close(descriptor);*(int*)value=-2;}
+        if(mode("pidfd_no_cloexec"))fcntl(descriptor,F_SETFD,0);
+        if(mode("pidfd_zero")) {
+            if(descriptor) {if(dup3(descriptor,0,O_CLOEXEC)<0) {close(descriptor);return -1;}close(descriptor);}
+            *(int*)value=0;
+        }
+    }
     if(!result && level==SOL_SOCKET && option==SO_PEERCRED && *length>=sizeof(struct ucred)) {
         struct ucred *credentials=value;
         if(mode("peer_zero"))credentials->pid=0;
@@ -58,4 +74,16 @@ int getsockopt(int fd,int level,int option,void *value,socklen_t *length)
         if(mode("peer_short"))*length=sizeof(struct ucred)-1;
     }
     return result;
+}
+
+int poll(struct pollfd *fds,nfds_t count,int timeout)
+{
+    int (*real)(struct pollfd*,nfds_t,int)=dlsym(RTLD_NEXT,"poll");
+    if(count==1 && fds[0].events==POLLIN && timeout==0) {
+        if(mode("pidfd_poll_error")) {errno=EINTR;return -1;}
+        if(mode("pidfd_poll_invalid")) {fds[0].revents=POLLNVAL;return 1;}
+        if(mode("pidfd_poll_unknown")) {fds[0].revents=0;return 1;}
+        if(mode("pidfd_poll_hup")) {fds[0].revents=POLLHUP;return 1;}
+    }
+    return real(fds,count,timeout);
 }

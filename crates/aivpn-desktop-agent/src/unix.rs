@@ -7,6 +7,9 @@ use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+mod process;
+pub use process::PeerProcess;
+
 const MARKER: u8 = 0xa1;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 

@@ -409,6 +409,7 @@ fn fault_library() -> FaultLibrary {
     .unwrap();
     let output = std::process::Command::new("cc")
         .args(["-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(format!("-DAIVPN_SO_PEERPIDFD={}", libc::SO_PEERPIDFD))
         .arg(library.0.join("faults.c"))
         .args(["-ldl", "-o"])
         .arg(library.0.join("faults.so"))
@@ -426,6 +427,12 @@ fn fault_library() -> FaultLibrary {
 fn native_syscall_faults_preserve_framing_and_identity_checks() {
     let _guard = SERIAL.lock().unwrap();
     let library = fault_library();
+    let (probe, _other) = pair();
+    let pidfd_supported = match probe.peer_process() {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => false,
+        Err(error) => panic!("{error}"),
+    };
     for mode in [
         "send_interrupted_forever",
         "start_interrupted_forever",
@@ -449,7 +456,23 @@ fn native_syscall_faults_preserve_framing_and_identity_checks() {
         "peer_one",
         "peer_negative",
         "peer_short",
+        "pidfd_denied",
+        "pidfd_unsupported",
+        "pidfd_short",
+        "pidfd_negative",
+        "pidfd_no_cloexec",
+        "pidfd_zero",
+        "pidfd_poll_error",
+        "pidfd_poll_invalid",
+        "pidfd_poll_unknown",
+        "pidfd_poll_hup",
     ] {
+        if !pidfd_supported
+            && mode.starts_with("pidfd_")
+            && !matches!(mode, "pidfd_denied" | "pidfd_unsupported")
+        {
+            continue;
+        }
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
@@ -478,6 +501,38 @@ fn native_syscall_faults_preserve_framing_and_identity_checks() {
 fn fault_probe_child() {
     let mode = std::env::var("AIVPN_AGENT_IO_FAULT").unwrap();
     let (mut a, mut b) = pair();
+    if mode.starts_with("pidfd_") {
+        let before = descriptor_count();
+        let saved_stdin = (mode == "pidfd_zero").then(|| {
+            let fd = unsafe { libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 3) };
+            assert!(fd >= 0);
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        });
+        match mode.as_str() {
+            "pidfd_zero" => {
+                let peer = a.peer_process().unwrap();
+                assert_eq!(peer.as_fd().as_raw_fd(), 0);
+                assert!(peer.is_alive().unwrap());
+            }
+            "pidfd_poll_hup" => assert!(!a.peer_process().unwrap().is_alive().unwrap()),
+            mode if mode.starts_with("pidfd_poll_") => {
+                assert!(a.peer_process().unwrap().is_alive().is_err())
+            }
+            "pidfd_unsupported" => assert_eq!(
+                a.peer_process().unwrap_err().kind(),
+                std::io::ErrorKind::Unsupported
+            ),
+            _ => assert_eq!(
+                a.peer_process().unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            ),
+        }
+        if let Some(input) = saved_stdin {
+            assert_eq!(unsafe { libc::dup2(input.as_raw_fd(), 0) }, 0);
+        }
+        assert_eq!(descriptor_count(), before);
+        return;
+    }
     if mode.ends_with("forever") || mode.ends_with("late") {
         a.limit_frame_timeout(Duration::from_millis(50)).unwrap();
         b.limit_frame_timeout(Duration::from_millis(50)).unwrap();
