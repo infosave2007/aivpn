@@ -11,6 +11,7 @@ mod validate;
 pub use compiler::{CompileError, KernelBindings, KernelPolicy};
 pub use profiles::{
     PreparedAssignment, ProfileAssignment, ProfileCatalog, ProfileError, ProfileLease,
+    ProfileStatus,
 };
 pub use registry::{PolicyRegistry, PreparedPolicy, PreparedRemoval, RegistryError};
 
@@ -34,13 +35,13 @@ pub enum Platform {
 pub enum Owner {
     LinuxUser { uid: u32 },
     WindowsUser { sid: String },
-    Machine,
+    Machine {},
 }
 
 impl Owner {
     pub(crate) fn sort_key(&self) -> String {
         match self {
-            Self::Machine => "0".into(),
+            Self::Machine {} => "0".into(),
             Self::LinuxUser { uid } => format!("1{uid:010}"),
             Self::WindowsUser { sid } => format!("2{sid}"),
         }
@@ -50,15 +51,15 @@ impl Owner {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "route", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
-    System,
-    Block,
+    System {},
+    Block {},
     Vpn { profile: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Selector {
-    Any,
+    Any {},
     Executable { path: String },
     WindowsPackage { sid: String },
 }
@@ -211,18 +212,18 @@ impl Policy {
                 &vpn_available,
             )
         };
-        if self.document.owner != Owner::Machine && self.document.owner != process.owner {
-            return decide(None, &Action::System, DecisionReason::OutsideOwner);
+        if self.document.owner != (Owner::Machine {}) && self.document.owner != process.owner {
+            return decide(None, &Action::System {}, DecisionReason::OutsideOwner);
         }
         if ancestors.len() > 32 {
-            return decide(None, &Action::Block, DecisionReason::UnresolvedAncestry);
+            return decide(None, &Action::Block {}, DecisionReason::UnresolvedAncestry);
         }
         if matcher::unresolved_identity(self, process, destination) {
-            return decide(None, &Action::Block, DecisionReason::UnresolvedIdentity);
+            return decide(None, &Action::Block {}, DecisionReason::UnresolvedIdentity);
         }
         let selection = match matcher::select(self, process, ancestors, destination) {
             Ok(selection) => selection,
-            Err(()) => return decide(None, &Action::Block, DecisionReason::UnresolvedAncestry),
+            Err(()) => return decide(None, &Action::Block {}, DecisionReason::UnresolvedAncestry),
         };
         if let Some((index, depth)) = selection {
             let rule = &self.document.rules[index];
@@ -244,11 +245,11 @@ impl Policy {
         let effective = match requested {
             Action::Vpn { .. } if local => {
                 reason = DecisionReason::LocalDestination;
-                Action::System
+                Action::System {}
             }
             Action::Vpn { profile } if !available(profile) => {
                 reason = DecisionReason::VpnUnavailable;
-                Action::Block
+                Action::Block {}
             }
             action => action.clone(),
         };

@@ -9,7 +9,7 @@ fn network_matches(policy: &Policy, index: usize, destination: IpAddr) -> bool {
 
 fn application_matches(selector: &Selector, process: &ProcessIdentity) -> bool {
     match selector {
-        Selector::Any => false,
+        Selector::Any {} => false,
         Selector::Executable { path } => path == &process.canonical_executable,
         Selector::WindowsPackage { sid } => process.package_sid.as_ref() == Some(sid),
     }
@@ -29,7 +29,7 @@ pub(crate) fn unresolved_identity(
         .iter()
         .enumerate()
         .any(|(index, rule)| {
-            rule.application != Selector::Any && network_matches(policy, index, destination)
+            rule.application != Selector::Any {} && network_matches(policy, index, destination)
         })
 }
 
@@ -67,7 +67,7 @@ fn nearest_origin<'a>(
         .enumerate()
         .any(|(index, rule)| {
             rule.inherit_children
-                && rule.application != Selector::Any
+                && rule.application != Selector::Any {}
                 && network_matches(policy, index, destination)
         });
     for (index, origin) in ancestors
@@ -107,7 +107,7 @@ pub(crate) fn select(
                 return None;
             }
             match (&rule.application, origin) {
-                (Selector::Any, _) => Some((index, 0)),
+                (Selector::Any {}, _) => Some((index, 0)),
                 (_, Some((depth, origin)))
                     if (depth == 0 || rule.inherit_children)
                         && application_matches(&rule.application, origin) =>

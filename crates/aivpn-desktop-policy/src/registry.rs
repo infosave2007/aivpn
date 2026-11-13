@@ -101,6 +101,10 @@ impl PolicyRegistry {
         self.policies.get(owner).cloned()
     }
 
+    pub fn policies(&self) -> impl Iterator<Item = &Policy> {
+        self.policies.values().map(AsRef::as_ref)
+    }
+
     pub fn prepare(
         &self,
         document: PolicyDocument,
@@ -219,8 +223,11 @@ impl PolicyRegistry {
 
     fn check_owner_capacity(&self, owner: &Owner) -> Result<(), RegistryError> {
         let machine_conflict = match owner {
-            Owner::Machine => self.policies.keys().any(|owner| owner != &Owner::Machine),
-            _ => self.policies.contains_key(&Owner::Machine),
+            Owner::Machine {} => self
+                .policies
+                .keys()
+                .any(|owner| owner != &Owner::Machine {}),
+            _ => self.policies.contains_key(&Owner::Machine {}),
         };
         if machine_conflict {
             return Err(RegistryError::OwnerConflict);

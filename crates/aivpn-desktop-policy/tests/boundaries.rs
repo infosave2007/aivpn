@@ -7,7 +7,7 @@ fn document() -> PolicyDocument {
         generation: 1,
         platform: Platform::Linux,
         owner: Owner::LinuxUser { uid: 1000 },
-        default_action: Action::System,
+        default_action: Action::System {},
         dns: DnsPolicy::SharedVpn {
             profile: "personal".into(),
             acknowledge_outage: true,
@@ -30,7 +30,34 @@ fn rule(id: String, path: String) -> RuleDocument {
         application: Selector::Executable { path },
         destination: None,
         inherit_children: false,
-        action: Action::Block,
+        action: Action::Block {},
+    }
+}
+
+#[test]
+fn parameterless_variants_reject_hidden_owner_route_and_selector_fields() {
+    let authority = Authority {
+        user: Owner::LinuxUser { uid: 0 },
+        machine_admin: true,
+    };
+    let valid = serde_json::to_value(document()).unwrap();
+    let mut invalid = vec![];
+    let mut doc = valid.clone();
+    doc["owner"] = serde_json::json!({"kind":"machine","uid":1000});
+    invalid.push(doc);
+    for route in ["system", "block"] {
+        let mut doc = valid.clone();
+        doc["default_action"] = serde_json::json!({"route":route,"profile":"hidden"});
+        invalid.push(doc);
+    }
+    let mut doc = valid;
+    doc["rules"] = serde_json::json!([{"id":"all","application":{"kind":"any","path":"/usr/bin/hidden"},"destination":null,"action":{"route":"system"}}]);
+    invalid.push(doc);
+    for doc in invalid {
+        assert!(
+            Policy::from_json(&doc.to_string(), &authority).is_err(),
+            "{doc}"
+        );
     }
 }
 
@@ -132,7 +159,7 @@ fn rules_without_inheritance_apply_to_the_executable_itself() {
     };
     let policy = validate(doc).unwrap();
     let decision = policy.decide(&process, "203.0.113.1".parse().unwrap(), |_, _| true);
-    assert_eq!(decision.effective, Action::Block);
+    assert_eq!(decision.effective, Action::Block {});
     assert_eq!(decision.rule_id.as_deref(), Some("selected"));
     assert_eq!(decision.inherited_depth, None);
 }
@@ -153,16 +180,16 @@ fn unknown_identity_does_not_block_unrelated_networks_or_global_rules() {
         policy
             .decide(&process, "203.0.113.1".parse().unwrap(), |_, _| true)
             .effective,
-        Action::System
+        Action::System {}
     );
     let mut doc = document();
     doc.rules.push(RuleDocument {
-        application: Selector::Any,
-        action: Action::System,
+        application: Selector::Any {},
+        action: Action::System {},
         ..rule("global".into(), "/usr/bin/example".into())
     });
     let policy = validate(doc).unwrap();
     let decision = policy.decide(&process, "203.0.113.1".parse().unwrap(), |_, _| true);
     assert_eq!(decision.rule_id.as_deref(), Some("global"));
-    assert_eq!(decision.effective, Action::System);
+    assert_eq!(decision.effective, Action::System {});
 }

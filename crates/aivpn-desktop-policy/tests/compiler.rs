@@ -17,7 +17,7 @@ fn inputs() -> (Policy, ProfileCatalog, Authority, KernelBindings) {
             generation: 1,
             platform: Platform::Linux,
             owner: authority.user.clone(),
-            default_action: Action::System,
+            default_action: Action::System {},
             dns: DnsPolicy::SharedVpn {
                 profile: id.clone(),
                 acknowledge_outage: true,
@@ -89,6 +89,67 @@ fn kernel_activation_revision_does_not_repeat_when_a_policy_is_recreated() {
         machine_admin: false,
     };
     assert!(KernelPolicy::compile_prepared(&replacement, &catalog, &foreign, &bindings).is_err());
+}
+
+#[test]
+fn recovered_registry_compiles_with_activation_revision_and_keeps_access_checks() {
+    let (policy, catalog, authority, bindings) = inputs();
+    let mut registry = PolicyRegistry::new(Platform::Linux);
+    assert!(KernelPolicy::compile_registered(
+        &registry,
+        &authority.user,
+        &catalog,
+        &authority,
+        &bindings
+    )
+    .is_err());
+    let initial = registry
+        .prepare(policy.document().clone(), &authority, None)
+        .unwrap();
+    registry.commit(initial).unwrap();
+    let removed = registry
+        .prepare_removal(authority.user.clone(), &authority, 1)
+        .unwrap();
+    registry.commit_removal(removed).unwrap();
+    let replacement = registry
+        .prepare(policy.document().clone(), &authority, None)
+        .unwrap();
+    registry.commit(replacement).unwrap();
+    let administrator = Authority {
+        machine_admin: true,
+        ..authority.clone()
+    };
+    let restored = PolicyRegistry::restore_metadata(
+        Platform::Linux,
+        &registry.store_metadata().unwrap(),
+        &administrator,
+    )
+    .unwrap();
+    let bytes = KernelPolicy::compile_registered(
+        &restored,
+        &authority.user,
+        &catalog,
+        &authority,
+        &bindings,
+    )
+    .unwrap()
+    .to_native_bytes();
+    assert_eq!(u64::from_ne_bytes(bytes[16..24].try_into().unwrap()), 3);
+    assert_eq!(
+        restored.get(&authority.user).unwrap().document().generation,
+        1
+    );
+    assert!(KernelPolicy::compile_registered(
+        &restored,
+        &authority.user,
+        &catalog,
+        &Authority {
+            user: Owner::LinuxUser { uid: 1001 },
+            machine_admin: false
+        },
+        &bindings
+    )
+    .is_err());
 }
 
 #[test]
@@ -185,7 +246,7 @@ fn windows_package_ipv6_and_default_vpn_keep_distinct_bindings() {
                 },
                 destination: Some("2001:db8::/32".into()),
                 inherit_children: false,
-                action: Action::Block,
+                action: Action::Block {},
             }],
         },
         &authority,
@@ -254,7 +315,7 @@ fn machine_policy_and_any_network_encode_without_an_application_binding() {
     };
     let mut catalog = ProfileCatalog::new(Platform::Linux, [19; 16]);
     let id = catalog
-        .register(&authority, Owner::Machine, vec![])
+        .register(&authority, Owner::Machine {}, vec![])
         .unwrap();
     let policy = Policy::validate(
         PolicyDocument {
@@ -262,18 +323,18 @@ fn machine_policy_and_any_network_encode_without_an_application_binding() {
             id: "machine".into(),
             generation: 1,
             platform: Platform::Linux,
-            owner: Owner::Machine,
-            default_action: Action::Block,
+            owner: Owner::Machine {},
+            default_action: Action::Block {},
             dns: DnsPolicy::SharedVpn {
                 profile: id.clone(),
                 acknowledge_outage: true,
             },
             rules: vec![RuleDocument {
                 id: "system".into(),
-                application: Selector::Any,
+                application: Selector::Any {},
                 destination: None,
                 inherit_children: false,
-                action: Action::System,
+                action: Action::System {},
             }],
         },
         &authority,

@@ -44,6 +44,19 @@ pub struct ProfileAssignment {
     pub ipv6: Option<Ipv6Addr>,
 }
 
+/// Видимая пользователю часть состояния. Секреты и полномочия сеанса сюда не входят.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileStatus {
+    pub id: String,
+    pub owner: Owner,
+    pub control_allowed: bool,
+    pub session_active: bool,
+    pub ready_ipv4: bool,
+    pub ready_ipv6: bool,
+    pub assignment_generation: u64,
+}
+
 impl ProfileAssignment {
     fn valid(&self) -> bool {
         let ipv4 = self.ipv4.octets();
@@ -120,6 +133,10 @@ pub struct ProfileCatalog {
 }
 
 impl ProfileCatalog {
+    pub fn namespace(&self) -> [u8; 16] {
+        self.namespace.to_be_bytes()
+    }
+
     pub fn new(platform: Platform, namespace: [u8; 16]) -> Self {
         Self {
             platform,
@@ -153,6 +170,47 @@ impl ProfileCatalog {
 
     pub fn global_dns_profile(&self) -> Option<&str> {
         self.global_dns.as_deref()
+    }
+
+    pub fn list(&self, authority: &Authority) -> Result<Vec<ProfileStatus>, ProfileError> {
+        self.validate_authority(authority)?;
+        let mut profiles = self
+            .records
+            .iter()
+            .filter_map(|(id, record)| self.visible_profile(id, record, authority))
+            .collect::<Vec<_>>();
+        profiles.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Ok(profiles)
+    }
+
+    pub fn validate_authority(&self, authority: &Authority) -> Result<(), ProfileError> {
+        validate::owner(&authority.user, self.platform)?;
+        if authority.user == (Owner::Machine {}) {
+            return Err(ProfileError::AccessDenied);
+        }
+        Ok(())
+    }
+
+    fn visible_profile(
+        &self,
+        id: &str,
+        record: &Record,
+        authority: &Authority,
+    ) -> Option<ProfileStatus> {
+        let control_allowed = authority.machine_admin || record.owner == authority.user;
+        if !control_allowed && !record.consumers.contains(&authority.user) {
+            return None;
+        }
+        let ready = record.ready_assignment();
+        Some(ProfileStatus {
+            id: id.into(),
+            owner: record.owner.clone(),
+            control_allowed,
+            session_active: record.session.is_some(),
+            ready_ipv4: ready.is_some(),
+            ready_ipv6: ready.is_some_and(|assignment| assignment.ipv6.is_some()),
+            assignment_generation: record.assignment_generation,
+        })
     }
 
     fn require_machine_admin(&self, authority: &Authority) -> Result<(), ProfileError> {
@@ -345,14 +403,20 @@ impl ProfileCatalog {
         Ok(())
     }
 
+    /// После сбоя backend прежние сеансы не могут вернуть готовность старым полномочием.
+    pub fn invalidate_sessions(&mut self) {
+        for record in self.records.values_mut() {
+            record.session = None;
+        }
+    }
+
     pub fn available(&self, profile: &str, destination: IpAddr) -> bool {
         let Some(record) = self.records.get(profile) else {
             return false;
         };
-        record.session.as_ref().is_some_and(|session| session.ready)
-            && record.assignment.is_some_and(|assignment| {
-                network::canonical_ip(destination).is_ipv4() || assignment.ipv6.is_some()
-            })
+        record.ready_assignment().is_some_and(|assignment| {
+            network::canonical_ip(destination).is_ipv4() || assignment.ipv6.is_some()
+        })
     }
 
     /// Вызывается после запрета передачи и очистки ресурсов профиля в backend.
@@ -368,6 +432,13 @@ impl ProfileCatalog {
 }
 
 impl Record {
+    fn ready_assignment(&self) -> Option<ProfileAssignment> {
+        self.session
+            .as_ref()
+            .filter(|session| session.ready)
+            .and(self.assignment)
+    }
+
     fn session_for(&self, lease: &ProfileLease) -> Result<&Session, ProfileError> {
         self.session
             .as_ref()

@@ -44,9 +44,29 @@ impl KernelPolicy {
         authority: &Authority,
         bindings: &KernelBindings,
     ) -> Result<Self, CompileError> {
-        let mut compiled = Self::compile(prepared.policy(), catalog, authority, bindings)?;
-        compiled.header[16..24].copy_from_slice(&prepared.revision().to_ne_bytes());
-        Ok(compiled)
+        Self::compile(prepared.policy(), catalog, authority, bindings)
+            .map(|compiled| compiled.with_revision(prepared.revision()))
+    }
+
+    /// Восстановленный реестр уже содержит ревизию активации. Поколение документа
+    /// может повториться после удаления, поэтому его нельзя использовать вместо нее.
+    pub fn compile_registered(
+        registry: &crate::PolicyRegistry,
+        owner: &Owner,
+        catalog: &ProfileCatalog,
+        authority: &Authority,
+        bindings: &KernelBindings,
+    ) -> Result<Self, CompileError> {
+        let policy = registry
+            .get(owner)
+            .ok_or(CompileError::MissingBinding("политики"))?;
+        Self::compile(&policy, catalog, authority, bindings)
+            .map(|compiled| compiled.with_revision(registry.revision()))
+    }
+
+    fn with_revision(mut self, revision: u64) -> Self {
+        self.header[16..24].copy_from_slice(&revision.to_ne_bytes());
+        self
     }
 
     pub fn compile(
@@ -124,15 +144,15 @@ impl KernelBindings {
 
     fn action(&self, action: &Action) -> Result<(u32, u32), CompileError> {
         match action {
-            Action::System => Ok((0, 0)),
-            Action::Block => Ok((1, 0)),
+            Action::System {} => Ok((0, 0)),
+            Action::Block {} => Ok((1, 0)),
             Action::Vpn { profile } => Ok((2, self.profile(profile)?)),
         }
     }
 
     fn owner(&self, owner: &Owner) -> Result<(u32, u32), CompileError> {
         match owner {
-            Owner::Machine => Ok((3, 0)),
+            Owner::Machine {} => Ok((3, 0)),
             Owner::LinuxUser { uid } => Ok((1, *uid)),
             Owner::WindowsUser { sid } => self
                 .windows_owners
@@ -144,7 +164,7 @@ impl KernelBindings {
 
     fn application(&self, selector: &Selector) -> Result<(u32, u32), CompileError> {
         let (kind, entry) = match selector {
-            Selector::Any => return Ok((0, 0)),
+            Selector::Any {} => return Ok((0, 0)),
             Selector::Executable { path } => (1, self.executables.get(path)),
             Selector::WindowsPackage { sid } => (2, self.packages.get(sid)),
         };

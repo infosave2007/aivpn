@@ -111,7 +111,7 @@ fn deterministic_metadata_retains_access_grants() {
             generation: 1,
             platform: Platform::Linux,
             owner: Owner::LinuxUser { uid: 1001 },
-            default_action: Action::System,
+            default_action: Action::System {},
             dns: DnsPolicy::SharedVpn {
                 profile: id,
                 acknowledge_outage: true,
@@ -204,7 +204,7 @@ fn metadata_boundaries_and_canonical_numbers_are_enforced() {
                 owner.user.clone(),
                 if index == 0 {
                     vec![
-                        Owner::Machine,
+                        Owner::Machine {},
                         Owner::LinuxUser { uid: 1002 },
                         Owner::LinuxUser { uid: 1001 },
                     ]
@@ -273,7 +273,7 @@ fn windows_grants_survive_a_machine_catalog_restart() {
     let id = catalog
         .register(
             &owner,
-            Owner::Machine,
+            Owner::Machine {},
             vec![
                 owner.user.clone(),
                 Owner::WindowsUser {
@@ -293,7 +293,7 @@ fn windows_grants_survive_a_machine_catalog_restart() {
             generation: 1,
             platform: Platform::Windows,
             owner: owner.user.clone(),
-            default_action: Action::System,
+            default_action: Action::System {},
             dns: DnsPolicy::SharedVpn {
                 profile: id,
                 acknowledge_outage: true,

@@ -218,13 +218,13 @@ fn every_rule_and_dns_profile_is_authorized() {
         )
         .is_err());
     let mut selected_only = policy(1000, &owned).document().clone();
-    selected_only.default_action = Action::System;
+    selected_only.default_action = Action::System {};
     selected_only.rules.push(RuleDocument {
         id: "block".into(),
-        application: Selector::Any,
+        application: Selector::Any {},
         destination: None,
         inherit_children: false,
-        action: Action::Block,
+        action: Action::Block {},
     });
     assert!(catalog
         .authorize_policy(
@@ -235,7 +235,7 @@ fn every_rule_and_dns_profile_is_authorized() {
     let mut doc = policy(1000, &owned).document().clone();
     doc.rules.push(RuleDocument {
         id: "bypass".into(),
-        application: Selector::Any,
+        application: Selector::Any {},
         destination: None,
         inherit_children: false,
         action: Action::Vpn {
@@ -396,10 +396,10 @@ fn machine_sharing_is_explicit_and_consumers_cannot_control_session() {
         ..authority(0)
     };
     assert!(catalog
-        .register(&authority(1000), Owner::Machine, vec![])
+        .register(&authority(1000), Owner::Machine {}, vec![])
         .is_err());
     let id = catalog
-        .register(&admin, Owner::Machine, vec![authority(1000).user])
+        .register(&admin, Owner::Machine {}, vec![authority(1000).user])
         .unwrap();
     catalog
         .set_global_dns(

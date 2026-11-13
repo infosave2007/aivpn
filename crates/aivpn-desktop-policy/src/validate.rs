@@ -41,7 +41,7 @@ pub(crate) fn authorize(
     if authority.machine_admin {
         return Ok(());
     }
-    if owner == &Owner::Machine {
+    if owner == &(Owner::Machine {}) {
         return Err(PolicyError::Invalid(
             "нужны полномочия администратора машины",
         ));
@@ -56,7 +56,7 @@ pub(crate) fn authorize(
 
 pub(crate) fn owner(owner: &Owner, platform: Platform) -> Result<(), PolicyError> {
     match (owner, platform) {
-        (Owner::LinuxUser { .. }, Platform::Linux) | (Owner::Machine, _) => Ok(()),
+        (Owner::LinuxUser { .. }, Platform::Linux) | (Owner::Machine {}, _) => Ok(()),
         (Owner::WindowsUser { sid }, Platform::Windows) if valid_sid(sid) => Ok(()),
         _ => Err(PolicyError::Invalid("владелец не соответствует платформе")),
     }
@@ -96,7 +96,7 @@ fn dns(value: &DnsPolicy) -> Result<(), PolicyError> {
 
 fn selector(value: &Selector, platform: Platform) -> Result<(), PolicyError> {
     match value {
-        Selector::Any => Ok(()),
+        Selector::Any {} => Ok(()),
         Selector::Executable { path } => executable(path, platform),
         Selector::WindowsPackage { sid }
             if platform == Platform::Windows && valid_sid(sid) && sid.starts_with("S-1-15-2-") =>

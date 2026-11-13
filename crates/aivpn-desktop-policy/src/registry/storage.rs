@@ -53,7 +53,7 @@ impl PolicyRegistry {
         bytes: &[u8],
         authority: &Authority,
     ) -> Result<Self, RegistryError> {
-        validate::authorize(&Owner::Machine, authority, platform)?;
+        validate::authorize(&Owner::Machine {}, authority, platform)?;
         if bytes.len() > MAX_METADATA_BYTES {
             return Err(RegistryError::InvalidMetadata);
         }

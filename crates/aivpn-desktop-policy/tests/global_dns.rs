@@ -13,7 +13,7 @@ fn document(owner: &Authority, profile: &str) -> Policy {
             generation: 1,
             platform: Platform::Linux,
             owner: owner.user.clone(),
-            default_action: Action::System,
+            default_action: Action::System {},
             dns: DnsPolicy::SharedVpn {
                 profile: profile.into(),
                 acknowledge_outage: true,
@@ -154,7 +154,7 @@ fn administrative_scope_keeps_platform_identity_checks() {
     let target = user(1001);
     assert!(Policy::validate(document(&target, "vpn").document().clone(), &admin).is_ok());
     let mut machine = document(&target, "vpn").document().clone();
-    machine.owner = Owner::Machine;
+    machine.owner = Owner::Machine {};
     let foreign_admin = Authority {
         user: Owner::WindowsUser {
             sid: "S-1-5-21-1-2-3-1000".into(),
@@ -167,6 +167,6 @@ fn administrative_scope_keeps_platform_identity_checks() {
         .register(&admin, target.user.clone(), vec![])
         .is_ok());
     assert!(catalog
-        .register(&foreign_admin, Owner::Machine, vec![])
+        .register(&foreign_admin, Owner::Machine {}, vec![])
         .is_err());
 }

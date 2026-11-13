@@ -7,7 +7,7 @@ fn draft(uid: u32, generation: u64) -> PolicyDocument {
         generation,
         platform: Platform::Linux,
         owner: Owner::LinuxUser { uid },
-        default_action: Action::System,
+        default_action: Action::System {},
         dns: DnsPolicy::SharedVpn {
             profile: "personal".into(),
             acknowledge_outage: true,
@@ -292,7 +292,7 @@ fn old_flow_snapshot_keeps_its_policy_generation() {
     registry.commit(first).unwrap();
     let old = registry.get(&auth(1000).user).unwrap();
     let mut next = draft(1000, 2);
-    next.default_action = Action::Block;
+    next.default_action = Action::Block {};
     let update = registry.prepare(next, &auth(1000), Some(1)).unwrap();
     registry.commit(update).unwrap();
     let new = registry.get(&auth(1000).user).unwrap();
@@ -302,8 +302,14 @@ fn old_flow_snapshot_keeps_its_policy_generation() {
         package_sid: None,
     };
     let ip = "203.0.113.8".parse().unwrap();
-    assert_eq!(old.decide(&app, ip, |_, _| false).effective, Action::System);
-    assert_eq!(new.decide(&app, ip, |_, _| false).effective, Action::Block);
+    assert_eq!(
+        old.decide(&app, ip, |_, _| false).effective,
+        Action::System {}
+    );
+    assert_eq!(
+        new.decide(&app, ip, |_, _| false).effective,
+        Action::Block {}
+    );
     assert_eq!(old.document().generation, 1);
     assert_eq!(new.document().generation, 2);
 }
@@ -312,7 +318,7 @@ fn old_flow_snapshot_keeps_its_policy_generation() {
 fn machine_and_user_policies_cannot_overlap_implicitly() {
     let mut registry = PolicyRegistry::new(Platform::Linux);
     let mut machine = draft(1000, 1);
-    machine.owner = Owner::Machine;
+    machine.owner = Owner::Machine {};
     let admin = Authority {
         machine_admin: true,
         ..auth(1000)

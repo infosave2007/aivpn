@@ -8,7 +8,7 @@ fn document() -> PolicyDocument {
         generation: 1,
         platform: Platform::Linux,
         owner: Owner::LinuxUser { uid: 1000 },
-        default_action: Action::System,
+        default_action: Action::System {},
         dns: DnsPolicy::SharedVpn {
             profile: "personal".into(),
             acknowledge_outage: true,
@@ -60,7 +60,7 @@ fn local_vpn_destinations_stay_local_without_requiring_a_ready_profile() {
                 destination.parse().unwrap(),
                 |_, _| panic!("local traffic must not consult VPN readiness"),
             );
-            assert_eq!(decision.effective, Action::System);
+            assert_eq!(decision.effective, Action::System {});
             assert!(matches!(decision.requested, Action::Vpn { .. }));
             assert_eq!(decision.reason, DecisionReason::LocalDestination);
             assert_eq!(decision.rule_id.is_none(), default);
@@ -71,7 +71,7 @@ fn local_vpn_destinations_stay_local_without_requiring_a_ready_profile() {
 #[test]
 fn explicit_block_also_blocks_loopback_and_nearby_addresses_are_not_local() {
     let mut blocked = document();
-    blocked.rules[0].action = Action::Block;
+    blocked.rules[0].action = Action::Block {};
     let blocked = Policy::validate(blocked, &authority()).unwrap();
     let vpn = Policy::validate(document(), &authority()).unwrap();
     for destination in ["127.0.0.1", "::1"] {
@@ -80,7 +80,7 @@ fn explicit_block_also_blocks_loopback_and_nearby_addresses_are_not_local() {
             destination.parse().unwrap(),
             |_, _| true,
         );
-        assert_eq!(decision.effective, Action::Block);
+        assert_eq!(decision.effective, Action::Block {});
         assert_eq!(decision.reason, DecisionReason::MatchedRule);
     }
     for destination in ["126.255.255.255", "128.0.0.0", "::", "::2", "fe80::1"] {
@@ -89,7 +89,7 @@ fn explicit_block_also_blocks_loopback_and_nearby_addresses_are_not_local() {
             destination.parse().unwrap(),
             |_, _| false,
         );
-        assert_eq!(decision.effective, Action::Block);
+        assert_eq!(decision.effective, Action::Block {});
         assert_eq!(decision.reason, DecisionReason::VpnUnavailable);
     }
 }
@@ -109,13 +109,13 @@ fn selected_application_uses_vpn_and_others_keep_system_path() {
         policy
             .decide(&process("/usr/bin/updater", 1000), target(), |_, _| true)
             .effective,
-        Action::System
+        Action::System {}
     );
     assert_eq!(
         policy
             .decide(&process("/usr/bin/browser", 1001), target(), |_, _| true)
             .effective,
-        Action::System
+        Action::System {}
     );
 }
 
@@ -123,7 +123,7 @@ fn selected_application_uses_vpn_and_others_keep_system_path() {
 fn unavailable_profile_blocks_selected_application_without_system_fallback() {
     let policy = Policy::validate(document(), &authority()).unwrap();
     let result = policy.decide(&process("/usr/bin/browser", 1000), target(), |_, _| false);
-    assert_eq!(result.effective, Action::Block);
+    assert_eq!(result.effective, Action::Block {});
     assert_eq!(
         result.requested,
         Action::Vpn {
@@ -135,7 +135,7 @@ fn unavailable_profile_blocks_selected_application_without_system_fallback() {
         policy
             .decide(&process("/usr/bin/updater", 1000), target(), |_, _| false)
             .effective,
-        Action::System
+        Action::System {}
     );
 }
 
@@ -145,13 +145,13 @@ fn all_except_selected_only_applies_to_the_policy_owner() {
     doc.default_action = Action::Vpn {
         profile: "personal".into(),
     };
-    doc.rules[0].action = Action::System;
+    doc.rules[0].action = Action::System {};
     let policy = Policy::validate(doc, &authority()).unwrap();
     assert_eq!(
         policy
             .decide(&process("/usr/bin/browser", 1000), target(), |_, _| true)
             .effective,
-        Action::System
+        Action::System {}
     );
     assert!(matches!(
         policy
@@ -163,7 +163,7 @@ fn all_except_selected_only_applies_to_the_policy_owner() {
         policy
             .decide(&process("/usr/bin/updater", 0), target(), |_, _| true)
             .effective,
-        Action::System
+        Action::System {}
     );
 }
 
@@ -175,10 +175,10 @@ fn combined_rules_match_application_and_network_in_explicit_order() {
         0,
         RuleDocument {
             id: "blocked-lan".into(),
-            application: Selector::Any,
+            application: Selector::Any {},
             destination: Some("10.8.1.0/24".into()),
             inherit_children: true,
-            action: Action::Block,
+            action: Action::Block {},
         },
     );
     let policy = Policy::validate(doc, &authority()).unwrap();
@@ -187,7 +187,7 @@ fn combined_rules_match_application_and_network_in_explicit_order() {
         policy
             .decide(&app, "10.8.1.9".parse().unwrap(), |_, _| true)
             .effective,
-        Action::Block
+        Action::Block {}
     );
     assert!(matches!(
         policy
@@ -199,7 +199,7 @@ fn combined_rules_match_application_and_network_in_explicit_order() {
         policy
             .decide(&app, "10.9.2.9".parse().unwrap(), |_, _| true)
             .effective,
-        Action::System
+        Action::System {}
     );
     assert_eq!(
         policy
@@ -209,7 +209,7 @@ fn combined_rules_match_application_and_network_in_explicit_order() {
                 |_, _| true
             )
             .effective,
-        Action::System
+        Action::System {}
     );
 }
 
@@ -232,7 +232,7 @@ fn ipv6_rules_do_not_match_ipv4_and_do_match_network_boundaries() {
             policy
                 .decide(&app, ip.parse().unwrap(), |_, _| true)
                 .effective,
-            Action::System
+            Action::System {}
         );
     }
 }
@@ -261,7 +261,7 @@ fn invalid_networks_and_duplicate_rule_ids_are_rejected() {
 #[test]
 fn machine_policy_and_another_user_require_verified_authority() {
     let mut doc = document();
-    doc.owner = Owner::Machine;
+    doc.owner = Owner::Machine {};
     assert!(Policy::validate(doc.clone(), &authority()).is_err());
     assert!(Policy::validate(
         doc,
@@ -345,7 +345,7 @@ fn ipv4_and_ipv6_zero_and_host_prefixes_are_safe() {
             policy
                 .decide(&app, outside.parse().unwrap(), |_, _| true)
                 .effective,
-            Action::System
+            Action::System {}
         );
     }
 }
@@ -414,7 +414,7 @@ fn windows_package_rules_use_the_exact_package_identity() {
     };
     assert_eq!(
         policy.decide(&other, target(), |_, _| true).effective,
-        Action::System
+        Action::System {}
     );
     for invalid in ["S-1-15-2-+10", "S-1-15-2-010", "S-1-15-2-4294967296"] {
         doc.rules[0].application = Selector::WindowsPackage {
@@ -429,7 +429,7 @@ fn unknown_process_identity_never_receives_an_unprotected_default() {
     let policy = Policy::validate(document(), &authority()).unwrap();
     let unknown = process("", 1000);
     let decision = policy.decide(&unknown, target(), |_, _| true);
-    assert_eq!(decision.effective, Action::Block);
+    assert_eq!(decision.effective, Action::Block {});
     assert_eq!(decision.reason, DecisionReason::UnresolvedIdentity);
 }
 
@@ -438,7 +438,7 @@ fn missing_vpn_address_family_never_falls_back_to_system() {
     let policy = Policy::validate(document(), &authority()).unwrap();
     let app = process("/usr/bin/browser", 1000);
     let ipv6 = policy.decide(&app, "2001:db8::1".parse().unwrap(), |_, ip| ip.is_ipv4());
-    assert_eq!(ipv6.effective, Action::Block);
+    assert_eq!(ipv6.effective, Action::Block {});
     assert_eq!(ipv6.reason, DecisionReason::VpnUnavailable);
     let ipv4 = policy.decide(&app, target(), |_, ip| ip.is_ipv4());
     assert!(matches!(ipv4.effective, Action::Vpn { .. }));
@@ -480,7 +480,7 @@ fn child_inherits_parent_rules_but_its_explicit_rule_has_priority() {
     child_rule.application = Selector::Executable {
         path: "/usr/bin/helper".into(),
     };
-    child_rule.action = Action::Block;
+    child_rule.action = Action::Block {};
     child_rule.destination = Some("10.8.0.0/16".into());
     doc.rules.push(child_rule);
     let policy = Policy::validate(doc, &authority()).unwrap();
@@ -496,7 +496,7 @@ fn child_inherits_parent_rules_but_its_explicit_rule_has_priority() {
         policy
             .decide_with_ancestors(&child, &ancestors, "10.8.1.1".parse().unwrap(), |_, _| true)
             .effective,
-        Action::Block
+        Action::Block {}
     );
 }
 
@@ -507,10 +507,10 @@ fn inheritance_does_not_override_global_rules_or_cross_user_boundaries() {
         0,
         RuleDocument {
             id: "global".into(),
-            application: Selector::Any,
+            application: Selector::Any {},
             destination: Some("203.0.113.0/24".into()),
             inherit_children: true,
-            action: Action::Block,
+            action: Action::Block {},
         },
     );
     let policy = Policy::validate(doc, &authority()).unwrap();
@@ -521,7 +521,7 @@ fn inheritance_does_not_override_global_rules_or_cross_user_boundaries() {
         target(),
         |_, _| true,
     );
-    assert_eq!(global.effective, Action::Block);
+    assert_eq!(global.effective, Action::Block {});
     assert_eq!(global.inherited_depth, None);
     let policy = Policy::validate(document(), &authority()).unwrap();
     assert_eq!(
@@ -533,7 +533,7 @@ fn inheritance_does_not_override_global_rules_or_cross_user_boundaries() {
                 |_, _| true
             )
             .effective,
-        Action::System
+        Action::System {}
     );
     let mut doc = document();
     doc.rules[0].inherit_children = false;
@@ -547,7 +547,7 @@ fn inheritance_does_not_override_global_rules_or_cross_user_boundaries() {
                 |_, _| true
             )
             .effective,
-        Action::System
+        Action::System {}
     );
 }
 
@@ -572,7 +572,7 @@ fn omitted_inheritance_flag_keeps_children_protected_and_depth_is_bounded() {
     assert!(matches!(at_limit.effective, Action::Vpn { .. }));
     let decision = policy.decide_with_ancestors(&child, &vec![parent; 33], target(), |_, _| true);
     assert_eq!(decision.reason, DecisionReason::UnresolvedAncestry);
-    assert_eq!(decision.effective, Action::Block);
+    assert_eq!(decision.effective, Action::Block {});
 }
 
 #[test]
@@ -580,10 +580,10 @@ fn a_global_catch_all_does_not_erase_an_earlier_inherited_rule() {
     let mut doc = document();
     doc.rules.push(RuleDocument {
         id: "catch-all".into(),
-        application: Selector::Any,
+        application: Selector::Any {},
         destination: None,
         inherit_children: true,
-        action: Action::System,
+        action: Action::System {},
     });
     let policy = Policy::validate(doc, &authority()).unwrap();
     let child = process("/usr/bin/helper", 1000);
@@ -608,7 +608,7 @@ fn nearest_matching_parent_precedes_an_earlier_grandparent_rule() {
         },
         destination: None,
         inherit_children: true,
-        action: Action::Block,
+        action: Action::Block {},
     });
     let policy = Policy::validate(doc, &authority()).unwrap();
     let child = process("/usr/bin/helper", 1000);
@@ -619,7 +619,7 @@ fn nearest_matching_parent_precedes_an_earlier_grandparent_rule() {
     let decision = policy.decide_with_ancestors(&child, &ancestors, target(), |_, _| true);
     assert_eq!(decision.rule_id.as_deref(), Some("launcher"));
     assert_eq!(decision.inherited_depth, Some(1));
-    assert_eq!(decision.effective, Action::Block);
+    assert_eq!(decision.effective, Action::Block {});
 }
 
 #[test]
@@ -635,7 +635,7 @@ fn unresolved_parent_cannot_remove_inherited_protection() {
             generation: 1,
             platform: Platform::Linux,
             owner: authority.user.clone(),
-            default_action: Action::System,
+            default_action: Action::System {},
             dns: DnsPolicy::SharedVpn {
                 profile: "vpn".into(),
                 acknowledge_outage: true,
@@ -671,7 +671,7 @@ fn unresolved_parent_cannot_remove_inherited_protection() {
         "203.0.113.8".parse().unwrap(),
         |_, _| true,
     );
-    assert_eq!(result.effective, Action::Block);
+    assert_eq!(result.effective, Action::Block {});
     assert_eq!(result.reason, DecisionReason::UnresolvedAncestry);
 }
 
@@ -699,24 +699,24 @@ fn unresolved_parents_only_block_relevant_inherited_rules() {
         policy.decide_with_ancestors(&child, std::slice::from_ref(&unknown), target(), |_, _| {
             true
         });
-    assert_eq!(outside.effective, Action::System);
+    assert_eq!(outside.effective, Action::System {});
     let inside = "10.8.1.9".parse().unwrap();
     let blocked =
         policy.decide_with_ancestors(&child, std::slice::from_ref(&unknown), inside, |_, _| true);
-    assert_eq!(blocked.effective, Action::Block);
+    assert_eq!(blocked.effective, Action::Block {});
     doc.rules[0].inherit_children = false;
     let policy = Policy::validate(doc, &authority()).unwrap();
     assert_eq!(
         policy
             .decide_with_ancestors(&child, &[unknown], inside, |_, _| true,)
             .effective,
-        Action::System
+        Action::System {}
     );
     let policy = Policy::validate(document(), &authority()).unwrap();
     assert_eq!(
         policy
             .decide_with_ancestors(&child, &[process("", 1001)], target(), |_, _| true,)
             .effective,
-        Action::System
+        Action::System {}
     );
 }
