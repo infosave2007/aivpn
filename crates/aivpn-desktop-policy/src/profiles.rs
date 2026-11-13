@@ -16,6 +16,10 @@ pub enum ProfileError {
     Policy(#[from] PolicyError),
     #[error("Профиль не найден")]
     NotFound,
+    #[error("Общий DNS не выбран администратором или выбран другой профиль")]
+    GlobalDnsMismatch,
+    #[error("Профиль используется общим DNS")]
+    InUse,
     #[error("Профиль недоступен владельцу политики")]
     AccessDenied,
     #[error("Достигнут предел профилей или полномочий")]
@@ -112,6 +116,7 @@ pub struct ProfileCatalog {
     namespace: u128,
     next_id: NonZeroU64,
     records: HashMap<String, Record>,
+    global_dns: Option<String>,
 }
 
 impl ProfileCatalog {
@@ -121,7 +126,41 @@ impl ProfileCatalog {
             namespace: u128::from_be_bytes(namespace),
             next_id: NonZeroU64::MIN,
             records: HashMap::new(),
+            global_dns: None,
         }
+    }
+
+    /// Меняет только доверенное состояние. Backend отдельно сохраняет его и устанавливает защиту DNS.
+    pub fn set_global_dns(
+        &mut self,
+        profile: &str,
+        authority: &Authority,
+    ) -> Result<(), ProfileError> {
+        self.require_machine_admin(authority)?;
+        if !self.records.contains_key(profile) {
+            return Err(ProfileError::NotFound);
+        }
+        self.global_dns = Some(profile.to_owned());
+        Ok(())
+    }
+
+    /// Вызывается после согласованного восстановления DNS в ОС и проверки чужих настроек.
+    pub fn clear_global_dns(&mut self, authority: &Authority) -> Result<(), ProfileError> {
+        self.require_machine_admin(authority)?;
+        self.global_dns = None;
+        Ok(())
+    }
+
+    pub fn global_dns_profile(&self) -> Option<&str> {
+        self.global_dns.as_deref()
+    }
+
+    fn require_machine_admin(&self, authority: &Authority) -> Result<(), ProfileError> {
+        validate::owner(&authority.user, self.platform)?;
+        if !authority.machine_admin {
+            return Err(ProfileError::AccessDenied);
+        }
+        Ok(())
     }
 
     pub fn register(
@@ -131,7 +170,7 @@ impl ProfileCatalog {
         consumers: Vec<Owner>,
     ) -> Result<String, ProfileError> {
         validate::owner(&owner, self.platform)?;
-        validate::authorize(&owner, authority)?;
+        validate::authorize(&owner, authority, self.platform)?;
         let consumers = self.validate_grants(&owner, consumers, authority)?;
         if self.records.len() >= MAX_PROFILES {
             return Err(ProfileError::Capacity);
@@ -186,8 +225,10 @@ impl ProfileCatalog {
         if doc.platform != self.platform {
             return Err(ProfileError::AccessDenied);
         }
-        validate::authorize(&doc.owner, authority)?;
-        self.authorize_consumer(doc.dns.profile(), &doc.owner)?;
+        validate::authorize(&doc.owner, authority, self.platform)?;
+        if self.global_dns.as_deref() != Some(doc.dns.profile()) {
+            return Err(ProfileError::GlobalDnsMismatch);
+        }
         for action in
             std::iter::once(&doc.default_action).chain(doc.rules.iter().map(|rule| &rule.action))
         {
@@ -215,7 +256,7 @@ impl ProfileCatalog {
             .records
             .get_mut(profile)
             .ok_or(ProfileError::NotFound)?;
-        validate::authorize(&record.owner, authority)?;
+        validate::authorize(&record.owner, authority, self.platform)?;
         let identity = Arc::new(SessionIdentity);
         record.session = Some(Session {
             identity: identity.clone(),
@@ -317,7 +358,10 @@ impl ProfileCatalog {
     /// Вызывается после запрета передачи и очистки ресурсов профиля в backend.
     pub fn remove(&mut self, profile: &str, authority: &Authority) -> Result<(), ProfileError> {
         let record = self.records.get(profile).ok_or(ProfileError::NotFound)?;
-        validate::authorize(&record.owner, authority)?;
+        validate::authorize(&record.owner, authority, self.platform)?;
+        if self.global_dns.as_deref() == Some(profile) {
+            return Err(ProfileError::InUse);
+        }
         self.records.remove(profile);
         Ok(())
     }

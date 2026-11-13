@@ -37,6 +37,15 @@ fn inputs() -> (Policy, ProfileCatalog, Authority, KernelBindings) {
         &authority,
     )
     .unwrap();
+    catalog
+        .set_global_dns(
+            policy.document().dns.profile(),
+            &Authority {
+                machine_admin: true,
+                ..authority.clone()
+            },
+        )
+        .unwrap();
     let mut bindings = KernelBindings::default();
     bindings.profiles.insert(id, NonZeroU32::new(5).unwrap());
     bindings
@@ -149,6 +158,15 @@ fn windows_package_ipv6_and_default_vpn_keep_distinct_bindings() {
         &authority,
     )
     .unwrap();
+    catalog
+        .set_global_dns(
+            policy.document().dns.profile(),
+            &Authority {
+                machine_admin: true,
+                ..authority.clone()
+            },
+        )
+        .unwrap();
     let mut bindings = KernelBindings::default();
     bindings.profiles.insert(id, NonZeroU32::new(9).unwrap());
     assert!(KernelPolicy::compile(&policy, &catalog, &authority, &bindings).is_err());
@@ -228,6 +246,15 @@ fn machine_policy_and_any_network_encode_without_an_application_binding() {
         &authority,
     )
     .unwrap();
+    catalog
+        .set_global_dns(
+            policy.document().dns.profile(),
+            &Authority {
+                machine_admin: true,
+                ..authority.clone()
+            },
+        )
+        .unwrap();
     let mut bindings = KernelBindings::default();
     bindings.profiles.insert(id, NonZeroU32::new(1).unwrap());
     let bytes = KernelPolicy::compile(&policy, &catalog, &authority, &bindings)

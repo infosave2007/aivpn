@@ -58,6 +58,15 @@ fn private_profile_cannot_be_used_by_another_owner() {
     let id = catalog
         .register(&authority(1000), authority(1000).user, vec![])
         .unwrap();
+    catalog
+        .set_global_dns(
+            &id,
+            &Authority {
+                machine_admin: true,
+                ..authority(0)
+            },
+        )
+        .unwrap();
     assert!(catalog
         .authorize_policy(&policy(1000, &id), &authority(1000))
         .is_ok());
@@ -85,6 +94,15 @@ fn shared_profile_requires_administrative_grant() {
     };
     let id = catalog
         .register(&admin, admin.user.clone(), vec![authority(1001).user])
+        .unwrap();
+    catalog
+        .set_global_dns(
+            &id,
+            &Authority {
+                machine_admin: true,
+                ..authority(0)
+            },
+        )
         .unwrap();
     assert!(catalog
         .authorize_policy(&policy(1001, &id), &authority(1001))
@@ -176,6 +194,15 @@ fn every_rule_and_dns_profile_is_authorized() {
     let mut catalog = ProfileCatalog::new(Platform::Linux, [7; 16]);
     let owned = catalog
         .register(&authority(1000), authority(1000).user, vec![])
+        .unwrap();
+    catalog
+        .set_global_dns(
+            &owned,
+            &Authority {
+                machine_admin: true,
+                ..authority(0)
+            },
+        )
         .unwrap();
     let foreign = catalog
         .register(&authority(1001), authority(1001).user, vec![])
@@ -373,6 +400,15 @@ fn machine_sharing_is_explicit_and_consumers_cannot_control_session() {
         .is_err());
     let id = catalog
         .register(&admin, Owner::Machine, vec![authority(1000).user])
+        .unwrap();
+    catalog
+        .set_global_dns(
+            &id,
+            &Authority {
+                machine_admin: true,
+                ..authority(0)
+            },
+        )
         .unwrap();
     assert!(catalog
         .authorize_policy(&policy(1000, &id), &authority(1000))

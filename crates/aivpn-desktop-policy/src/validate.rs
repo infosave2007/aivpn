@@ -10,7 +10,7 @@ pub(crate) fn document(doc: &PolicyDocument, authority: &Authority) -> Result<()
     }
     identifier(&doc.id)?;
     owner(&doc.owner, doc.platform)?;
-    authorize(&doc.owner, authority)?;
+    authorize(&doc.owner, authority, doc.platform)?;
     dns(&doc.dns)?;
     action(&doc.default_action)?;
     rules(&doc.rules, doc.platform)
@@ -32,14 +32,21 @@ fn rules(rules: &[RuleDocument], platform: Platform) -> Result<(), PolicyError> 
     Ok(())
 }
 
-pub(crate) fn authorize(owner: &Owner, authority: &Authority) -> Result<(), PolicyError> {
+pub(crate) fn authorize(
+    owner: &Owner,
+    authority: &Authority,
+    platform: Platform,
+) -> Result<(), PolicyError> {
+    self::owner(&authority.user, platform)?;
+    if authority.machine_admin {
+        return Ok(());
+    }
     if owner == &Owner::Machine {
-        if !authority.machine_admin {
-            return Err(PolicyError::Invalid(
-                "нужны полномочия администратора машины",
-            ));
-        }
-    } else if owner != &authority.user {
+        return Err(PolicyError::Invalid(
+            "нужны полномочия администратора машины",
+        ));
+    }
+    if owner != &authority.user {
         return Err(PolicyError::Invalid(
             "нельзя управлять политикой другого пользователя",
         ));

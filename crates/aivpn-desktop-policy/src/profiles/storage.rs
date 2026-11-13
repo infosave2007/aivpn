@@ -15,6 +15,8 @@ struct Snapshot {
     platform: Platform,
     namespace: String,
     next_id: String,
+    #[serde(default)]
+    global_dns: Option<String>,
     profiles: Vec<StoredProfile>,
 }
 
@@ -75,6 +77,7 @@ impl ProfileCatalog {
             platform: self.platform,
             namespace: format!("{:032x}", self.namespace),
             next_id: format!("{:016x}", self.next_id.get()),
+            global_dns: self.global_dns.clone(),
             profiles,
         }
     }
@@ -90,6 +93,12 @@ impl ProfileCatalog {
         let mut catalog = snapshot.empty_catalog(platform)?;
         for record in snapshot.profiles {
             catalog.restore_record(record)?;
+        }
+        if let Some(profile) = snapshot.global_dns {
+            if !catalog.records.contains_key(&profile) {
+                return Err(ProfileError::InvalidMetadata);
+            }
+            catalog.global_dns = Some(profile);
         }
         Ok(catalog)
     }
@@ -162,6 +171,7 @@ impl Snapshot {
             namespace,
             next_id,
             records: HashMap::new(),
+            global_dns: None,
         })
     }
 }

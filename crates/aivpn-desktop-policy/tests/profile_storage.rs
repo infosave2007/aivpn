@@ -99,6 +99,7 @@ fn deterministic_metadata_retains_access_grants() {
             ],
         )
         .unwrap();
+    catalog.set_global_dns(&id, &owner).unwrap();
     let data = catalog.store_metadata().unwrap();
     let mut restored = ProfileCatalog::restore_metadata(Platform::Linux, &data).unwrap();
     assert_eq!(data, restored.store_metadata().unwrap());
@@ -281,6 +282,7 @@ fn windows_grants_survive_a_machine_catalog_restart() {
             ],
         )
         .unwrap();
+    catalog.set_global_dns(&id, &owner).unwrap();
     let data = catalog.store_metadata().unwrap();
     let restored = ProfileCatalog::restore_metadata(Platform::Windows, &data).unwrap();
     assert_eq!(data, restored.store_metadata().unwrap());
