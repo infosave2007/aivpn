@@ -179,14 +179,50 @@ fn raw_marker(stream: &UnixStream, byte: u8, descriptors: &[std::os::fd::Borrowe
         1
     );
 }
+
+// Проверка всего списка FD идет в отдельном процессе, без соседних тестов.
+fn isolated_descriptor_check(name: &str) -> bool {
+    if std::env::var("AIVPN_AGENT_FD_TEST").ok().as_deref() == Some(name) {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads=1", "--nocapture"])
+        .env("AIVPN_AGENT_FD_TEST", name)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+fn original_pipe_remains_usable(read: &OwnedFd, write: &OwnedFd) {
+    assert_eq!(
+        unsafe { libc::write(write.as_raw_fd(), b"x".as_ptr().cast(), 1) },
+        1
+    );
+    let mut byte = 0u8;
+    assert_eq!(
+        unsafe { libc::read(read.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) },
+        1
+    );
+    assert_eq!(byte, b'x');
+}
+
 fn descriptor_count() -> usize {
     std::fs::read_dir("/proc/self/fd").unwrap().count()
 }
 
 #[test]
 fn malformed_ancillary_frames_do_not_leak_descriptors() {
+    if !isolated_descriptor_check("malformed_ancillary_frames_do_not_leak_descriptors") {
+        return;
+    }
     let _guard = SERIAL.lock().unwrap();
-    let (read, _write) = pipe();
+    let (read, write) = pipe();
     let before = descriptor_count();
     for index in 0..300 {
         let (mut raw, stream) = UnixStream::pair().unwrap();
@@ -197,12 +233,16 @@ fn malformed_ancillary_frames_do_not_leak_descriptors() {
         raw.write_all(&[0, 0, 0, 0, 1, b'x']).unwrap();
         assert!(receiver.receive(Some(Duration::from_secs(1))).is_err());
     }
+    original_pipe_remains_usable(&read, &write);
     assert_eq!(descriptor_count(), before);
 }
 #[test]
 fn an_ancillary_descriptor_in_the_payload_is_rejected_and_closed() {
+    if !isolated_descriptor_check("an_ancillary_descriptor_in_the_payload_is_rejected_and_closed") {
+        return;
+    }
     let _guard = SERIAL.lock().unwrap();
-    let (read, _write) = pipe();
+    let (read, write) = pipe();
     let before = descriptor_count();
     {
         let (mut raw, stream) = UnixStream::pair().unwrap();
@@ -211,12 +251,16 @@ fn an_ancillary_descriptor_in_the_payload_is_rejected_and_closed() {
         raw_marker(&raw, b'x', &[read.as_fd()]);
         assert!(receiver.receive(Some(Duration::from_secs(1))).is_err());
     }
+    original_pipe_remains_usable(&read, &write);
     assert_eq!(descriptor_count(), before);
 }
 #[test]
 fn eof_during_a_frame_releases_its_received_descriptor() {
+    if !isolated_descriptor_check("eof_during_a_frame_releases_its_received_descriptor") {
+        return;
+    }
     let _guard = SERIAL.lock().unwrap();
-    let (read, _write) = pipe();
+    let (read, write) = pipe();
     let before = descriptor_count();
     {
         let (mut raw, stream) = UnixStream::pair().unwrap();
@@ -226,6 +270,7 @@ fn eof_during_a_frame_releases_its_received_descriptor() {
         drop(raw);
         assert!(receiver.receive(Some(Duration::from_secs(1))).is_err());
     }
+    original_pipe_remains_usable(&read, &write);
     assert_eq!(descriptor_count(), before);
 }
 #[test]
@@ -301,8 +346,13 @@ fn a_blocked_write_obeys_the_frame_deadline() {
 
 #[test]
 fn unexpected_ancillary_credentials_do_not_leave_received_rights_open() {
+    if !isolated_descriptor_check(
+        "unexpected_ancillary_credentials_do_not_leave_received_rights_open",
+    ) {
+        return;
+    }
     let _guard = SERIAL.lock().unwrap();
-    let (read, _write) = pipe();
+    let (read, write) = pipe();
     let before = descriptor_count();
     {
         let (mut raw, stream) = UnixStream::pair().unwrap();
@@ -324,6 +374,7 @@ fn unexpected_ancillary_credentials_do_not_leave_received_rights_open() {
         raw.write_all(&[1, 0, 0, 0, 1, b'x']).unwrap();
         assert!(receiver.receive(Some(Duration::from_secs(1))).is_err());
     }
+    original_pipe_remains_usable(&read, &write);
     assert_eq!(descriptor_count(), before);
 }
 #[test]
