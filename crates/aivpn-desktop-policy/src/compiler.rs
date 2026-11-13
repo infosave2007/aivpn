@@ -37,6 +37,18 @@ pub struct KernelPolicy {
 }
 
 impl KernelPolicy {
+    /// Ревизия установки не повторяется после удаления и повторного создания политики.
+    pub fn compile_prepared(
+        prepared: &crate::PreparedPolicy,
+        catalog: &ProfileCatalog,
+        authority: &Authority,
+        bindings: &KernelBindings,
+    ) -> Result<Self, CompileError> {
+        let mut compiled = Self::compile(prepared.policy(), catalog, authority, bindings)?;
+        compiled.header[16..24].copy_from_slice(&prepared.revision().to_ne_bytes());
+        Ok(compiled)
+    }
+
     pub fn compile(
         policy: &Policy,
         catalog: &ProfileCatalog,

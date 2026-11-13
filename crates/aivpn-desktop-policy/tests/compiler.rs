@@ -59,6 +59,39 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
 }
 
 #[test]
+fn kernel_activation_revision_does_not_repeat_when_a_policy_is_recreated() {
+    let (policy, catalog, authority, bindings) = inputs();
+    let mut registry = PolicyRegistry::new(Platform::Linux);
+    let initial = registry
+        .prepare(policy.document().clone(), &authority, None)
+        .unwrap();
+    let first = KernelPolicy::compile_prepared(&initial, &catalog, &authority, &bindings)
+        .unwrap()
+        .to_native_bytes();
+    registry.commit(initial).unwrap();
+    let removal = registry
+        .prepare_removal(authority.user.clone(), &authority, 1)
+        .unwrap();
+    assert_eq!(removal.owner(), &authority.user);
+    assert_eq!(removal.revision(), 2);
+    registry.commit_removal(removal).unwrap();
+    let replacement = registry
+        .prepare(policy.document().clone(), &authority, None)
+        .unwrap();
+    let next = KernelPolicy::compile_prepared(&replacement, &catalog, &authority, &bindings)
+        .unwrap()
+        .to_native_bytes();
+    assert_eq!(u64::from_ne_bytes(first[16..24].try_into().unwrap()), 1);
+    assert_eq!(u64::from_ne_bytes(next[16..24].try_into().unwrap()), 3);
+    assert_eq!(policy.document().generation, 1);
+    let foreign = Authority {
+        user: Owner::LinuxUser { uid: 1001 },
+        machine_admin: false,
+    };
+    assert!(KernelPolicy::compile_prepared(&replacement, &catalog, &foreign, &bindings).is_err());
+}
+
+#[test]
 fn native_layout_contains_only_bound_ids_and_network_bytes() {
     let (policy, catalog, authority, bindings) = inputs();
     let compiled = KernelPolicy::compile(&policy, &catalog, &authority, &bindings).unwrap();

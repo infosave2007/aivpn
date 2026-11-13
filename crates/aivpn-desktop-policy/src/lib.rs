@@ -12,7 +12,7 @@ pub use compiler::{CompileError, KernelBindings, KernelPolicy};
 pub use profiles::{
     PreparedAssignment, ProfileAssignment, ProfileCatalog, ProfileError, ProfileLease,
 };
-pub use registry::{PolicyRegistry, PreparedPolicy, RegistryError};
+pub use registry::{PolicyRegistry, PreparedPolicy, PreparedRemoval, RegistryError};
 
 use network::Network;
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,16 @@ pub enum Owner {
     LinuxUser { uid: u32 },
     WindowsUser { sid: String },
     Machine,
+}
+
+impl Owner {
+    pub(crate) fn sort_key(&self) -> String {
+        match self {
+            Self::Machine => "0".into(),
+            Self::LinuxUser { uid } => format!("1{uid:010}"),
+            Self::WindowsUser { sid } => format!("2{sid}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

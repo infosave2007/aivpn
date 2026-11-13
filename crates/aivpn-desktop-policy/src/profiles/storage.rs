@@ -61,7 +61,7 @@ impl ProfileCatalog {
             .iter()
             .map(|(id, record)| {
                 let mut consumers = record.consumers.iter().cloned().collect::<Vec<_>>();
-                consumers.sort_unstable_by_key(owner_order);
+                consumers.sort_unstable_by_key(Owner::sort_key);
                 StoredProfile {
                     id: id.clone(),
                     owner: record.owner.clone(),
@@ -173,13 +173,5 @@ impl Snapshot {
             records: HashMap::new(),
             global_dns: None,
         })
-    }
-}
-
-fn owner_order(owner: &Owner) -> String {
-    match owner {
-        Owner::Machine => "0".into(),
-        Owner::LinuxUser { uid } => format!("1{uid:010}"),
-        Owner::WindowsUser { sid } => format!("2{sid}"),
     }
 }
