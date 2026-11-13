@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 mod process;
 pub use process::PeerProcess;
 
+mod control_client;
 pub mod rpc;
+pub use control_client::call_root_control;
 
 const MARKER: u8 = 0xa1;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);

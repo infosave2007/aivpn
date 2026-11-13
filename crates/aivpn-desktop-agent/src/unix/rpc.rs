@@ -57,7 +57,7 @@ impl OutgoingControl {
     }
 }
 
-fn invalid_message() -> io::Error {
+pub(super) fn invalid_message() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         "Неверное сообщение локального управления",

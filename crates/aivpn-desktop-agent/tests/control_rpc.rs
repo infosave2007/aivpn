@@ -10,6 +10,8 @@ use std::num::NonZeroU64;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 
+#[path = "support/root_client.rs"]
+mod root_client;
 mod root_permissions;
 
 #[derive(Default)]

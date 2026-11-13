@@ -161,10 +161,14 @@ fn unprivileged_rpc_child() {
         .unwrap();
     assert_eq!(unsafe { libc::geteuid() }, if namespace { 0 } else { uid });
     let send = |command| {
-        let mut stream = LocalStream::new(UnixStream::connect(&socket).unwrap());
-        // В дочернем user namespace UID root-службы не отображается в локальную таблицу.
-        assert_eq!(stream.peer_credentials().unwrap().uid == 0, !namespace);
+        let connection = UnixStream::connect(&socket).unwrap();
         let request = Request::new(NonZeroU64::MIN, command);
+        if !namespace {
+            return aivpn_desktop_agent::unix::call_root_control(connection, &request).unwrap();
+        }
+        let mut stream = LocalStream::new(connection);
+        // В дочернем user namespace UID root-службы не отображается в локальную таблицу.
+        assert_ne!(stream.peer_credentials().unwrap().uid, 0);
         stream.send(&request.to_json().unwrap(), &[]).unwrap();
         Response::from_json(
             &stream
