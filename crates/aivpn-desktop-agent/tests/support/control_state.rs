@@ -1,5 +1,6 @@
 use super::*;
 use crate::protocol::Outcome;
+use crate::state::StateDirectory;
 use aivpn_desktop_policy::ProfileAssignment;
 use std::cell::{Cell, RefCell};
 use std::fs;

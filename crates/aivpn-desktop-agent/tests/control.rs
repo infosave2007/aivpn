@@ -1,5 +1,3 @@
-#![cfg(target_os = "linux")]
-
 use aivpn_desktop_agent::control::*;
 use aivpn_desktop_agent::protocol::*;
 use aivpn_desktop_agent::state::StateFile;

@@ -1,11 +1,11 @@
 mod snapshot;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/support/control_state.rs"]
 mod tests;
 
 use crate::protocol::{BackendState, Command, ErrorCode, Reply, Request, Response};
-use crate::state::{StateDirectory, StateFile};
+use crate::state::StateFile;
 use aivpn_desktop_policy::{
     Authority, Owner, Platform, PolicyDocument, PolicyRegistry, ProfileCatalog, ProfileError,
     RegistryError,
@@ -16,18 +16,6 @@ pub trait ControlStore {
     fn load(&self, file: StateFile) -> io::Result<Option<Vec<u8>>>;
     fn replace(&mut self, file: StateFile, bytes: &[u8]) -> io::Result<()>;
     fn clear_pending(&mut self) -> io::Result<()>;
-}
-
-impl ControlStore for StateDirectory {
-    fn load(&self, file: StateFile) -> io::Result<Option<Vec<u8>>> {
-        self.load(file)
-    }
-    fn replace(&mut self, file: StateFile, bytes: &[u8]) -> io::Result<()> {
-        self.replace(file, bytes)
-    }
-    fn clear_pending(&mut self) -> io::Result<()> {
-        self.clear_pending()
-    }
 }
 
 pub trait RoutingBackend {

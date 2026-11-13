@@ -9,8 +9,6 @@ pub mod protocol;
 #[cfg(target_os = "linux")]
 pub mod unix;
 
-#[cfg(target_os = "linux")]
 pub mod state;
 
-#[cfg(target_os = "linux")]
 pub mod control;
