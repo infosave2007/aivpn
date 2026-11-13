@@ -56,15 +56,38 @@ fn nearest_origin<'a>(
     process: &'a ProcessIdentity,
     ancestors: &'a [ProcessIdentity],
     destination: IpAddr,
-) -> Option<(usize, &'a ProcessIdentity)> {
-    std::iter::once(process)
-        .chain(
-            ancestors
-                .iter()
-                .take_while(|parent| parent.owner == process.owner),
-        )
+) -> Result<Option<(usize, &'a ProcessIdentity)>, ()> {
+    if origin_matches(policy, process, 0, destination) {
+        return Ok(Some((0, process)));
+    }
+    let inheritance_matters = policy
+        .document
+        .rules
+        .iter()
         .enumerate()
-        .find(|(depth, origin)| origin_matches(policy, origin, *depth, destination))
+        .any(|(index, rule)| {
+            rule.inherit_children
+                && rule.application != Selector::Any
+                && network_matches(policy, index, destination)
+        });
+    for (index, origin) in ancestors
+        .iter()
+        .take_while(|parent| parent.owner == process.owner)
+        .enumerate()
+    {
+        if unresolved_parent(origin, inheritance_matters) {
+            return Err(());
+        }
+        let depth = index + 1;
+        if origin_matches(policy, origin, depth, destination) {
+            return Ok(Some((depth, origin)));
+        }
+    }
+    Ok(None)
+}
+
+fn unresolved_parent(origin: &ProcessIdentity, inheritance_matters: bool) -> bool {
+    inheritance_matters && origin.canonical_executable.is_empty() && origin.package_sid.is_none()
 }
 
 pub(crate) fn select(
@@ -72,9 +95,9 @@ pub(crate) fn select(
     process: &ProcessIdentity,
     ancestors: &[ProcessIdentity],
     destination: IpAddr,
-) -> Option<(usize, usize)> {
-    let origin = nearest_origin(policy, process, ancestors, destination);
-    policy
+) -> Result<Option<(usize, usize)>, ()> {
+    let origin = nearest_origin(policy, process, ancestors, destination)?;
+    Ok(policy
         .document
         .rules
         .iter()
@@ -93,5 +116,5 @@ pub(crate) fn select(
                 }
                 _ => None,
             }
-        })
+        }))
 }

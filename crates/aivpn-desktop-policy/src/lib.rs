@@ -1,12 +1,14 @@
 //! Локальная политика маршрутизации. Данные процессов поставляет системный backend.
 //! Пакет не открывает сокеты, не меняет маршруты и не добавляет метаданные в VPN.
 
+mod compiler;
 mod matcher;
 mod network;
 mod profiles;
 mod registry;
 mod validate;
 
+pub use compiler::{CompileError, KernelBindings, KernelPolicy};
 pub use profiles::{
     PreparedAssignment, ProfileAssignment, ProfileCatalog, ProfileError, ProfileLease,
 };
@@ -213,7 +215,18 @@ impl Policy {
                 &vpn_available,
             );
         }
-        if let Some((index, depth)) = matcher::select(self, process, ancestors, destination) {
+        let selection = match matcher::select(self, process, ancestors, destination) {
+            Ok(selection) => selection,
+            Err(()) => {
+                return self.decision(
+                    None,
+                    &Action::Block,
+                    DecisionReason::UnresolvedAncestry,
+                    &vpn_available,
+                )
+            }
+        };
+        if let Some((index, depth)) = selection {
             let rule = &self.document.rules[index];
             let mut decision = self.decision(
                 Some(&rule.id),

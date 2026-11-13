@@ -573,3 +573,102 @@ fn nearest_matching_parent_precedes_an_earlier_grandparent_rule() {
     assert_eq!(decision.inherited_depth, Some(1));
     assert_eq!(decision.effective, Action::Block);
 }
+
+#[test]
+fn unresolved_parent_cannot_remove_inherited_protection() {
+    let authority = Authority {
+        user: Owner::LinuxUser { uid: 1000 },
+        machine_admin: false,
+    };
+    let policy = Policy::validate(
+        PolicyDocument {
+            version: 1,
+            id: "parents".into(),
+            generation: 1,
+            platform: Platform::Linux,
+            owner: authority.user.clone(),
+            default_action: Action::System,
+            dns: DnsPolicy::SharedVpn {
+                profile: "vpn".into(),
+                acknowledge_outage: true,
+            },
+            rules: vec![RuleDocument {
+                id: "parent".into(),
+                application: Selector::Executable {
+                    path: "/usr/bin/protected".into(),
+                },
+                destination: None,
+                inherit_children: true,
+                action: Action::Vpn {
+                    profile: "vpn".into(),
+                },
+            }],
+        },
+        &authority,
+    )
+    .unwrap();
+    let child = ProcessIdentity {
+        owner: authority.user.clone(),
+        canonical_executable: "/usr/bin/child".into(),
+        package_sid: None,
+    };
+    let unknown = ProcessIdentity {
+        owner: authority.user,
+        canonical_executable: String::new(),
+        package_sid: None,
+    };
+    let result = policy.decide_with_ancestors(
+        &child,
+        &[unknown],
+        "203.0.113.8".parse().unwrap(),
+        |_, _| true,
+    );
+    assert_eq!(result.effective, Action::Block);
+    assert_eq!(result.reason, DecisionReason::UnresolvedAncestry);
+}
+
+#[test]
+fn explicit_child_rule_does_not_require_unresolved_parent_identity() {
+    let policy = Policy::validate(document(), &authority()).unwrap();
+    let result = policy.decide_with_ancestors(
+        &process("/usr/bin/browser", 1000),
+        &[process("", 1000)],
+        target(),
+        |_, _| true,
+    );
+    assert!(matches!(result.effective, Action::Vpn { .. }));
+    assert_eq!(result.inherited_depth, None);
+}
+
+#[test]
+fn unresolved_parents_only_block_relevant_inherited_rules() {
+    let mut doc = document();
+    doc.rules[0].destination = Some("10.8.0.0/16".into());
+    let child = process("/usr/bin/helper", 1000);
+    let unknown = process("", 1000);
+    let policy = Policy::validate(doc.clone(), &authority()).unwrap();
+    let outside =
+        policy.decide_with_ancestors(&child, std::slice::from_ref(&unknown), target(), |_, _| {
+            true
+        });
+    assert_eq!(outside.effective, Action::System);
+    let inside = "10.8.1.9".parse().unwrap();
+    let blocked =
+        policy.decide_with_ancestors(&child, std::slice::from_ref(&unknown), inside, |_, _| true);
+    assert_eq!(blocked.effective, Action::Block);
+    doc.rules[0].inherit_children = false;
+    let policy = Policy::validate(doc, &authority()).unwrap();
+    assert_eq!(
+        policy
+            .decide_with_ancestors(&child, &[unknown], inside, |_, _| true,)
+            .effective,
+        Action::System
+    );
+    let policy = Policy::validate(document(), &authority()).unwrap();
+    assert_eq!(
+        policy
+            .decide_with_ancestors(&child, &[process("", 1001)], target(), |_, _| true,)
+            .effective,
+        Action::System
+    );
+}
