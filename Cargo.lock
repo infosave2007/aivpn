@@ -214,7 +214,11 @@ dependencies = [
 name = "aivpn-desktop-agent"
 version = "1.2.0"
 dependencies = [
+ "aivpn-desktop-policy",
  "libc",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
