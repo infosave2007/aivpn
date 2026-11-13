@@ -11,7 +11,7 @@ mod validate;
 pub use compiler::{CompileError, KernelBindings, KernelPolicy};
 pub use profiles::{
     PreparedAssignment, ProfileAssignment, ProfileCatalog, ProfileError, ProfileLease,
-    ProfileStatus,
+    ProfileStatus, RuntimeProfile,
 };
 pub use registry::{PolicyRegistry, PreparedPolicy, PreparedRemoval, RegistryError};
 

@@ -59,6 +59,16 @@ pub struct ProfileStatus {
     pub assignment_generation: u64,
 }
 
+/// Снимок для backend. Наличие прежнего назначения не означает готовность сеанса.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeProfile {
+    pub id: String,
+    pub assignment: Option<ProfileAssignment>,
+    pub assignment_generation: u64,
+    pub ready_ipv4: bool,
+    pub ready_ipv6: bool,
+}
+
 impl ProfileAssignment {
     fn valid(&self) -> bool {
         let ipv4 = self.ipv4.octets();
@@ -186,6 +196,21 @@ impl ProfileCatalog {
         Ok(profiles)
     }
 
+    /// Рабочие назначения доступны только доверенной службе, отдельно от пользовательского статуса.
+    pub fn runtime_profiles(
+        &self,
+        authority: &Authority,
+    ) -> Result<Vec<RuntimeProfile>, ProfileError> {
+        self.require_machine_admin(authority)?;
+        let mut profiles = self
+            .records
+            .iter()
+            .map(|(id, record)| record.runtime_profile(id))
+            .collect::<Vec<_>>();
+        profiles.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Ok(profiles)
+    }
+
     pub fn validate_authority(&self, authority: &Authority) -> Result<(), ProfileError> {
         validate::owner(&authority.user, self.platform)?;
         if authority.user == (Owner::Machine {}) {
@@ -217,7 +242,7 @@ impl ProfileCatalog {
     }
 
     fn require_machine_admin(&self, authority: &Authority) -> Result<(), ProfileError> {
-        validate::owner(&authority.user, self.platform)?;
+        self.validate_authority(authority)?;
         if !authority.machine_admin {
             return Err(ProfileError::AccessDenied);
         }
@@ -491,6 +516,17 @@ impl ProfileCatalog {
 }
 
 impl Record {
+    fn runtime_profile(&self, id: &str) -> RuntimeProfile {
+        let ready = self.ready_assignment();
+        RuntimeProfile {
+            id: id.into(),
+            assignment: self.assignment,
+            assignment_generation: self.assignment_generation,
+            ready_ipv4: ready.is_some(),
+            ready_ipv6: ready.is_some_and(|assignment| assignment.ipv6.is_some()),
+        }
+    }
+
     fn ready_assignment(&self) -> Option<ProfileAssignment> {
         self.session
             .as_ref()
