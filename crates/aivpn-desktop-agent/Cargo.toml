@@ -1,0 +1,9 @@
+[package]
+name = "aivpn-desktop-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local desktop routing service and client transport"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

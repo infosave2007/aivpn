@@ -211,6 +211,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aivpn-desktop-agent"
+version = "1.2.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "aivpn-desktop-policy"
 version = "1.2.0"
 dependencies = [

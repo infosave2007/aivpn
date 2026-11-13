@@ -2,6 +2,7 @@
 members = [
     "crates/aivpn-common",
     "crates/aivpn-desktop-policy",
+    "crates/aivpn-desktop-agent",
     "crates/aivpn-client",
     "crates/aivpn-server",
     "crates/aivpn-android-core",
