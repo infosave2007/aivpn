@@ -12,3 +12,6 @@ pub mod unix;
 pub mod state;
 
 pub mod control;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
