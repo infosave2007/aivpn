@@ -5,3 +5,6 @@ pub const MAX_FRAME_DESCRIPTORS: usize = 2;
 
 #[cfg(target_os = "linux")]
 pub mod unix;
+
+#[cfg(target_os = "linux")]
+pub mod state;
