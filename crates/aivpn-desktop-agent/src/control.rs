@@ -1,6 +1,7 @@
 mod snapshot;
 
 #[cfg(test)]
+#[path = "../tests/support/control_state.rs"]
 mod tests;
 
 use crate::protocol::{BackendState, Command, ErrorCode, Reply, Request, Response};
@@ -71,9 +72,11 @@ impl ControlState {
 
     fn apply(&mut self, authority: &Authority, command: &Command) -> Result<Reply, ErrorCode> {
         match command {
-            Command::RegisterProfile { owner, consumers } => {
-                self.register_profile(authority, owner, consumers)
-            }
+            Command::RegisterProfile {
+                owner,
+                registration_key,
+                consumers,
+            } => self.register_profile(authority, owner, registration_key, consumers),
             Command::DeleteProfile { profile } => self.delete_profile(authority, profile),
             Command::SetGlobalDns {
                 profile,
@@ -96,12 +99,18 @@ impl ControlState {
         &mut self,
         authority: &Authority,
         owner: &Owner,
+        registration_key: &str,
         consumers: &[Owner],
     ) -> Result<Reply, ErrorCode> {
         authorize_target(owner, authority)?;
         let profile = self
             .profiles
-            .register(authority, owner.clone(), consumers.to_vec())
+            .register_stable(
+                authority,
+                owner.clone(),
+                registration_key,
+                consumers.to_vec(),
+            )
             .map_err(profile_error)?;
         Ok(Reply::Registered { profile })
     }
@@ -294,11 +303,18 @@ impl<S: ControlStore, B: RoutingBackend> Control<S, B> {
         if let Some(result) = self.read(authority, command) {
             return result;
         }
+        self.mutate(authority, command)
+    }
+
+    fn mutate(&mut self, authority: &Authority, command: &Command) -> Result<Reply, ErrorCode> {
         self.require_active_backend()?;
         if let Command::DeleteProfile { profile } = command {
             self.state.check_profile_delete(authority, profile)?;
         }
         let (candidate, reply) = self.prepare_change(authority, command)?;
+        let Some(candidate) = candidate else {
+            return Ok(reply);
+        };
         self.commit(&candidate)?;
         self.state.apply(authority, command).map_err(|_| {
             self.fail_closed();
@@ -322,15 +338,16 @@ impl<S: ControlStore, B: RoutingBackend> Control<S, B> {
         &self,
         authority: &Authority,
         command: &Command,
-    ) -> Result<(ControlState, Reply), ErrorCode> {
-        let mut candidate = ControlState::decode(
-            self.state.platform,
-            &self.state.encode().map_err(|_| ErrorCode::Storage)?,
-        )
-        .map_err(|_| ErrorCode::Storage)?;
+    ) -> Result<(Option<ControlState>, Reply), ErrorCode> {
+        let before = self.state.encode().map_err(|_| ErrorCode::Storage)?;
+        let mut candidate =
+            ControlState::decode(self.state.platform, &before).map_err(|_| ErrorCode::Storage)?;
         let reply = candidate.apply(authority, command)?;
+        if candidate.encode().map_err(|_| ErrorCode::Storage)? == before {
+            return Ok((None, reply));
+        }
         candidate.serial = candidate.serial.checked_add(1).ok_or(ErrorCode::Capacity)?;
-        Ok((candidate, reply))
+        Ok((Some(candidate), reply))
     }
 
     fn read(&self, authority: &Authority, command: &Command) -> Option<Result<Reply, ErrorCode>> {
@@ -430,9 +447,10 @@ fn profile_error(error: ProfileError) -> ErrorCode {
         ProfileError::NotFound => ErrorCode::NotFound,
         ProfileError::AccessDenied => ErrorCode::AccessDenied,
         ProfileError::Capacity | ProfileError::GenerationExhausted => ErrorCode::Capacity,
-        ProfileError::GlobalDnsMismatch | ProfileError::InUse | ProfileError::StaleLease => {
-            ErrorCode::Conflict
-        }
+        ProfileError::GlobalDnsMismatch
+        | ProfileError::InUse
+        | ProfileError::StaleLease
+        | ProfileError::RegistrationConflict => ErrorCode::Conflict,
         _ => ErrorCode::InvalidRequest,
     }
 }

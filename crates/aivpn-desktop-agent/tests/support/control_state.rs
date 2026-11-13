@@ -72,10 +72,15 @@ fn real_files_preserve_live_leases_and_failed_transactions_revoke_them() {
         authority: authority.clone(),
     };
     let mut control = Control::open(Platform::Linux, [31; 16], store, backend).unwrap();
+    let next = std::sync::atomic::AtomicU64::new(0);
     let register = || {
         Request::new(
             NonZeroU64::MIN,
             Command::RegisterProfile {
+                registration_key: format!(
+                    "internal-{}",
+                    next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ),
                 owner: authority.user.clone(),
                 consumers: vec![],
             },

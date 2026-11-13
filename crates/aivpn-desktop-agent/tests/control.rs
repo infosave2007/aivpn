@@ -20,6 +20,191 @@ struct Records {
 #[derive(Clone, Default)]
 struct Store(Rc<RefCell<Records>>);
 
+fn key() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!("local-profile-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+#[test]
+fn retrying_registration_does_not_create_another_profile_or_reinstall_the_backend() {
+    let store = Store::default();
+    let mut service = open(store.clone(), true);
+    let request = || {
+        Request::new(
+            NonZeroU64::MIN,
+            Command::RegisterProfile {
+                owner: user(1000).user,
+                registration_key: "profile-with-lost-reply".into(),
+                consumers: vec![],
+            },
+        )
+    };
+    let first = service.handle(&user(1000), request()).to_json().unwrap();
+    let serial = service.state().serial();
+    store.0.borrow_mut().events.clear();
+    let second = service.handle(&user(1000), request()).to_json().unwrap();
+    assert_eq!(first, second);
+    assert_eq!(service.state().serial(), serial);
+    assert!(store.0.borrow().events.is_empty());
+    drop(service);
+    let mut service = open(store.clone(), true);
+    store.0.borrow_mut().events.clear();
+    assert_eq!(
+        service.handle(&user(1000), request()).to_json().unwrap(),
+        first
+    );
+    assert!(store.0.borrow().events.is_empty());
+    assert_eq!(
+        service.state().profiles().list(&user(1000)).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn dns_without_application_rules_still_requires_a_guard_when_backend_support_is_lost() {
+    let store = Store::default();
+    let mut service = open(store.clone(), true);
+    let profile = registered(&mut service, 1000);
+    call(
+        &mut service,
+        0,
+        Command::SetGlobalDns {
+            profile,
+            acknowledge_outage: true,
+        },
+    );
+    drop(service);
+    store.0.borrow_mut().events.clear();
+    let service = open(store.clone(), false);
+    assert_eq!(service.backend_state(), BackendState::Recovering);
+    assert_eq!(store.0.borrow().events, ["block"]);
+}
+
+#[test]
+fn only_referenced_profiles_are_protected_against_deletion() {
+    let store = Store::default();
+    let mut service = open(store, true);
+    let dns = registered(&mut service, 1000);
+    let traffic = registered(&mut service, 1000);
+    let unused = registered(&mut service, 1000);
+    call(
+        &mut service,
+        0,
+        Command::SetGlobalDns {
+            profile: dns.clone(),
+            acknowledge_outage: true,
+        },
+    );
+    let mut document = policy(1000, &dns);
+    document.default_action = Action::Vpn {
+        profile: traffic.clone(),
+    };
+    let response = call(
+        &mut service,
+        1000,
+        Command::ApplyPolicy {
+            document: document.clone(),
+            expected_generation: None,
+        },
+    );
+    assert!(matches!(response.result(), Outcome::Ok { .. }));
+    expect_error(
+        call(
+            &mut service,
+            1000,
+            Command::DeleteProfile {
+                profile: traffic.clone(),
+            },
+        ),
+        ErrorCode::Conflict,
+    );
+    assert!(matches!(
+        call(
+            &mut service,
+            1000,
+            Command::DeleteProfile { profile: unused }
+        )
+        .result(),
+        Outcome::Ok { .. }
+    ));
+    document.generation = 2;
+    document.default_action = Action::System {};
+    document.rules.push(RuleDocument {
+        id: "all".into(),
+        application: Selector::Any {},
+        destination: None,
+        inherit_children: true,
+        action: Action::Vpn {
+            profile: traffic.clone(),
+        },
+    });
+    let response = call(
+        &mut service,
+        1000,
+        Command::ApplyPolicy {
+            document,
+            expected_generation: Some(1),
+        },
+    );
+    assert!(matches!(response.result(), Outcome::Ok { .. }));
+    expect_error(
+        call(
+            &mut service,
+            1000,
+            Command::DeleteProfile {
+                profile: traffic.clone(),
+            },
+        ),
+        ErrorCode::Conflict,
+    );
+    call(
+        &mut service,
+        1000,
+        Command::RemovePolicy {
+            owner: user(1000).user,
+            expected_generation: 2,
+        },
+    );
+    assert!(matches!(
+        call(
+            &mut service,
+            1000,
+            Command::DeleteProfile { profile: traffic }
+        )
+        .result(),
+        Outcome::Ok { .. }
+    ));
+}
+
+#[test]
+fn exact_snapshot_limit_is_readable_and_one_extra_byte_is_rejected() {
+    let store = Store::default();
+    let mut service = open(store.clone(), true);
+    registered(&mut service, 1000);
+    drop(service);
+    store
+        .0
+        .borrow_mut()
+        .committed
+        .as_mut()
+        .unwrap()
+        .resize(aivpn_desktop_agent::state::MAX_STATE_BYTES, b' ');
+    let service = open(store.clone(), true);
+    assert_eq!(
+        service.state().profiles().list(&user(1000)).unwrap().len(),
+        1
+    );
+    drop(service);
+    store.0.borrow_mut().committed.as_mut().unwrap().push(b' ');
+    let backend = Backend {
+        records: store.clone(),
+        fail: Rc::default(),
+        supported: true,
+    };
+    assert!(Control::open(Platform::Linux, [2; 16], store, backend).is_err());
+}
+
 impl ControlStore for Store {
     fn load(&self, file: StateFile) -> io::Result<Option<Vec<u8>>> {
         let state = self.0.borrow();
@@ -70,6 +255,7 @@ fn failure_before_the_journal_write_cannot_create_a_profile_on_restart() {
             &mut service,
             1000,
             Command::RegisterProfile {
+                registration_key: key(),
                 owner: user(1000).user,
                 consumers: vec![],
             },
@@ -226,6 +412,7 @@ fn windows_metadata_recovery_keeps_sid_ownership_and_policy_revision() {
         Request::new(
             NonZeroU64::MIN,
             Command::RegisterProfile {
+                registration_key: key(),
                 owner: user.user.clone(),
                 consumers: vec![],
             },
@@ -342,6 +529,7 @@ fn failed_guard_is_reported_as_unverified_and_cannot_accept_more_changes() {
             &mut service,
             1000,
             Command::RegisterProfile {
+                registration_key: key(),
                 owner: user(1000).user,
                 consumers: vec![],
             },
@@ -354,6 +542,7 @@ fn failed_guard_is_reported_as_unverified_and_cannot_accept_more_changes() {
             &mut service,
             1000,
             Command::RegisterProfile {
+                registration_key: key(),
                 owner: user(1000).user,
                 consumers: vec![],
             },
@@ -431,6 +620,7 @@ fn read_and_validate_leave_both_journal_and_live_policy_unchanged() {
             &mut service,
             1000,
             Command::RegisterProfile {
+                registration_key: key(),
                 owner: user(1001).user,
                 consumers: vec![],
             },
@@ -547,6 +737,7 @@ fn shared_consumers_can_see_the_profile_without_deleting_it() {
         &mut service,
         0,
         Command::RegisterProfile {
+            registration_key: key(),
             owner: user(1000).user,
             consumers: vec![user(1001).user],
         },
@@ -600,6 +791,7 @@ fn registered(service: &mut Control<Store, Backend>, uid: u32) -> String {
         service,
         uid,
         Command::RegisterProfile {
+            registration_key: key(),
             owner: user(uid).user,
             consumers: vec![],
         },
@@ -747,6 +939,7 @@ fn each_failed_transaction_enters_recovery_and_is_finished_on_restart() {
                 &mut service,
                 1000,
                 Command::RegisterProfile {
+                    registration_key: key(),
                     owner: user(1000).user,
                     consumers: vec![],
                 },
@@ -770,6 +963,7 @@ fn each_failed_transaction_enters_recovery_and_is_finished_on_restart() {
                 &mut service,
                 1000,
                 Command::RegisterProfile {
+                    registration_key: key(),
                     owner: user(1000).user,
                     consumers: vec![],
                 },
@@ -838,6 +1032,7 @@ fn unavailable_backend_never_claims_activation_or_modifies_metadata() {
             &mut service,
             1000,
             Command::RegisterProfile {
+                registration_key: key(),
                 owner: user(1000).user,
                 consumers: vec![],
             },

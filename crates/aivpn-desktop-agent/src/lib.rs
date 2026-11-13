@@ -1,6 +1,7 @@
 //! Локальный канал между desktop-клиентами и привилегированной службой маршрутизации.
 
-pub const MAX_FRAME_BYTES: usize = 128 * 1024;
+// Документ политики до 128 КиБ должен помещаться вместе с оберткой запроса или ответа.
+pub const MAX_FRAME_BYTES: usize = 256 * 1024;
 pub const MAX_FRAME_DESCRIPTORS: usize = 2;
 
 pub mod protocol;

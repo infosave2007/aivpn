@@ -23,6 +23,7 @@ pub enum Command {
     ListProfiles {},
     RegisterProfile {
         owner: Owner,
+        registration_key: String,
         consumers: Vec<Owner>,
     },
     DeleteProfile {

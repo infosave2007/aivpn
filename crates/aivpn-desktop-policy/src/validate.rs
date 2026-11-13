@@ -62,7 +62,7 @@ pub(crate) fn owner(owner: &Owner, platform: Platform) -> Result<(), PolicyError
     }
 }
 
-fn identifier(value: &str) -> Result<(), PolicyError> {
+pub(crate) fn identifier(value: &str) -> Result<(), PolicyError> {
     let bytes = value.as_bytes();
     let valid = bytes.first().is_some_and(u8::is_ascii_alphanumeric)
         && bytes.len() <= 64

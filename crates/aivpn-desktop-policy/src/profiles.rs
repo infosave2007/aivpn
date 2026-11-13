@@ -26,6 +26,8 @@ pub enum ProfileError {
     Capacity,
     #[error("Список доступа содержит повторы или самого владельца")]
     DuplicateGrant,
+    #[error("Ключ регистрации уже использован с другим списком доступа")]
+    RegistrationConflict,
     #[error("Состояние относится к завершенному сеансу профиля")]
     StaleLease,
     #[error("Исчерпан счетчик поколений")]
@@ -108,6 +110,7 @@ impl PreparedAssignment {
 #[derive(Debug)]
 struct Record {
     owner: Owner,
+    registration_key: Option<String>,
     consumers: HashSet<Owner>,
     session: Option<Session>,
     assignment_generation: u64,
@@ -227,9 +230,64 @@ impl ProfileCatalog {
         owner: Owner,
         consumers: Vec<Owner>,
     ) -> Result<String, ProfileError> {
+        self.register_with_key(authority, owner, None, consumers)
+    }
+
+    /// Повтор регистрации того же локального профиля возвращает прежний ID.
+    /// После явного удаления новый профиль всегда получает новый ID службы.
+    pub fn register_stable(
+        &mut self,
+        authority: &Authority,
+        owner: Owner,
+        registration_key: &str,
+        consumers: Vec<Owner>,
+    ) -> Result<String, ProfileError> {
+        validate::identifier(registration_key)?;
+        self.register_with_key(authority, owner, Some(registration_key.into()), consumers)
+    }
+
+    fn register_with_key(
+        &mut self,
+        authority: &Authority,
+        owner: Owner,
+        registration_key: Option<String>,
+        consumers: Vec<Owner>,
+    ) -> Result<String, ProfileError> {
         validate::owner(&owner, self.platform)?;
         validate::authorize(&owner, authority, self.platform)?;
         let consumers = self.validate_grants(&owner, consumers, authority)?;
+        if let Some(key) = registration_key.as_deref() {
+            if let Some(id) = self.existing_registration(&owner, key, &consumers)? {
+                return Ok(id);
+            }
+        }
+        self.insert_profile(owner, registration_key, consumers)
+    }
+
+    fn existing_registration(
+        &self,
+        owner: &Owner,
+        key: &str,
+        consumers: &HashSet<Owner>,
+    ) -> Result<Option<String>, ProfileError> {
+        let found = self.records.iter().find(|(_, record)| {
+            &record.owner == owner && record.registration_key.as_deref() == Some(key)
+        });
+        let Some((id, record)) = found else {
+            return Ok(None);
+        };
+        if &record.consumers != consumers {
+            return Err(ProfileError::RegistrationConflict);
+        }
+        Ok(Some(id.clone()))
+    }
+
+    fn insert_profile(
+        &mut self,
+        owner: Owner,
+        registration_key: Option<String>,
+        consumers: HashSet<Owner>,
+    ) -> Result<String, ProfileError> {
         if self.records.len() >= MAX_PROFILES {
             return Err(ProfileError::Capacity);
         }
@@ -242,6 +300,7 @@ impl ProfileCatalog {
             id.clone(),
             Record {
                 owner,
+                registration_key,
                 consumers,
                 session: None,
                 assignment_generation: 0,

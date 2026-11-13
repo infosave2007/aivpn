@@ -82,6 +82,7 @@ fn control_messages_do_not_need_process_ids_or_secret_configuration() {
     let request = Request::new(
         NonZeroU64::MIN,
         Command::RegisterProfile {
+            registration_key: "protocol-profile".into(),
             owner: Owner::LinuxUser { uid: 1000 },
             consumers: vec![],
         },
@@ -115,4 +116,90 @@ fn profile_readiness_is_returned_without_worker_authority_or_secrets() {
         br#"{"version":1,"id":1,"result":{"outcome":"ok","reply":{"kind":"done","uid":0}}}"#
     )
     .is_err());
+}
+
+#[test]
+fn a_maximum_size_policy_fits_inside_its_control_envelope() {
+    use aivpn_desktop_policy::*;
+    let authority = Authority {
+        user: Owner::LinuxUser { uid: 1000 },
+        machine_admin: false,
+    };
+    let mut document = PolicyDocument {
+        version: 1,
+        id: "maximum".into(),
+        generation: 1,
+        platform: Platform::Linux,
+        owner: authority.user.clone(),
+        default_action: Action::System {},
+        dns: DnsPolicy::SharedVpn {
+            profile: "profile".into(),
+            acknowledge_outage: true,
+        },
+        rules: (0..32)
+            .map(|index| RuleDocument {
+                id: format!("r{index}"),
+                application: Selector::Executable {
+                    path: format!("/{}", "a".repeat(4095)),
+                },
+                destination: None,
+                inherit_children: true,
+                action: Action::Block {},
+            })
+            .collect(),
+    };
+    let mut excess = serde_json::to_vec(&document).unwrap().len() - 128 * 1024;
+    for rule in document.rules.iter_mut().rev() {
+        if let Selector::Executable { path } = &mut rule.application {
+            let removed = excess.min(path.len() - 2);
+            path.truncate(path.len() - removed);
+            excess -= removed;
+        }
+    }
+    assert_eq!(excess, 0);
+    assert_eq!(serde_json::to_vec(&document).unwrap().len(), 128 * 1024);
+    Policy::validate(document.clone(), &authority).unwrap();
+    let request = Request::new(
+        NonZeroU64::MIN,
+        Command::ApplyPolicy {
+            document,
+            expected_generation: None,
+        },
+    );
+    let bytes = request.to_json().unwrap();
+    assert!(bytes.len() > 128 * 1024);
+    assert!(matches!(
+        Request::from_json(&bytes).unwrap().command(),
+        Command::ApplyPolicy { .. }
+    ));
+}
+
+#[test]
+fn exact_transport_boundary_accepts_a_complete_json_message() {
+    let request = Request::new(NonZeroU64::MIN, Command::Status {});
+    let mut bytes = request.to_json().unwrap();
+    bytes.resize(aivpn_desktop_agent::MAX_FRAME_BYTES, b' ');
+    assert!(matches!(
+        Request::from_json(&bytes).unwrap().command(),
+        Command::Status {}
+    ));
+    let overhead = Request::new(
+        NonZeroU64::MIN,
+        Command::DeleteProfile {
+            profile: String::new(),
+        },
+    )
+    .to_json()
+    .unwrap()
+    .len();
+    let request = Request::new(
+        NonZeroU64::MIN,
+        Command::DeleteProfile {
+            profile: "x".repeat(aivpn_desktop_agent::MAX_FRAME_BYTES - overhead),
+        },
+    );
+    assert_eq!(
+        request.to_json().unwrap().len(),
+        aivpn_desktop_agent::MAX_FRAME_BYTES
+    );
 }

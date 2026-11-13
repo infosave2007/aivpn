@@ -25,6 +25,8 @@ struct Snapshot {
 struct StoredProfile {
     id: String,
     owner: Owner,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registration_key: Option<String>,
     consumers: Vec<Owner>,
     assignment_generation: u64,
     assignment: Option<ProfileAssignment>,
@@ -65,6 +67,7 @@ impl ProfileCatalog {
                 StoredProfile {
                     id: id.clone(),
                     owner: record.owner.clone(),
+                    registration_key: record.registration_key.clone(),
                     consumers,
                     assignment_generation: record.assignment_generation,
                     assignment: record.assignment,
@@ -111,6 +114,7 @@ impl ProfileCatalog {
             machine_admin: true,
         };
         let consumers = self.validate_grants(&stored.owner, stored.consumers, &authority)?;
+        self.check_stored_registration(&stored.owner, stored.registration_key.as_deref())?;
         if stored.assignment.is_some() != (stored.assignment_generation > 0)
             || stored.assignment.is_some_and(|value| !value.valid())
         {
@@ -120,12 +124,29 @@ impl ProfileCatalog {
             stored.id,
             Record {
                 owner: stored.owner,
+                registration_key: stored.registration_key,
                 consumers,
                 session: None,
                 assignment_generation: stored.assignment_generation,
                 assignment: stored.assignment,
             },
         );
+        Ok(())
+    }
+
+    fn check_stored_registration(
+        &self,
+        owner: &Owner,
+        key: Option<&str>,
+    ) -> Result<(), ProfileError> {
+        if let Some(key) = key {
+            validate::identifier(key)?;
+            if self.records.values().any(|record| {
+                &record.owner == owner && record.registration_key.as_deref() == Some(key)
+            }) {
+                return Err(ProfileError::InvalidMetadata);
+            }
+        }
         Ok(())
     }
 
