@@ -47,6 +47,54 @@ fn target() -> IpAddr {
 }
 
 #[test]
+fn local_vpn_destinations_stay_local_without_requiring_a_ready_profile() {
+    for destination in ["127.0.0.1", "127.99.8.7", "::1", "::ffff:127.0.0.1"] {
+        for default in [false, true] {
+            let mut document = document();
+            if default {
+                document.default_action = document.rules.remove(0).action;
+            }
+            let policy = Policy::validate(document, &authority()).unwrap();
+            let decision = policy.decide(
+                &process("/usr/bin/browser", 1000),
+                destination.parse().unwrap(),
+                |_, _| panic!("local traffic must not consult VPN readiness"),
+            );
+            assert_eq!(decision.effective, Action::System);
+            assert!(matches!(decision.requested, Action::Vpn { .. }));
+            assert_eq!(decision.reason, DecisionReason::LocalDestination);
+            assert_eq!(decision.rule_id.is_none(), default);
+        }
+    }
+}
+
+#[test]
+fn explicit_block_also_blocks_loopback_and_nearby_addresses_are_not_local() {
+    let mut blocked = document();
+    blocked.rules[0].action = Action::Block;
+    let blocked = Policy::validate(blocked, &authority()).unwrap();
+    let vpn = Policy::validate(document(), &authority()).unwrap();
+    for destination in ["127.0.0.1", "::1"] {
+        let decision = blocked.decide(
+            &process("/usr/bin/browser", 1000),
+            destination.parse().unwrap(),
+            |_, _| true,
+        );
+        assert_eq!(decision.effective, Action::Block);
+        assert_eq!(decision.reason, DecisionReason::MatchedRule);
+    }
+    for destination in ["126.255.255.255", "128.0.0.0", "::", "::2", "fe80::1"] {
+        let decision = vpn.decide(
+            &process("/usr/bin/browser", 1000),
+            destination.parse().unwrap(),
+            |_, _| false,
+        );
+        assert_eq!(decision.effective, Action::Block);
+        assert_eq!(decision.reason, DecisionReason::VpnUnavailable);
+    }
+}
+
+#[test]
 fn selected_application_uses_vpn_and_others_keep_system_path() {
     let policy = Policy::validate(document(), &authority()).unwrap();
     let selected = policy.decide(&process("/usr/bin/browser", 1000), target(), |_, _| true);

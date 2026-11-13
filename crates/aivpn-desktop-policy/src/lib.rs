@@ -118,6 +118,7 @@ pub enum DecisionReason {
     VpnUnavailable,
     UnresolvedIdentity,
     UnresolvedAncestry,
+    LocalDestination,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,58 +192,35 @@ impl Policy {
     ) -> Decision {
         let destination = network::canonical_ip(destination);
         let vpn_available = |profile: &str| vpn_available(profile, destination);
-        if self.document.owner != Owner::Machine && self.document.owner != process.owner {
-            return self.decision(
-                None,
-                &Action::System,
-                DecisionReason::OutsideOwner,
+        let decide = |rule_id, requested, reason| {
+            self.decision(
+                rule_id,
+                requested,
+                reason,
+                destination.is_loopback(),
                 &vpn_available,
-            );
+            )
+        };
+        if self.document.owner != Owner::Machine && self.document.owner != process.owner {
+            return decide(None, &Action::System, DecisionReason::OutsideOwner);
         }
         if ancestors.len() > 32 {
-            return self.decision(
-                None,
-                &Action::Block,
-                DecisionReason::UnresolvedAncestry,
-                &vpn_available,
-            );
+            return decide(None, &Action::Block, DecisionReason::UnresolvedAncestry);
         }
         if matcher::unresolved_identity(self, process, destination) {
-            return self.decision(
-                None,
-                &Action::Block,
-                DecisionReason::UnresolvedIdentity,
-                &vpn_available,
-            );
+            return decide(None, &Action::Block, DecisionReason::UnresolvedIdentity);
         }
         let selection = match matcher::select(self, process, ancestors, destination) {
             Ok(selection) => selection,
-            Err(()) => {
-                return self.decision(
-                    None,
-                    &Action::Block,
-                    DecisionReason::UnresolvedAncestry,
-                    &vpn_available,
-                )
-            }
+            Err(()) => return decide(None, &Action::Block, DecisionReason::UnresolvedAncestry),
         };
         if let Some((index, depth)) = selection {
             let rule = &self.document.rules[index];
-            let mut decision = self.decision(
-                Some(&rule.id),
-                &rule.action,
-                DecisionReason::MatchedRule,
-                &vpn_available,
-            );
+            let mut decision = decide(Some(&rule.id), &rule.action, DecisionReason::MatchedRule);
             decision.inherited_depth = (depth > 0).then_some(depth as u8);
             return decision;
         }
-        self.decision(
-            None,
-            &self.document.default_action,
-            DecisionReason::Default,
-            &vpn_available,
-        )
+        decide(None, &self.document.default_action, DecisionReason::Default)
     }
 
     fn decision(
@@ -250,9 +228,14 @@ impl Policy {
         rule_id: Option<&String>,
         requested: &Action,
         mut reason: DecisionReason,
+        local: bool,
         available: &impl Fn(&str) -> bool,
     ) -> Decision {
         let effective = match requested {
+            Action::Vpn { .. } if local => {
+                reason = DecisionReason::LocalDestination;
+                Action::System
+            }
             Action::Vpn { profile } if !available(profile) => {
                 reason = DecisionReason::VpnUnavailable;
                 Action::Block
