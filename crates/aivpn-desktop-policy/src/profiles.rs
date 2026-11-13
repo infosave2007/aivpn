@@ -1,3 +1,5 @@
+mod storage;
+
 use crate::{network, validate, Action, Authority, Owner, Platform, Policy, PolicyError};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -24,11 +26,14 @@ pub enum ProfileError {
     StaleLease,
     #[error("Исчерпан счетчик поколений")]
     GenerationExhausted,
+    #[error("Повреждены сохраненные данные каталога профилей")]
+    InvalidMetadata,
     #[error("Некорректное назначение адресов или интерфейса VPN")]
     InvalidAssignment,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileAssignment {
     pub interface_id: u64,
     pub ipv4: Ipv4Addr,
@@ -228,13 +233,7 @@ impl ProfileCatalog {
             .records
             .get_mut(&lease.profile)
             .ok_or(ProfileError::NotFound)?;
-        if !record
-            .session
-            .as_ref()
-            .is_some_and(|session| Arc::ptr_eq(&session.identity, &lease.identity))
-        {
-            return Err(ProfileError::StaleLease);
-        }
+        record.session_for(lease)?;
         Ok(record)
     }
 
@@ -271,9 +270,12 @@ impl ProfileCatalog {
         })
     }
 
-    pub fn commit_ready(&mut self, prepared: PreparedAssignment) -> Result<(), ProfileError> {
-        let record = self.leased_record(&prepared.lease)?;
-        let session = record.session.as_mut().ok_or(ProfileError::StaleLease)?;
+    fn check_preparation(&self, prepared: &PreparedAssignment) -> Result<(), ProfileError> {
+        let record = self
+            .records
+            .get(&prepared.lease.profile)
+            .ok_or(ProfileError::NotFound)?;
+        let session = record.session_for(&prepared.lease)?;
         if !session
             .preparation
             .as_ref()
@@ -282,6 +284,13 @@ impl ProfileCatalog {
         {
             return Err(ProfileError::StaleLease);
         }
+        Ok(())
+    }
+
+    pub fn commit_ready(&mut self, prepared: PreparedAssignment) -> Result<(), ProfileError> {
+        self.check_preparation(&prepared)?;
+        let record = self.leased_record(&prepared.lease)?;
+        let session = record.session.as_mut().ok_or(ProfileError::StaleLease)?;
         record.assignment_generation = prepared.generation;
         record.assignment = Some(prepared.assignment);
         session.preparation = None;
@@ -311,5 +320,14 @@ impl ProfileCatalog {
         validate::authorize(&record.owner, authority)?;
         self.records.remove(profile);
         Ok(())
+    }
+}
+
+impl Record {
+    fn session_for(&self, lease: &ProfileLease) -> Result<&Session, ProfileError> {
+        self.session
+            .as_ref()
+            .filter(|session| Arc::ptr_eq(&session.identity, &lease.identity))
+            .ok_or(ProfileError::StaleLease)
     }
 }
