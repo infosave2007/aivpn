@@ -1,3 +1,4 @@
+mod runtime;
 mod snapshot;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -253,6 +254,7 @@ impl<S: ControlStore, B: RoutingBackend> Control<S, B> {
         pending
             || self.state.policies.policies().next().is_some()
             || self.state.profiles.global_dns_profile().is_some()
+            || self.state.profiles.has_recorded_assignments()
     }
 
     fn recover(&mut self, pending: bool) {
@@ -382,11 +384,20 @@ impl<S: ControlStore, B: RoutingBackend> Control<S, B> {
     }
 
     fn commit(&mut self, candidate: &ControlState) -> Result<(), ErrorCode> {
+        let bytes = self.stage(candidate)?;
+        self.install_staged(candidate, &bytes)
+    }
+
+    fn stage(&mut self, candidate: &ControlState) -> Result<Vec<u8>, ErrorCode> {
         let bytes = candidate.encode().map_err(|_| ErrorCode::Storage)?;
         if self.store.replace(StateFile::Pending, &bytes).is_err() {
             self.fail_closed();
             return Err(ErrorCode::Storage);
         }
+        Ok(bytes)
+    }
+
+    fn install_staged(&mut self, candidate: &ControlState, bytes: &[u8]) -> Result<(), ErrorCode> {
         if self
             .backend
             .install(candidate, &self.state.profiles)
@@ -397,7 +408,7 @@ impl<S: ControlStore, B: RoutingBackend> Control<S, B> {
         }
         if self
             .store
-            .replace(StateFile::Committed, &bytes)
+            .replace(StateFile::Committed, bytes)
             .and_then(|()| self.store.clear_pending())
             .is_err()
         {

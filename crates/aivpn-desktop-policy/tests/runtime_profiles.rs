@@ -36,11 +36,13 @@ fn runtime_snapshot_distinguishes_prepared_live_and_disconnected_assignments() {
     assert_eq!(initial[0].assignment_generation, 0);
     assert!(!initial[0].ready_ipv4);
     assert!(!initial[0].ready_ipv6);
+    assert!(!catalog.has_recorded_assignments());
 
     let lease = catalog.begin_session(&id, &user(1000)).unwrap();
     let assigned = assignment(42, Some("fd67::2".parse().unwrap()));
     let prepared = catalog.prepare_assignment(&lease, assigned).unwrap();
     assert_eq!(catalog.runtime_profiles(&administrator()).unwrap(), initial);
+    assert!(!catalog.has_recorded_assignments());
     let generation = prepared.generation();
     catalog.commit_ready(prepared).unwrap();
     let live = catalog.runtime_profiles(&administrator()).unwrap();
@@ -48,6 +50,7 @@ fn runtime_snapshot_distinguishes_prepared_live_and_disconnected_assignments() {
     assert_eq!(live[0].assignment_generation, generation);
     assert!(live[0].ready_ipv4);
     assert!(live[0].ready_ipv6);
+    assert!(catalog.has_recorded_assignments());
 
     let restored =
         ProfileCatalog::restore_metadata(Platform::Linux, &catalog.store_metadata().unwrap())
@@ -64,6 +67,7 @@ fn runtime_snapshot_distinguishes_prepared_live_and_disconnected_assignments() {
     assert_eq!(disconnected[0].assignment_generation, generation);
     assert!(!disconnected[0].ready_ipv4);
     assert!(!disconnected[0].ready_ipv6);
+    assert!(catalog.has_recorded_assignments());
     assert!(live[0].ready_ipv4);
 
     let replacement = catalog.begin_session(&id, &user(1000)).unwrap();
@@ -85,6 +89,8 @@ fn runtime_snapshot_distinguishes_prepared_live_and_disconnected_assignments() {
     let invalidated = catalog.runtime_profiles(&administrator()).unwrap();
     assert!(!invalidated[0].ready_ipv4);
     assert!(!invalidated[0].ready_ipv6);
+    catalog.remove(&id, &user(1000)).unwrap();
+    assert!(!catalog.has_recorded_assignments());
 }
 
 #[test]
@@ -170,4 +176,51 @@ fn windows_runtime_snapshot_requires_windows_administrative_authority() {
     ));
     assert!(catalog.runtime_profiles(&administrator()).is_err());
     assert_eq!(catalog.runtime_profiles(&windows_admin).unwrap()[0].id, id);
+}
+
+#[test]
+fn session_capability_reads_only_its_current_catalog_session() {
+    let mut catalog = ProfileCatalog::new(Platform::Linux, [76; 16]);
+    let id = catalog
+        .register(&user(1000), user(1000).user, vec![])
+        .unwrap();
+    let lease = catalog.begin_session(&id, &user(1000)).unwrap();
+    assert_eq!(catalog.session_profile(&lease).unwrap().id, id);
+    assert!(!catalog.session_profile(&lease).unwrap().ready_ipv4);
+    let prepared = catalog
+        .prepare_assignment(&lease, assignment(42, None))
+        .unwrap();
+    catalog.commit_ready(prepared).unwrap();
+    assert_eq!(
+        catalog.session_profile(&lease).unwrap(),
+        catalog.runtime_profiles(&administrator()).unwrap()[0]
+    );
+
+    let mut foreign = ProfileCatalog::new(Platform::Linux, [76; 16]);
+    let foreign_id = foreign
+        .register(&user(1000), user(1000).user, vec![])
+        .unwrap();
+    assert_eq!(foreign_id, id);
+    let foreign_lease = foreign.begin_session(&foreign_id, &user(1000)).unwrap();
+    assert!(matches!(
+        catalog.session_profile(&foreign_lease),
+        Err(ProfileError::StaleLease)
+    ));
+    let empty = ProfileCatalog::new(Platform::Linux, [76; 16]);
+    assert!(matches!(
+        empty.session_profile(&lease),
+        Err(ProfileError::NotFound)
+    ));
+
+    let replacement = catalog.begin_session(&id, &user(1000)).unwrap();
+    assert!(matches!(
+        catalog.session_profile(&lease),
+        Err(ProfileError::StaleLease)
+    ));
+    assert!(!catalog.session_profile(&replacement).unwrap().ready_ipv4);
+    catalog.disconnect(&replacement).unwrap();
+    assert!(matches!(
+        catalog.session_profile(&replacement),
+        Err(ProfileError::StaleLease)
+    ));
 }

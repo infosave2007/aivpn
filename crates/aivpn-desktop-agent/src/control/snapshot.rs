@@ -1,6 +1,9 @@
 use super::{ControlState, ControlStore};
+use crate::protocol::ErrorCode;
 use crate::state::{StateFile, MAX_STATE_BYTES};
-use aivpn_desktop_policy::{Authority, Owner, Platform, PolicyRegistry, ProfileCatalog};
+use aivpn_desktop_policy::{
+    Authority, Owner, Platform, PolicyRegistry, PreparedAssignment, ProfileCatalog,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::io;
@@ -17,16 +20,35 @@ struct Snapshot {
 
 impl ControlState {
     pub(super) fn encode(&self) -> io::Result<Vec<u8>> {
+        self.encode_profiles(
+            self.serial,
+            &self.profiles.store_metadata().map_err(invalid)?,
+        )
+    }
+
+    fn encode_profiles(&self, serial: u64, profiles: &[u8]) -> io::Result<Vec<u8>> {
         let snapshot = Snapshot {
             version: 1,
             platform: self.platform,
-            serial: self.serial,
-            profiles: serde_json::from_slice(&self.profiles.store_metadata().map_err(invalid)?)?,
+            serial,
+            profiles: serde_json::from_slice(profiles)?,
             policies: serde_json::from_slice(&self.policies.store_metadata().map_err(invalid)?)?,
         };
         let bytes = serde_json::to_vec(&snapshot)?;
         check_length(&bytes)?;
         Ok(bytes)
+    }
+
+    pub(super) fn with_assignment(&self, prepared: &PreparedAssignment) -> Result<Self, ErrorCode> {
+        let serial = self.serial.checked_add(1).ok_or(ErrorCode::Capacity)?;
+        let profiles = self
+            .profiles
+            .store_metadata_for_assignment(prepared)
+            .map_err(super::profile_error)?;
+        let bytes = self
+            .encode_profiles(serial, &profiles)
+            .map_err(|_| ErrorCode::Storage)?;
+        Self::decode(self.platform, &bytes).map_err(|_| ErrorCode::Storage)
     }
 
     pub(super) fn decode(platform: Platform, bytes: &[u8]) -> io::Result<Self> {

@@ -150,6 +150,13 @@ impl ProfileCatalog {
         self.namespace.to_be_bytes()
     }
 
+    /// Прежнее назначение может оставлять ресурсы защиты даже после завершения сеанса.
+    pub fn has_recorded_assignments(&self) -> bool {
+        self.records
+            .values()
+            .any(|record| record.assignment.is_some())
+    }
+
     pub fn new(platform: Platform, namespace: [u8; 16]) -> Self {
         Self {
             platform,
@@ -209,6 +216,16 @@ impl ProfileCatalog {
             .collect::<Vec<_>>();
         profiles.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         Ok(profiles)
+    }
+
+    /// Право сеанса открывает только соответствующий профиль, без доступа к остальному каталогу.
+    pub fn session_profile(&self, lease: &ProfileLease) -> Result<RuntimeProfile, ProfileError> {
+        let record = self
+            .records
+            .get(&lease.profile)
+            .ok_or(ProfileError::NotFound)?;
+        record.session_for(lease)?;
+        Ok(record.runtime_profile(&lease.profile))
     }
 
     pub fn validate_authority(&self, authority: &Authority) -> Result<(), ProfileError> {
@@ -398,7 +415,8 @@ impl ProfileCatalog {
             .records
             .get_mut(profile)
             .ok_or(ProfileError::NotFound)?;
-        validate::authorize(&record.owner, authority, self.platform)?;
+        validate::authorize(&record.owner, authority, self.platform)
+            .map_err(|_| ProfileError::AccessDenied)?;
         let identity = Arc::new(SessionIdentity);
         record.session = Some(Session {
             identity: identity.clone(),
