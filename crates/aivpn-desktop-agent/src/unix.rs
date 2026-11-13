@@ -12,6 +12,7 @@ pub use process::PeerProcess;
 
 mod control_client;
 pub mod rpc;
+pub mod service;
 pub use control_client::{call_root_control, connect_root_control};
 
 const MARKER: u8 = 0xa1;
