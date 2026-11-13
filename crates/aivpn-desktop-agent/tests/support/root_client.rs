@@ -1,8 +1,69 @@
 use super::*;
-use aivpn_desktop_agent::unix::call_root_control;
+use aivpn_desktop_agent::unix::{call_root_control, connect_root_control};
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::time::Duration;
+
+#[test]
+fn a_full_service_socket_queue_does_not_block_the_control_client() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixListener;
+    struct Directory(std::path::PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = Directory(std::env::temp_dir().join(format!(
+        "aivpn-control-queue-{}-{nonce}",
+        std::process::id()
+    )));
+    std::fs::create_dir(&directory.0).unwrap();
+    let path = directory.0.join("control.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let _queued = UnixStream::connect(&path).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "root_client::full_queue_probe_child",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env("AIVPN_CONTROL_QUEUE_TEST_SOCKET", &path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore]
+fn full_queue_probe_child() {
+    let path =
+        std::path::PathBuf::from(std::env::var_os("AIVPN_CONTROL_QUEUE_TEST_SOCKET").unwrap());
+    // Таймер действует только в отдельном процессе теста.
+    unsafe { libc::alarm(2) };
+    let request = Request::new(NonZeroU64::MIN, Command::Status {});
+    let before = std::fs::read_dir("/proc/self/fd").unwrap().count();
+    for _ in 0..1000 {
+        assert_eq!(
+            connect_root_control(&path, &request).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+    unsafe { libc::alarm(0) };
+    assert_eq!(std::fs::read_dir("/proc/self/fd").unwrap().count(), before);
+}
 
 #[test]
 fn a_non_root_endpoint_receives_no_request() {

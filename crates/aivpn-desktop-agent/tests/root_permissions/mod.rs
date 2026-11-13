@@ -1,5 +1,6 @@
 use super::*;
 use std::fs::{self, Permissions};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
@@ -160,12 +161,22 @@ fn unprivileged_rpc_child() {
         .parse::<u32>()
         .unwrap();
     assert_eq!(unsafe { libc::geteuid() }, if namespace { 0 } else { uid });
+    let input = (!namespace).then(|| {
+        let saved = unsafe { libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 3) };
+        assert!(saved >= 0);
+        assert_eq!(unsafe { libc::close(0) }, 0);
+        unsafe { OwnedFd::from_raw_fd(saved) }
+    });
     let send = |command| {
-        let connection = UnixStream::connect(&socket).unwrap();
         let request = Request::new(NonZeroU64::MIN, command);
         if !namespace {
-            return aivpn_desktop_agent::unix::call_root_control(connection, &request).unwrap();
+            return aivpn_desktop_agent::unix::connect_root_control(
+                std::path::Path::new(&socket),
+                &request,
+            )
+            .unwrap();
         }
+        let connection = UnixStream::connect(&socket).unwrap();
         let mut stream = LocalStream::new(connection);
         // В дочернем user namespace UID root-службы не отображается в локальную таблицу.
         assert_ne!(stream.peer_credentials().unwrap().uid, 0);
@@ -210,4 +221,7 @@ fn unprivileged_rpc_child() {
             code: ErrorCode::AccessDenied
         }
     ));
+    if let Some(input) = input {
+        assert_eq!(unsafe { libc::dup2(input.as_raw_fd(), 0) }, 0);
+    }
 }

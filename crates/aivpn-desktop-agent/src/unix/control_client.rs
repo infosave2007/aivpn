@@ -1,8 +1,63 @@
 use super::{rpc::invalid_message, Frame, LocalStream};
 use crate::protocol::{Request, Response};
 use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::time::Duration;
+
+/// Переполненная очередь службы возвращает WouldBlock, не задерживая интерфейс.
+pub fn connect_root_control(path: &Path, request: &Request) -> io::Result<Response> {
+    require_initial_namespace()?;
+    call_root_control(connect_socket(path)?, request)
+}
+
+fn socket_address(path: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
+    let bytes = path.as_os_str().as_bytes();
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if !path.is_absolute() || bytes.contains(&0) || bytes.len() >= address.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Некорректный путь управляющего сокета",
+        ));
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (target, source) in address.sun_path.iter_mut().zip(bytes) {
+        *target = *source as libc::c_char;
+    }
+    let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    Ok((address, length as libc::socklen_t))
+}
+
+fn connect_socket(path: &Path) -> io::Result<UnixStream> {
+    let (address, length) = socket_address(path)?;
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let descriptor = unsafe { OwnedFd::from_raw_fd(raw) };
+    // Адрес проверен; его буфер и дескриптор живы до завершения connect.
+    if unsafe {
+        libc::connect(
+            descriptor.as_raw_fd(),
+            (&address as *const libc::sockaddr_un).cast(),
+            length,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let stream = UnixStream::from(descriptor);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
 
 /// Один запрос к root-службе. Соединение закрывается после ответа или ошибки.
 pub fn call_root_control(stream: UnixStream, request: &Request) -> io::Result<Response> {

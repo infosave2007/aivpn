@@ -1,4 +1,46 @@
 use super::*;
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
+
+#[test]
+fn unix_socket_paths_preserve_bytes_and_reject_truncation_or_nuls() {
+    for bytes in [
+        b"/run/aivpn/control.sock".to_vec(),
+        b"/socket-\xff".to_vec(),
+    ] {
+        let path = std::path::PathBuf::from(OsString::from_vec(bytes.clone()));
+        let (address, length) = socket_address(&path).unwrap();
+        assert_eq!(address.sun_family, libc::AF_UNIX as libc::sa_family_t);
+        assert_eq!(
+            address.sun_path[..bytes.len()]
+                .iter()
+                .map(|byte| *byte as u8)
+                .collect::<Vec<_>>(),
+            bytes
+        );
+        assert_eq!(address.sun_path[bytes.len()], 0);
+        assert_eq!(
+            length as usize,
+            std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1
+        );
+    }
+    let capacity = unsafe { std::mem::zeroed::<libc::sockaddr_un>() }
+        .sun_path
+        .len();
+    for bytes in [
+        b"relative.sock".to_vec(),
+        b"/bad\0.sock".to_vec(),
+        vec![b'/'; capacity],
+        vec![],
+    ] {
+        let path = std::path::PathBuf::from(OsString::from_vec(bytes));
+        assert_eq!(
+            socket_address(&path).err().unwrap().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    socket_address(Path::new(&"/".repeat(capacity - 1))).unwrap();
+}
 
 #[test]
 fn mapped_root_must_not_be_confused_with_the_initial_user_namespace() {
