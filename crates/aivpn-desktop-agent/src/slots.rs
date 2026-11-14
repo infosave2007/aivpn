@@ -100,6 +100,13 @@ impl<S: ControlStore> KernelSlotStore<S> {
         self.namespace
     }
 
+    pub(crate) fn ensure_available(&self) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io::Error::other("Хранилище требует повторного открытия"));
+        }
+        Ok(())
+    }
+
     /// Хранилище принадлежит только нумерации и должно иметь единственного писателя.
     pub fn open(store: S, namespace: [u8; 16], state: KernelState) -> io::Result<Self> {
         if store.load(StateFile::Pending)?.is_some() {
@@ -127,9 +134,7 @@ impl<S: ControlStore> KernelSlotStore<S> {
         &mut self,
         required: &BTreeSet<SlotKey>,
     ) -> io::Result<BTreeMap<SlotKey, NonZeroU32>> {
-        if self.poisoned {
-            return Err(io::Error::other("Хранилище требует повторного открытия"));
-        }
+        self.ensure_available()?;
         validate_keys(required.iter())?;
         let mut next = self.next;
         let mut bindings = BTreeMap::new();

@@ -47,6 +47,12 @@ impl Completion {
 }
 
 impl RecoveredKernel {
+    pub(super) fn map(&self, name: &CStr) -> io::Result<&OwnedFd> {
+        self._resources
+            .get(&qualified(c"maps", name))
+            .ok_or_else(invalid_object)
+    }
+
     pub fn open_existing(namespace: [u8; 16]) -> io::Result<Self> {
         let directory = open_namespace(namespace)?;
         require_names(

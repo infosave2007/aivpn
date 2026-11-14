@@ -48,18 +48,29 @@ pub(super) struct PinTransaction {
 
 impl PinnedKernel {
     pub fn install_new(namespace: [u8; 16]) -> io::Result<Self> {
+        Self::install_reserved(namespace, || Ok(())).map(|(kernel, ())| kernel)
+    }
+
+    pub(super) fn install_reserved<T>(
+        namespace: [u8; 16],
+        prepare: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<(Self, T)> {
         // Резервируем namespace до load/attach: старые hooks могут занимать
         // ту же точку netfilter и должны восстанавливаться, а не заменяться.
         let mut pins = PinTransaction::create(namespace)?;
+        let prepared = prepare()?;
         let programs = KernelImage::open()?
             .load()?
             .attach_pinned_root_hooks(&mut pins)?;
         pins.pin_metadata(namespace)?;
         pins.committed = true;
-        Ok(PinnedKernel {
-            _programs: programs,
-            _pins: pins,
-        })
+        Ok((
+            PinnedKernel {
+                _programs: programs,
+                _pins: pins,
+            },
+            prepared,
+        ))
     }
 }
 

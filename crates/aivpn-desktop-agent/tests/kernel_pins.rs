@@ -7,6 +7,264 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+#[test]
+#[ignore = "Нужен изолированный стенд с bpffs и BPF LSM"]
+fn new_writer_cannot_initialize_counter_for_existing_kernel() {
+    require_native_guest();
+    use aivpn_desktop_agent::linux::kernel::KernelWriter;
+    use aivpn_desktop_agent::state::{StateDirectory, StateFile};
+    use std::os::unix::fs::DirBuilderExt;
+    let state = Path::new("/lab/kernel-writer-existing-state");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(state)
+        .unwrap();
+    let _pinned = PinnedKernel::install_new([0x3c; 16]).unwrap();
+    let path = PathBuf::from("/sys/fs/bpf/aivpn_app_routes").join("3c".repeat(16));
+    let _cleanup = OwnPins(path.clone());
+    let link = identity(&path.join("links/root_00"));
+    assert!(KernelWriter::install_new([0x3c; 16], StateDirectory::open(state).unwrap()).is_err());
+    let store = StateDirectory::open(state).unwrap();
+    assert!(
+        store.load(StateFile::Committed).unwrap().is_none(),
+        "Отказ новой установки не должен создавать счетчик для прежнего ядра"
+    );
+    assert!(KernelWriter::open_existing([0x3c; 16], store).is_err());
+    assert_eq!(identity(&path.join("links/root_00")), link);
+    std::fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
+#[ignore = "Нужен изолированный стенд с bpffs и BPF LSM"]
+fn durable_writer_installs_compiled_policy_and_recovers_without_reset() {
+    require_native_guest();
+    use aivpn_desktop_agent::linux::kernel::KernelWriter;
+    use aivpn_desktop_agent::state::StateDirectory;
+    use aivpn_desktop_policy::*;
+    use std::os::unix::fs::DirBuilderExt;
+    let state = Path::new("/lab/kernel-writer-state");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(state)
+        .unwrap();
+    let (mut catalog, mut registry, authority) = writer_inputs(Action::Block {});
+    let mut writer =
+        KernelWriter::install_new([0x3b; 16], StateDirectory::open(state).unwrap()).unwrap();
+    let path = PathBuf::from("/sys/fs/bpf/aivpn_app_routes").join("3b".repeat(16));
+    let _cleanup = OwnPins(path.clone());
+    assert!(StateDirectory::open(state).is_err());
+    let plan = writer.prepare(&registry, &catalog, &authority).unwrap();
+    let bindings = plan.bindings().profiles.clone();
+    user_probe(false);
+    writer.write_policy(&plan.policies()[0]).unwrap();
+    user_probe(true);
+    for (generation, action, blocked) in
+        [(2, Action::System {}, false), (3, Action::Block {}, true)]
+    {
+        let mut doc = registry
+            .get(&Owner::LinuxUser { uid: 1000 })
+            .unwrap()
+            .document()
+            .clone();
+        doc.generation = generation;
+        doc.default_action = action;
+        let prepared = registry
+            .prepare(doc, &authority, Some(generation - 1))
+            .unwrap();
+        registry.commit(prepared).unwrap();
+        let update = writer.prepare(&registry, &catalog, &authority).unwrap();
+        writer.write_policy(&update.policies()[0]).unwrap();
+        user_probe(blocked);
+    }
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0);
+    if child == 0 {
+        let refused = writer
+            .withdraw_policy(&Owner::LinuxUser { uid: 1000 })
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
+        unsafe { libc::_exit(if refused { 0 } else { 1 }) };
+    }
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert_eq!(status, 0, "Копия писателя после fork не должна менять ядро");
+    user_probe(true);
+    let link = identity(&path.join("links/root_00"));
+    drop(writer);
+    user_probe(true);
+    for fault in ["write-error", "sync-directory"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "writer_state_fault_child",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env("LD_PRELOAD", "/lab/kernel-state-faults.so")
+            .env("AIVPN_STATE_FAULT", fault)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{fault}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        user_probe(true);
+    }
+    let mut writer =
+        KernelWriter::open_existing([0x3b; 16], StateDirectory::open(state).unwrap()).unwrap();
+    assert_eq!(
+        writer
+            .prepare(&registry, &catalog, &authority)
+            .unwrap()
+            .bindings()
+            .profiles,
+        bindings
+    );
+    assert_eq!(identity(&path.join("links/root_00")), link);
+    user_probe(true);
+    assert!(writer
+        .withdraw_policy(&Owner::WindowsUser {
+            sid: "S-1-5-21-1000".into()
+        })
+        .is_err());
+    user_probe(true);
+    writer
+        .withdraw_policy(&Owner::LinuxUser { uid: 1000 })
+        .unwrap();
+    writer
+        .withdraw_policy(&Owner::LinuxUser { uid: 1000 })
+        .unwrap();
+    user_probe(false);
+    probe_machine_policy(&mut writer, &mut catalog, &authority);
+    drop(writer);
+    std::fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
+#[ignore = "Дочерний процесс проверки отказа хранилища писателя"]
+fn writer_state_fault_child() {
+    require_native_guest();
+    assert!(std::env::var_os("AIVPN_STATE_FAULT").is_some());
+    use aivpn_desktop_agent::linux::kernel::KernelWriter;
+    use aivpn_desktop_agent::state::StateDirectory;
+    use aivpn_desktop_policy::*;
+    let (catalog, mut registry, authority) = writer_inputs(Action::System {});
+    let mut writer = KernelWriter::open_existing(
+        [0x3b; 16],
+        StateDirectory::open(Path::new("/lab/kernel-writer-state")).unwrap(),
+    )
+    .unwrap();
+    let old = writer.prepare(&registry, &catalog, &authority).unwrap();
+    let mut doc = registry
+        .get(&Owner::LinuxUser { uid: 1000 })
+        .unwrap()
+        .document()
+        .clone();
+    doc.generation = 2;
+    doc.rules.push(RuleDocument {
+        id: "new-app".into(),
+        application: Selector::Executable {
+            path: "/usr/bin/new-app".into(),
+        },
+        destination: None,
+        inherit_children: true,
+        action: Action::Block {},
+    });
+    let prepared = registry.prepare(doc, &authority, Some(1)).unwrap();
+    registry.commit(prepared).unwrap();
+    std::env::set_var("AIVPN_STATE_ARMED", "1");
+    assert!(writer.prepare(&registry, &catalog, &authority).is_err());
+    std::env::remove_var("AIVPN_STATE_ARMED");
+    assert!(writer.write_policy(&old.policies()[0]).is_err());
+    assert!(writer
+        .withdraw_policy(&Owner::LinuxUser { uid: 1000 })
+        .is_err());
+    assert!(writer.prepare(&registry, &catalog, &authority).is_err());
+}
+
+fn writer_inputs(
+    action: aivpn_desktop_policy::Action,
+) -> (
+    aivpn_desktop_policy::ProfileCatalog,
+    aivpn_desktop_policy::PolicyRegistry,
+    aivpn_desktop_policy::Authority,
+) {
+    use aivpn_desktop_policy::*;
+    let authority = Authority {
+        user: Owner::LinuxUser { uid: 0 },
+        machine_admin: true,
+    };
+    let mut catalog = ProfileCatalog::new(Platform::Linux, [0x3b; 16]);
+    let profile = catalog
+        .register(&authority, Owner::LinuxUser { uid: 1000 }, vec![])
+        .unwrap();
+    catalog.set_global_dns(&profile, &authority).unwrap();
+    let mut registry = PolicyRegistry::new(Platform::Linux);
+    let doc = PolicyDocument {
+        version: 1,
+        id: "writer".into(),
+        generation: 1,
+        platform: Platform::Linux,
+        owner: Owner::LinuxUser { uid: 1000 },
+        default_action: action,
+        dns: DnsPolicy::SharedVpn {
+            profile,
+            acknowledge_outage: true,
+        },
+        rules: vec![],
+    };
+    let prepared = registry.prepare(doc, &authority, None).unwrap();
+    registry.commit(prepared).unwrap();
+    (catalog, registry, authority)
+}
+
+fn probe_machine_policy(
+    writer: &mut aivpn_desktop_agent::linux::kernel::KernelWriter,
+    catalog: &mut aivpn_desktop_policy::ProfileCatalog,
+    authority: &aivpn_desktop_policy::Authority,
+) {
+    use aivpn_desktop_policy::*;
+    let profile = catalog
+        .register(authority, Owner::Machine {}, vec![])
+        .unwrap();
+    catalog.set_global_dns(&profile, authority).unwrap();
+    let machine = PolicyDocument {
+        version: 1,
+        id: "machine".into(),
+        generation: 1,
+        platform: Platform::Linux,
+        owner: Owner::Machine {},
+        default_action: Action::Block {},
+        dns: DnsPolicy::SharedVpn {
+            profile,
+            acknowledge_outage: true,
+        },
+        rules: vec![],
+    };
+    let mut registry = PolicyRegistry::new(Platform::Linux);
+    let prepared = registry.prepare(machine, authority, None).unwrap();
+    registry.commit(prepared).unwrap();
+    let plan = writer.prepare(&registry, catalog, authority).unwrap();
+    writer.write_policy(&plan.policies()[0]).unwrap();
+    user_probe(true);
+    for address in ["127.0.0.1:9", "[::1]:9"] {
+        let socket = std::net::UdpSocket::bind(if address.starts_with('[') {
+            "[::1]:0"
+        } else {
+            "127.0.0.1:0"
+        })
+        .unwrap();
+        assert_eq!(
+            socket.send_to(b"machine", address).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+    writer.withdraw_policy(&Owner::Machine {}).unwrap();
+    user_probe(false);
+}
+
 unsafe extern "C" {
     fn bpf_obj_get(path: *const c_char) -> c_int;
     fn bpf_obj_get_info_by_fd(fd: c_int, info: *mut c_void, size: *mut u32) -> c_int;
