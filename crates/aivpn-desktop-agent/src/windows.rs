@@ -3,6 +3,7 @@
 //! Два постоянных экземпляра pipe ограничивают admission без очереди потоков.
 //! Готовые user/admin соединения чередуются; первый выбор отдан admin.
 mod api;
+pub mod driver;
 mod security;
 
 use crate::{
