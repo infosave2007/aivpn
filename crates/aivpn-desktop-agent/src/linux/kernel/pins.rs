@@ -2,6 +2,7 @@
 
 use super::{embedded_programs, KernelImage, UnpublishedKernel};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -134,28 +135,39 @@ impl PinTransaction {
     }
 
     fn pin_metadata(&mut self, namespace: [u8; 16]) -> io::Result<()> {
+        let mut entries = BTreeMap::new();
+        for name in &self.files {
+            let descriptor = super::objects::open_pin(&self.directory, name)?;
+            entries.insert(name.clone(), super::objects::ObjectInfo::read(&descriptor)?);
+        }
+        let inventory = super::objects::inventory_digest(&entries)?;
+        self.pin_frozen_array(c"inventory", &inventory)?;
+        let mut metadata = [0u8; 64];
+        metadata[..4].copy_from_slice(&2u32.to_ne_bytes());
+        metadata[8..24].copy_from_slice(&namespace);
+        metadata[24..56].copy_from_slice(&Sha256::digest(embedded_programs()));
+        // Наличие metadata подтверждает завершение pinning, но не готовность VPN.
+        self.pin_frozen_array(c"metadata", &metadata)
+    }
+
+    fn pin_frozen_array(&mut self, name: &CStr, value: &[u8]) -> io::Result<()> {
         let descriptor =
-            unsafe { bpf_map_create(2, c"aivpn_engine".as_ptr(), 4, 64, 1, std::ptr::null()) };
+            unsafe { bpf_map_create(2, name.as_ptr(), 4, value.len() as u32, 1, std::ptr::null()) };
         if descriptor < 0 {
             return Err(io::Error::from_raw_os_error(-descriptor));
         }
         let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor) };
-        let mut metadata = [0u8; 64];
-        metadata[..4].copy_from_slice(&1u32.to_ne_bytes());
-        metadata[8..24].copy_from_slice(&namespace);
-        metadata[24..56].copy_from_slice(&Sha256::digest(embedded_programs()));
         let zero = 0u32;
         super::image::result(unsafe {
             bpf_map_update_elem(
                 descriptor.as_raw_fd(),
                 (&zero as *const u32).cast(),
-                metadata.as_ptr().cast(),
+                value.as_ptr().cast(),
                 0,
             )
         })?;
         super::image::result(unsafe { bpf_map_freeze(descriptor.as_raw_fd()) })?;
-        // Наличие metadata подтверждает завершение pinning, но не готовность VPN.
-        self.pin_relative(c"metadata".to_owned(), descriptor.as_raw_fd())
+        self.pin_relative(name.to_owned(), descriptor.as_raw_fd())
     }
 }
 
@@ -198,19 +210,25 @@ fn open_base() -> io::Result<File> {
     open_directory_at(&parent, name)
 }
 
-fn bpffs_root() -> io::Result<File> {
+pub(super) fn bpffs_root() -> io::Result<File> {
     let directory = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open("/sys/fs/bpf")?;
-    verify_permanent_root(&directory)?;
-    verify_bpffs(&directory)?;
-    Ok(directory)
+    let host = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open("/proc/1/root/sys/fs/bpf")?;
+    verify_permanent_root(&directory, &host)?;
+    verify_bpffs(&host)?;
+    // Все дальнейшие openat привязаны к mount основной системы. Частный mount
+    // поверх дочернего каталога не должен перенаправлять pins службы.
+    Ok(host)
 }
 
-fn verify_permanent_root(directory: &File) -> io::Result<()> {
+fn verify_permanent_root(directory: &File, host: &File) -> io::Result<()> {
     let metadata = directory.metadata()?;
-    let host = std::fs::metadata("/proc/1/root/sys/fs/bpf")?;
+    let host = host.metadata()?;
     if (metadata.dev(), metadata.ino()) != (host.dev(), host.ino()) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -247,7 +265,7 @@ fn create_directory(parent: &File, name: &CStr) -> io::Result<()> {
     Ok(())
 }
 
-fn open_directory_at(parent: &File, name: &CStr) -> io::Result<File> {
+pub(super) fn open_directory_at(parent: &File, name: &CStr) -> io::Result<File> {
     let descriptor = unsafe {
         libc::openat(
             parent.as_raw_fd(),

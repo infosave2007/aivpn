@@ -1,9 +1,10 @@
 #![cfg(all(target_os = "linux", feature = "linux-kernel"))]
 
-use aivpn_desktop_agent::linux::kernel::{embedded_programs, PinnedKernel};
+use aivpn_desktop_agent::linux::kernel::{embedded_programs, PinnedKernel, RecoveredKernel};
 use sha2::{Digest, Sha256};
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 unsafe extern "C" {
@@ -17,6 +18,283 @@ unsafe extern "C" {
         flags: u64,
     ) -> c_int;
     fn bpf_map_delete_elem(fd: c_int, key: *const c_void) -> c_int;
+    fn bpf_map_create(
+        kind: u32,
+        name: *const c_char,
+        key: u32,
+        value: u32,
+        capacity: u32,
+        options: *const c_void,
+    ) -> c_int;
+    fn bpf_obj_pin(fd: c_int, path: *const c_char) -> c_int;
+    fn bpf_map_freeze(fd: c_int) -> c_int;
+    fn bpf_prog_load(
+        kind: u32,
+        name: *const c_char,
+        license: *const c_char,
+        instructions: *const ProbeInstruction,
+        count: usize,
+        options: *const c_void,
+    ) -> c_int;
+    fn bpf_link_update(link: c_int, program: c_int, options: *const c_void) -> c_int;
+}
+
+#[repr(C)]
+struct ProbeInstruction {
+    code: u8,
+    registers: u8,
+    offset: i16,
+    value: i32,
+}
+
+fn probe_program(kind: u32) -> OwnedFd {
+    let instructions = [
+        ProbeInstruction {
+            code: 0xb7,
+            registers: 0,
+            offset: 0,
+            value: 1,
+        },
+        ProbeInstruction {
+            code: 0x95,
+            registers: 0,
+            offset: 0,
+            value: 0,
+        },
+    ];
+    let descriptor = unsafe {
+        bpf_prog_load(
+            kind,
+            c"recovery_probe".as_ptr(),
+            c"GPL".as_ptr(),
+            instructions.as_ptr(),
+            instructions.len(),
+            std::ptr::null(),
+        )
+    };
+    assert!(descriptor >= 0, "{}", std::io::Error::last_os_error());
+    unsafe { OwnedFd::from_raw_fd(descriptor) }
+}
+
+#[test]
+#[ignore = "Нужен изолированный стенд с bpffs и BPF LSM"]
+fn recovery_refuses_replaced_programs_and_updated_links() {
+    require_native_guest();
+    let _pinned = PinnedKernel::install_new([0x3a; 16]).unwrap();
+    let path = PathBuf::from("/sys/fs/bpf/aivpn_app_routes").join("3a".repeat(16));
+    let _cleanup = OwnPins(path.clone());
+    let program = path.join("programs/match_vpn");
+    let original = open_pin(&program);
+    let replacement = probe_program(1);
+    std::fs::remove_file(&program).unwrap();
+    pin_test_object(&replacement, &program);
+    assert_eq!(
+        recovery_refusal([0x3a; 16]).kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    std::fs::remove_file(&program).unwrap();
+    pin_test_object(&original, &program);
+    drop(RecoveredKernel::open_existing([0x3a; 16]).unwrap());
+
+    let ingress = path.join("programs/record_incoming_datagram");
+    let id = identity(&ingress);
+    let link = std::fs::read_dir(path.join("links"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|name| kernel_info(name)[1] as u32 == id)
+        .unwrap();
+    let original = open_pin(&ingress);
+    let link_fd = open_pin(&link);
+    let link_id = identity(&link);
+    let replacement = probe_program(8);
+    assert_eq!(
+        unsafe {
+            bpf_link_update(
+                link_fd.as_raw_fd(),
+                replacement.as_raw_fd(),
+                std::ptr::null(),
+            )
+        },
+        0
+    );
+    assert_eq!(identity(&link), link_id);
+    assert_eq!(
+        recovery_refusal([0x3a; 16]).kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        unsafe { bpf_link_update(link_fd.as_raw_fd(), original.as_raw_fd(), std::ptr::null()) },
+        0
+    );
+    drop(RecoveredKernel::open_existing([0x3a; 16]).unwrap());
+}
+
+#[test]
+#[ignore = "Нужен изолированный стенд с bpffs и BPF LSM"]
+fn a_private_submount_cannot_redirect_the_host_pins() {
+    require_native_guest();
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::PermissionsExt;
+    let base = Path::new("/sys/fs/bpf/aivpn_app_routes");
+    match std::fs::DirBuilder::new().mode(0o700).create(base) {
+        Ok(()) => {}
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists),
+    }
+    let path = base.join("39".repeat(16));
+    assert!(!path.exists());
+    let _cleanup = OwnPins(path.clone());
+    std::thread::spawn(|| {
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNS) }, 0);
+        assert_eq!(
+            unsafe {
+                libc::mount(
+                    std::ptr::null(),
+                    c"/".as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_REC | libc::MS_PRIVATE,
+                    std::ptr::null(),
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                libc::mount(
+                    c"bpf".as_ptr(),
+                    c"/sys/fs/bpf/aivpn_app_routes".as_ptr(),
+                    c"bpf".as_ptr(),
+                    0,
+                    c"mode=0700".as_ptr().cast(),
+                )
+            },
+            0
+        );
+        std::fs::set_permissions(
+            "/sys/fs/bpf/aivpn_app_routes",
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let _pinned = PinnedKernel::install_new([0x39; 16]).unwrap();
+        let host = Path::new("/proc/1/root/sys/fs/bpf/aivpn_app_routes").join("39".repeat(16));
+        assert!(
+            host.join("metadata").exists(),
+            "Новый экземпляр должен закрепляться в основной системе"
+        );
+        drop(RecoveredKernel::open_existing([0x39; 16]).unwrap());
+    })
+    .join()
+    .unwrap();
+    assert!(path.join("metadata").exists());
+}
+
+#[test]
+#[ignore = "Нужен изолированный стенд с bpffs и BPF LSM"]
+fn recovery_rejects_a_different_map_with_the_same_shape() {
+    require_native_guest();
+    let _pinned = PinnedKernel::install_new([0x37; 16]).unwrap();
+    let path = PathBuf::from("/sys/fs/bpf/aivpn_app_routes").join("37".repeat(16));
+    let _cleanup = OwnPins(path.clone());
+    let profile = path.join("maps/profiles");
+    let old = open_pin(&profile);
+    let original = identity(&profile);
+    let link = identity(&path.join("links/root_00"));
+    std::fs::remove_file(&profile).unwrap();
+    let fake = new_map(1, 64, 256);
+    pin_test_object(&fake, &profile);
+    let replaced = identity(&profile);
+    assert_ne!(replaced, original);
+    let info = kernel_info(&profile);
+    assert_eq!(
+        [
+            info[0] as u32,
+            info[1] as u32,
+            (info[1] >> 32) as u32,
+            info[2] as u32
+        ],
+        [1, 4, 64, 256]
+    );
+    let error = recovery_refusal([0x37; 16]);
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(identity(&profile), replaced);
+    assert_eq!(identity(&path.join("links/root_00")), link);
+    std::fs::remove_file(&profile).unwrap();
+    pin_test_object(&old, &profile);
+    drop(RecoveredKernel::open_existing([0x37; 16]).unwrap());
+}
+
+#[test]
+#[ignore = "Нужен изолированный стенд с bpffs и BPF LSM"]
+fn recovery_checks_metadata_size_and_image_before_lookup_or_adoption() {
+    require_native_guest();
+    let _pinned = PinnedKernel::install_new([0x38; 16]).unwrap();
+    let path = PathBuf::from("/sys/fs/bpf/aivpn_app_routes").join("38".repeat(16));
+    let _cleanup = OwnPins(path.clone());
+    let metadata = path.join("metadata");
+    let old = open_pin(&metadata);
+    let link = identity(&path.join("links/root_00"));
+    for size in [4096, 64] {
+        std::fs::remove_file(&metadata).unwrap();
+        let fake = new_map(2, size, 1);
+        let zero = 0u32;
+        let mut value = vec![0u8; size as usize];
+        if size == 64 {
+            assert_eq!(
+                unsafe {
+                    bpf_map_lookup_elem(
+                        old.as_raw_fd(),
+                        (&zero as *const u32).cast(),
+                        value.as_mut_ptr().cast(),
+                    )
+                },
+                0
+            );
+            value[24] ^= 1;
+        }
+        assert_eq!(
+            unsafe {
+                bpf_map_update_elem(
+                    fake.as_raw_fd(),
+                    (&zero as *const u32).cast(),
+                    value.as_ptr().cast(),
+                    0,
+                )
+            },
+            0
+        );
+        assert_eq!(unsafe { bpf_map_freeze(fake.as_raw_fd()) }, 0);
+        pin_test_object(&fake, &metadata);
+        let error = recovery_refusal([0x38; 16]);
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(identity(&path.join("links/root_00")), link);
+    }
+    std::fs::remove_file(&metadata).unwrap();
+    pin_test_object(&old, &metadata);
+    drop(RecoveredKernel::open_existing([0x38; 16]).unwrap());
+}
+
+fn new_map(kind: u32, value: u32, capacity: u32) -> OwnedFd {
+    let descriptor = unsafe {
+        bpf_map_create(
+            kind,
+            c"test_resource".as_ptr(),
+            4,
+            value,
+            capacity,
+            std::ptr::null(),
+        )
+    };
+    assert!(descriptor >= 0);
+    unsafe { OwnedFd::from_raw_fd(descriptor) }
+}
+
+fn pin_test_object(descriptor: &OwnedFd, path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(
+        unsafe { bpf_obj_pin(descriptor.as_raw_fd(), name.as_ptr()) },
+        0
+    );
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 #[test]
@@ -57,7 +335,10 @@ fn a_killed_owner_keeps_enforcing_the_pinned_policy() {
     child.0.kill().unwrap();
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(child.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+    let recovered = RecoveredKernel::open_existing([0x34; 16]).unwrap();
     assert_eq!(identity(&path.join("links/root_00")), before);
+    user_probe(true);
+    drop(recovered);
     user_probe(true);
     let policies = open_pin(&path.join("maps/policies"));
     let key = (1u64 << 32) | 1000;
@@ -66,6 +347,24 @@ fn a_killed_owner_keeps_enforcing_the_pinned_policy() {
         0
     );
     user_probe(false);
+}
+
+#[test]
+#[ignore = "Нужен изолированный стенд с bpffs и BPF LSM"]
+fn recovery_refuses_incomplete_inventory_without_changing_existing_guards() {
+    require_native_guest();
+    let _pinned = PinnedKernel::install_new([0x36; 16]).unwrap();
+    let path = PathBuf::from("/sys/fs/bpf/aivpn_app_routes").join("36".repeat(16));
+    let _cleanup = OwnPins(path.clone());
+    let link = identity(&path.join("links/root_00"));
+    std::fs::rename(path.join("maps/profiles"), path.join("maps/profiles_saved")).unwrap();
+    let error = recovery_refusal([0x36; 16]);
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(path.join("maps/profiles_saved").exists());
+    assert_eq!(identity(&path.join("links/root_00")), link);
+    std::fs::rename(path.join("maps/profiles_saved"), path.join("maps/profiles")).unwrap();
+    drop(RecoveredKernel::open_existing([0x36; 16]).unwrap());
+    assert_eq!(identity(&path.join("links/root_00")), link);
 }
 
 #[test]
@@ -97,6 +396,9 @@ fn killing_during_pin_prefix_does_not_break_system_sockets() {
         let cleanup = OwnPins(path.clone());
         assert!(path.exists());
         assert!(!path.join("metadata").exists());
+        let error = recovery_refusal([0x35; 16]);
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(path.exists());
         user_probe(false);
         drop(cleanup);
         user_probe(false);
@@ -375,7 +677,7 @@ fn persisted_guards_survive_owner_drop_and_duplicate_installation() {
         },
         0
     );
-    assert_eq!(&metadata[..4], &1u32.to_ne_bytes());
+    assert_eq!(&metadata[..4], &2u32.to_ne_bytes());
     assert_eq!(&metadata[8..24], &namespace);
     assert_eq!(&metadata[24..56], &Sha256::digest(embedded_programs())[..]);
     assert!(
@@ -456,6 +758,19 @@ fn assert_network_guard_placement(path: &Path) {
     );
 }
 
+fn recovery_refusal(namespace: [u8; 16]) -> std::io::Error {
+    let before = std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let error = RecoveredKernel::open_existing(namespace)
+        .err()
+        .expect("Поврежденный экземпляр нельзя принимать");
+    assert_eq!(
+        std::fs::read_dir("/proc/self/fd").unwrap().count(),
+        before,
+        "Отказ восстановления должен закрывать все временные дескрипторы"
+    );
+    error
+}
+
 struct OwnPins(PathBuf);
 impl Drop for OwnPins {
     fn drop(&mut self) {
@@ -471,6 +786,7 @@ impl Drop for OwnPins {
             let _ = std::fs::remove_dir(path);
         }
         let _ = std::fs::remove_file(self.0.join("metadata"));
+        let _ = std::fs::remove_file(self.0.join("inventory"));
         let _ = std::fs::remove_dir(&self.0);
     }
 }

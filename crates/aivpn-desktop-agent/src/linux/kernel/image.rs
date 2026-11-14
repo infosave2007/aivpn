@@ -1,5 +1,6 @@
 //! Владение libbpf-объектом. Здесь нет установки правил или изменения сети.
 
+use super::invalid_object as invalid_schema;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
 use std::io;
 use std::ptr::NonNull;
@@ -32,6 +33,7 @@ unsafe extern "C" {
     fn bpf_map__key_size(map: *const BpfMap) -> c_uint;
     fn bpf_map__value_size(map: *const BpfMap) -> c_uint;
     fn bpf_map__max_entries(map: *const BpfMap) -> c_uint;
+    fn bpf_map__map_flags(map: *const BpfMap) -> c_uint;
     fn bpf_map__fd(map: *const BpfMap) -> c_int;
     fn bpf_object__next_map(object: *const BpfObject, previous: *const BpfMap) -> *mut BpfMap;
     fn bpf_map__name(map: *const BpfMap) -> *const c_char;
@@ -54,6 +56,7 @@ unsafe extern "C" {
     fn bpf_program__section_name(program: *const BpfProgram) -> *const c_char;
     fn bpf_program__name(program: *const BpfProgram) -> *const c_char;
     fn bpf_program__fd(program: *const BpfProgram) -> c_int;
+    fn bpf_program__type(program: *const BpfProgram) -> c_uint;
 }
 
 /// Незагруженный встроенный образ. Объектом владеет один писатель.
@@ -64,6 +67,22 @@ pub struct KernelImage {
 /// Загрузка программ еще не означает, что защита установлена или профиль готов.
 pub struct LoadedKernel {
     image: KernelImage,
+}
+
+pub(super) struct ExpectedMap {
+    pub name: CString,
+    pub shape: [u32; 5],
+}
+
+pub(super) struct ExpectedProgram {
+    pub name: CString,
+    pub kind: u32,
+    pub root_links: usize,
+}
+
+pub(super) struct ExpectedInventory {
+    pub maps: Vec<ExpectedMap>,
+    pub programs: Vec<ExpectedProgram>,
 }
 
 struct MapSchema {
@@ -134,6 +153,77 @@ const SCHEMA: &[MapSchema] = &[
 ];
 
 impl KernelImage {
+    pub(super) fn expected_inventory(&self) -> io::Result<ExpectedInventory> {
+        Ok(ExpectedInventory {
+            maps: self.expected_maps()?,
+            programs: self.expected_programs()?,
+        })
+    }
+
+    fn expected_maps(&self) -> io::Result<Vec<ExpectedMap>> {
+        let mut maps = Vec::new();
+        let mut map = std::ptr::null_mut();
+        loop {
+            map = unsafe { bpf_object__next_map(self.object.as_ptr(), map) };
+            if map.is_null() {
+                return Ok(maps);
+            }
+            if unsafe { bpf_map__is_internal(map) } {
+                continue;
+            }
+            let name = unsafe { bpf_map__name(map) };
+            if name.is_null() {
+                return Err(invalid_schema());
+            }
+            let shape = unsafe {
+                [
+                    bpf_map__type(map),
+                    bpf_map__key_size(map),
+                    bpf_map__value_size(map),
+                    bpf_map__max_entries(map),
+                    bpf_map__map_flags(map),
+                ]
+            };
+            maps.push(ExpectedMap {
+                name: unsafe { CStr::from_ptr(name) }.to_owned(),
+                shape,
+            });
+        }
+    }
+
+    fn expected_programs(&self) -> io::Result<Vec<ExpectedProgram>> {
+        let mut programs = Vec::new();
+        let mut program = std::ptr::null_mut();
+        loop {
+            program = unsafe { bpf_object__next_program(self.object.as_ptr(), program) };
+            if program.is_null() {
+                return Ok(programs);
+            }
+            let name = unsafe { bpf_program__name(program) };
+            let section = unsafe { bpf_program__section_name(program) };
+            if name.is_null() || section.is_null() {
+                return Err(invalid_schema());
+            }
+            let name = unsafe { CStr::from_ptr(name) };
+            if name == c"match_profile" {
+                continue;
+            }
+            let section = unsafe { CStr::from_ptr(section) };
+            let root_links = if section == c"netfilter" {
+                2
+            } else if [c"socket", c"uprobe.multi", c"tcx/ingress"].contains(&section) {
+                0
+            } else {
+                1
+            };
+            programs.push(ExpectedProgram {
+                name: name.to_owned(),
+                kind: unsafe { bpf_program__type(program) },
+                root_links,
+            });
+        }
+    }
+
     /// Проверяет образ без привилегий и без создания программ в ядре.
     pub fn open() -> io::Result<Self> {
         Self::open_bytes(super::embedded_programs())
@@ -320,13 +410,6 @@ pub(super) fn result(status: c_int) -> io::Result<()> {
     } else {
         Ok(())
     }
-}
-
-fn invalid_schema() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "Схема программ ядра не соответствует службе",
-    )
 }
 
 #[cfg(test)]
