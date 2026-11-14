@@ -11,6 +11,7 @@ fn location() -> PathBuf {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn operation_errors_are_returned_without_destroying_the_last_complete_snapshot() {
     for point in [
         Point::Create,
@@ -50,6 +51,7 @@ fn operation_errors_are_returned_without_destroying_the_last_complete_snapshot()
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn delete_and_post_delete_flush_errors_reach_the_caller() {
     for point in [Point::Delete, Point::VolumeFlush] {
         let path = location();
@@ -69,6 +71,7 @@ fn delete_and_post_delete_flush_errors_reach_the_caller() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn slot_store_is_poisoned_after_rename_succeeds_but_volume_flush_fails() {
     use crate::slots::{KernelSlotStore, KernelState, SlotKey, SlotKind};
     use std::collections::BTreeSet;
@@ -105,6 +108,7 @@ fn slot_store_is_poisoned_after_rename_succeeds_but_volume_flush_fails() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn absent_pending_still_requires_a_successful_metadata_barrier() {
     let path = location();
     let mut store = StateDirectory::open(&path).unwrap();

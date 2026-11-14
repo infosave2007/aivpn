@@ -103,6 +103,7 @@ fn finish(path: PathBuf, stop: Arc<AtomicBool>, worker: thread::JoinHandle<()>) 
     std::fs::remove_dir_all(path).unwrap();
 }
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд с LocalSystem-службой и тестовыми учетными записями"]
 fn system_startup() {
     let p = path("startup");
     let server = ControlServer::open(&unique("startup"), &p, [31; 16], Backend(false))
@@ -111,6 +112,7 @@ fn system_startup() {
     std::fs::remove_dir_all(p).unwrap();
 }
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд с LocalSystem-службой и тестовыми учетными записями"]
 fn unavailable_backend_and_squatting() {
     let (name, p, stop, worker) = running("unavailable", false);
     assert!(matches!(
@@ -132,6 +134,7 @@ fn unavailable_backend_and_squatting() {
     finish(p, stop, worker);
 }
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд с LocalSystem-службой и тестовыми учетными записями"]
 fn real_user_filtered_and_elevated_authority() {
     let (name, p, stop, worker) = running("authority", true);
     for (user, filtered, role) in [
@@ -145,10 +148,10 @@ fn real_user_filtered_and_elevated_authority() {
     finish(p, stop, worker);
 }
 #[test]
+#[ignore = "Дочерний сценарий native Windows suite, окружение задает родитель"]
 fn process_role_child() {
-    let Ok(role) = std::env::var("AIVPN_CONTROL_ROLE") else {
-        return;
-    };
+    let role = std::env::var("AIVPN_CONTROL_ROLE")
+        .expect("Дочерний сценарий запускает родитель с проверяемой ролью");
     std::panic::set_hook(Box::new(|info| {
         let role = std::env::var("AIVPN_CONTROL_ROLE").unwrap();
         let _ = std::fs::write(
@@ -302,6 +305,7 @@ fn raw_write(handle: &impl AsRawHandle, bytes: &[u8]) {
     assert_eq!(count as usize, bytes.len());
 }
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд с LocalSystem-службой и тестовыми учетными записями"]
 fn malformed_partial_idle_admin_rescue_and_stop() {
     let (name, p, stop, worker) = running("faults", false);
     for bytes in [
@@ -349,6 +353,7 @@ fn disconnected(pipe: &impl AsRawHandle) {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд с LocalSystem-службой и тестовыми учетными записями"]
 fn bad_frames_disconnect_and_absolute_deadline() {
     let (name, p, stop, worker) = running("deadline", false);
     for bytes in [
@@ -384,6 +389,7 @@ fn bad_frames_disconnect_and_absolute_deadline() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд с LocalSystem-службой и тестовыми учетными записями"]
 fn forged_system_acl_and_first_instance_rejected() {
     for (case, sddl) in [
         ("broad", "O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;AU)"),
@@ -405,6 +411,7 @@ fn forged_system_acl_and_first_instance_rejected() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд с LocalSystem-службой и тестовыми учетными записями"]
 fn concurrent_clients_stop_restart_and_resource_bounds() {
     let before = fixture::resources();
     for round in 0..8 {
@@ -436,6 +443,7 @@ fn concurrent_clients_stop_restart_and_resource_bounds() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд с LocalSystem-службой и тестовыми учетными записями"]
 fn stopped_server_can_run_again() {
     let name = unique("rerun");
     let p = path("rerun");
@@ -454,6 +462,7 @@ fn stopped_server_can_run_again() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд с LocalSystem-службой и тестовыми учетными записями"]
 fn early_ordinary_disconnect_before_run_recovers() {
     let name = unique("early-close");
     let p = path("early-close");

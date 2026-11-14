@@ -21,6 +21,7 @@ use windows_sys::Win32::{
 };
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn complete_snapshots_survive_reopen_and_only_one_writer_can_open() {
     let fixture = Fixture::new();
     let path = &fixture.0;
@@ -48,11 +49,12 @@ fn complete_snapshots_survive_reopen_and_only_one_writer_can_open() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn separate_process_cannot_take_writer_lock_and_can_reopen_after_exit() {
     let fixture = Fixture::new();
     let store = StateDirectory::open(&fixture.0).unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "child_writer", "--nocapture"])
+        .args(["--ignored", "--exact", "child_writer", "--nocapture"])
         .env("AIVPN_STORAGE_CHILD_PATH", &fixture.0)
         .env("AIVPN_STORAGE_CHILD_BUSY", "1")
         .output()
@@ -64,7 +66,7 @@ fn separate_process_cannot_take_writer_lock_and_can_reopen_after_exit() {
     );
     drop(store);
     let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "child_writer", "--nocapture"])
+        .args(["--ignored", "--exact", "child_writer", "--nocapture"])
         .env("AIVPN_STORAGE_CHILD_PATH", &fixture.0)
         .output()
         .unwrap();
@@ -81,10 +83,10 @@ fn separate_process_cannot_take_writer_lock_and_can_reopen_after_exit() {
 }
 
 #[test]
+#[ignore = "Дочерний сценарий native Windows suite, окружение задает родитель"]
 fn child_writer() {
-    let Some(path) = std::env::var_os("AIVPN_STORAGE_CHILD_PATH") else {
-        return;
-    };
+    let path = std::env::var_os("AIVPN_STORAGE_CHILD_PATH")
+        .expect("Дочерний сценарий запускает родитель с путем fixture");
     if std::env::var_os("AIVPN_STORAGE_CHILD_BUSY").is_some() {
         assert!(StateDirectory::open(std::path::Path::new(&path)).is_err());
     } else {
@@ -96,6 +98,7 @@ fn child_writer() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn exact_limit_empty_snapshot_and_oversized_existing_file() {
     let fixture = Fixture::new();
     let mut store = StateDirectory::open(&fixture.0).unwrap();
@@ -125,6 +128,7 @@ fn exact_limit_empty_snapshot_and_oversized_existing_file() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn readers_observe_only_complete_snapshots_and_old_handles_stay_readable() {
     let fixture = Fixture::new();
     let mut store = StateDirectory::open(&fixture.0).unwrap();
@@ -166,6 +170,7 @@ fn readers_observe_only_complete_snapshots_and_old_handles_stay_readable() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn clear_pending_removes_name_even_with_open_reader() {
     let fixture = Fixture::new();
     let mut store = StateDirectory::open(&fixture.0).unwrap();
@@ -185,6 +190,7 @@ fn clear_pending_removes_name_even_with_open_reader() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn foreign_acl_directory_is_rejected_without_claiming_it() {
     let fixture = Fixture::new();
     fs::create_dir(&fixture.0).unwrap();
@@ -196,6 +202,7 @@ fn foreign_acl_directory_is_rejected_without_claiming_it() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn foreign_owner_and_acl_records_are_rejected_and_preserved() {
     for owner in [false, true] {
         let fixture = Fixture::new();
@@ -214,6 +221,7 @@ fn foreign_owner_and_acl_records_are_rejected_and_preserved() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn unsafe_hard_links_records_and_temporary_files_are_not_removed() {
     for name in [
         "state.json",
@@ -239,6 +247,7 @@ fn unsafe_hard_links_records_and_temporary_files_are_not_removed() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn reparse_directories_ancestors_and_records_are_rejected() {
     let target = Fixture::new();
     let mut store = StateDirectory::open(&target.0).unwrap();
@@ -261,6 +270,7 @@ fn reparse_directories_ancestors_and_records_are_rejected() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn owned_orphan_temporary_is_cleaned_but_foreign_temporary_is_preserved() {
     let fixture = Fixture::new();
     let mut store = StateDirectory::open(&fixture.0).unwrap();
@@ -293,6 +303,7 @@ fn owned_orphan_temporary_is_cleaned_but_foreign_temporary_is_preserved() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn ancestors_cannot_be_renamed_while_store_is_open() {
     let parent = Fixture::new();
     fs::create_dir(&parent.0).unwrap();
@@ -305,6 +316,7 @@ fn ancestors_cannot_be_renamed_while_store_is_open() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn conflicting_writer_handle_causes_error_without_overwriting_snapshot() {
     let fixture = Fixture::new();
     let mut store = StateDirectory::open(&fixture.0).unwrap();
@@ -325,10 +337,12 @@ fn conflicting_writer_handle_causes_error_without_overwriting_snapshot() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn repeated_successful_and_failed_open_do_not_leak_handles() {
     if std::env::var_os("AIVPN_STORAGE_HANDLE_COUNT_CHILD").is_none() {
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
+                "--ignored",
                 "--exact",
                 "repeated_successful_and_failed_open_do_not_leak_handles",
                 "--nocapture",
@@ -385,6 +399,7 @@ fn ambiguous_or_remote_paths_are_rejected() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn kernel_slots_keep_numbers_across_restart_and_reject_partial_records() {
     use aivpn_desktop_agent::slots::{KernelSlotStore, KernelState, SlotKey, SlotKind};
     use std::collections::BTreeSet;
@@ -422,11 +437,12 @@ fn kernel_slots_keep_numbers_across_restart_and_reject_partial_records() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn service_process_crash_releases_lock_and_leaves_complete_snapshot() {
     use std::io::BufRead;
     let fixture = Fixture::new();
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "child_crash_writer", "--nocapture"])
+        .args(["--ignored", "--exact", "child_crash_writer", "--nocapture"])
         .env("AIVPN_STORAGE_CHILD_PATH", &fixture.0)
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -453,10 +469,10 @@ fn service_process_crash_releases_lock_and_leaves_complete_snapshot() {
 }
 
 #[test]
+#[ignore = "Дочерний сценарий native Windows suite, окружение задает родитель"]
 fn child_crash_writer() {
-    let Some(path) = std::env::var_os("AIVPN_STORAGE_CHILD_PATH") else {
-        return;
-    };
+    let path = std::env::var_os("AIVPN_STORAGE_CHILD_PATH")
+        .expect("Дочерний сценарий запускает родитель с путем fixture");
     let mut store = StateDirectory::open(std::path::Path::new(&path)).unwrap();
     store
         .replace(StateFile::Committed, &vec![0; 128 * 1024])
@@ -471,10 +487,14 @@ fn child_crash_writer() {
 }
 
 #[test]
+#[ignore = "Отдельная проверка Windows VM reset с явно заданной фазой"]
 fn vm_reset_fixture() {
-    let Some(phase) = std::env::var_os("AIVPN_STORAGE_RESET_PHASE") else {
-        return;
-    };
+    let phase = std::env::var_os("AIVPN_STORAGE_RESET_PHASE")
+        .expect("Для VM reset нужна явно заданная фаза");
+    assert!(
+        phase == "write" || phase == "read",
+        "Неизвестная фаза VM reset"
+    );
     let path = std::path::Path::new(r"C:\AivpnLab\storage-reset-test");
     let mut store = StateDirectory::open(path).unwrap();
     if phase == "write" {
@@ -502,6 +522,7 @@ fn vm_reset_fixture() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn permissions_changed_after_open_are_rechecked_before_mutation() {
     let fixture = Fixture::new();
     let mut store = StateDirectory::open(&fixture.0).unwrap();
@@ -515,6 +536,7 @@ fn permissions_changed_after_open_are_rechecked_before_mutation() {
 }
 
 #[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn kernel_rejects_readonly_replacement_and_original_is_preserved() {
     let fixture = Fixture::new();
     let mut store = StateDirectory::open(&fixture.0).unwrap();

@@ -99,7 +99,7 @@ pub fn logon(user: &str, filtered: bool) -> OwnedHandle {
 pub fn launch(token: HANDLE, role: &str, pipe: &str, state: &std::path::Path) {
     let executable = std::env::current_exe().unwrap();
     let mut command = wide(&format!(
-        "\"{}\" --exact process_role_child --nocapture",
+        "\"{}\" --ignored --exact process_role_child --nocapture",
         executable.display()
     ));
     // Отдельное окружение дочернего процесса не меняет параллельные тесты.
