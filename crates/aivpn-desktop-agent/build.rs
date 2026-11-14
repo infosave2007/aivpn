@@ -1,0 +1,61 @@
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn main() {
+    println!("cargo:rerun-if-changed=native/linux");
+    println!("cargo:rerun-if-env-changed=AIVPN_BPF_CLANG");
+    if env::var_os("CARGO_FEATURE_LINUX_KERNEL").is_some()
+        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+    {
+        build_programs();
+    }
+}
+
+fn build_programs() {
+    let output = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR не задан"));
+    let clang = env::var_os("AIVPN_BPF_CLANG").unwrap_or_else(|| "clang".into());
+    let mut command = Command::new(clang);
+    command.args([
+        "-target",
+        "bpf",
+        target_architecture(),
+        "-O2",
+        "-g",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fdebug-compilation-dir=.",
+        "-c",
+        "native/linux/routing.bpf.c",
+        "-o",
+    ]);
+    command.arg(output.join("routing.bpf.o"));
+    let result = command
+        .output()
+        .expect("Не удалось запустить clang с поддержкой BPF");
+    require_success(result);
+    require_object(&output.join("routing.bpf.o"));
+}
+
+fn target_architecture() -> &'static str {
+    match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86_64") => "-D__TARGET_ARCH_x86",
+        Ok("aarch64") => "-D__TARGET_ARCH_arm64",
+        _ => panic!("Ядро desktop-маршрутизации поддерживает Linux x86_64 и aarch64"),
+    }
+}
+
+fn require_success(result: Output) {
+    if !result.status.success() {
+        panic!(
+            "Не удалось собрать программы маршрутизации BPF:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
+fn require_object(path: &Path) {
+    let metadata = path.metadata().expect("clang не создал объект BPF");
+    assert!(metadata.len() > 0, "clang создал пустой объект BPF");
+}

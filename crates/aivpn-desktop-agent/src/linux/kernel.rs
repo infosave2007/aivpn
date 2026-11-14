@@ -1,0 +1,14 @@
+//! Программы ядра для привилегированной службы маршрутизации.
+//!
+//! Возможность сборки не подтверждает поддержку работающим ядром. Служба должна
+//! проверить загрузку, установку защиты и принадлежащие ей сетевые ресурсы.
+
+mod image;
+pub use image::{KernelImage, LoadedKernel};
+mod hooks;
+pub use hooks::UnpublishedKernel;
+
+/// Встроенный объект CO-RE. Обычным клиентам и мобильным сборкам clang не нужен.
+pub fn embedded_programs() -> &'static [u8] {
+    include_bytes!(concat!(env!("OUT_DIR"), "/routing.bpf.o"))
+}

@@ -523,6 +523,16 @@ fn service_fault_probe_child() {
         )
     };
     let before = count();
+    let assert_released = || {
+        // pthread_join завершается после clear_child_tid; /proc может еще видеть
+        // завершающуюся задачу. Дескрипторы при этом уже должны быть закрыты.
+        assert_eq!(count().0, before.0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while count().1 != before.1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(count(), before);
+    };
     let arm = || {
         let pointer =
             unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"aivpn_service_arm_fault".as_ptr()) };
@@ -545,7 +555,7 @@ fn service_fault_probe_child() {
             }
         );
         assert!(UnixStream::connect(&path).is_err());
-        assert_eq!(count(), before);
+        assert_released();
         assert_eq!(control.state().serial(), 0);
         return;
     }
@@ -587,5 +597,5 @@ fn service_fault_probe_child() {
     server.run(&mut control).unwrap();
     client.join().unwrap();
     assert_eq!(control.state().serial(), u64::from(expected));
-    assert_eq!(count(), before);
+    assert_released();
 }

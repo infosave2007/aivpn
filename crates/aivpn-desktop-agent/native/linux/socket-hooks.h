@@ -1,0 +1,403 @@
+#pragma once
+struct request_sock {
+    struct sock_common __req_common;
+} __attribute__((preserve_access_index));
+static __noinline void route_accept(struct sock *sock, const struct request_sock *request);
+
+struct ar_work {
+    __u32 busy, reserved;
+    struct flow_key key, owner_key;
+    struct ss_request request;
+    struct ar_record resolved;
+    struct tcp_tuple tuple;
+    struct ar_resolution_work resolution;
+    struct cc_snapshot cached;
+    struct ct_snapshot connection;
+    __u64 empty_connection[sizeof(struct ct_entry) / sizeof(__u64)];
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 4);
+    __type(key, __u32);
+    __type(value, struct ar_work);
+} route_work SEC(".maps");
+
+SEC("cgroup/sock_create") int route_socket(struct bpf_sock *sock) {
+    if (sock->family != 2 && sock->family != 10)
+        return 1;
+    struct process_state *creator =
+        bpf_task_storage_get(&processes, bpf_get_current_task_btf(), 0, 0);
+    return creator && ss_initialize(sock, creator, SS_CLASSIFIED) ? 1 : 0;
+}
+
+SEC("lsm/inet_csk_clone")
+int BPF_PROG(route_clone, struct sock *sock, const struct request_sock *request) {
+    (void)ctx;
+    route_accept(sock, request);
+    return 0;
+}
+
+SEC("fentry/sk_destruct") int BPF_PROG(route_free, struct sock *sock) {
+    (void)ctx;
+    __u64 cookie = BPF_CORE_READ(sock, __sk_common.skc_cookie.counter);
+    bpf_map_delete_elem(&routing_subjects, &cookie);
+    ss_mark_closed(sock);
+    return 0;
+}
+
+static __always_inline struct ar_work *route_slot(__u32 slot) {
+    struct ar_work *work = bpf_map_lookup_elem(&route_work, &slot);
+    return work && !__sync_val_compare_and_swap(&work->busy, 0, 1) ? work : 0;
+}
+static __always_inline struct ar_work *route_begin(struct ss_state *state) {
+    struct ar_work *work = route_slot(0);
+    if (!work)
+        work = route_slot(1);
+    if (!work)
+        work = route_slot(2);
+    if (!work)
+        work = route_slot(3);
+    if (!work)
+        return 0;
+    struct flow_key empty = {};
+    ss_copy_key(&work->key, &empty);
+    ss_clear_request(&work->request);
+    work->resolution.incoming = 0;
+    work->resolution.retry_rejected = 0;
+    work->key.cookie = state ? state->cookie : 0;
+    return work;
+}
+static __always_inline int route_evaluate(struct ss_state *state, struct ar_work *work,
+                                          int restart) {
+    int result = restart ? ss_restart_tcp(state) : 0;
+    if (!result)
+        result = ar_resolve(state, &work->key, &work->request, &work->resolved, &work->resolution);
+    if (!result)
+        result = ar_publish(state, &work->key, &work->resolved);
+    return result;
+}
+static __always_inline int route_finish(struct ss_state *state, struct ar_work *work, int restart) {
+    int result = route_evaluate(state, work, restart);
+    int action = result ? 1 : ar_result(&work->resolved.flow.route, work->key.family);
+    __sync_lock_test_and_set(&work->busy, 0);
+    return action;
+}
+/* У clone адрес ребенка еще не заполнен: подтвержденный peer берется из request. */
+static __noinline void route_accept(struct sock *sock, const struct request_sock *request) {
+    struct ss_state *state = ss_adopt_clone(sock);
+    if (!state || !request)
+        return;
+    struct ar_work *work = route_begin(state);
+    if (!work)
+        return;
+    unsigned family = BPF_CORE_READ(request, __req_common.skc_family);
+    work->key.protocol = 6;
+    work->key.port = __builtin_bswap16(BPF_CORE_READ(request, __req_common.skc_dport));
+    if (family == 2) {
+        work->key.family = 4;
+        __u32 address = BPF_CORE_READ(request, __req_common.skc_daddr);
+        __builtin_memcpy(work->key.destination, &address, 4);
+    } else if (family == 10) {
+        work->key.family = 6;
+        BPF_CORE_READ_INTO(&work->key.destination, request, __req_common.skc_v6_daddr);
+        __u8 *bytes = work->key.destination;
+        __u32 *words = (void *)bytes;
+        if (!words[0] && !words[1] && !bytes[8] && !bytes[9] && bytes[10] == 255 &&
+            bytes[11] == 255) {
+            __u32 address = words[3];
+            __builtin_memset(bytes, 0, 16);
+            __builtin_memcpy(bytes, &address, 4);
+            work->key.family = 4;
+        }
+    } else {
+        __sync_lock_test_and_set(&work->busy, 0);
+        return;
+    }
+    route_finish(state, work, 0);
+}
+/* Подпоток наследует решение логического соединения до первого SYN. */
+static __noinline int route_mptcp(struct bpf_sock_addr *address, struct ss_state *parent,
+                                  struct ar_work *work) {
+    if (!parent || (parent->kind != SS_CLASSIFIED && parent->kind != SS_PRESERVED))
+        return -1;
+    __u32 ready = __sync_val_compare_and_swap(&parent->stream_peer_state, 0, 1);
+    if (!ready) {
+        ss_copy_key(&parent->stream_peer, &work->key);
+        parent->stream_peer.cookie = parent->cookie;
+        __sync_lock_test_and_set(&parent->stream_peer_state, 2);
+    } else if (ready != 2)
+        return -1;
+    ss_copy_key(&work->owner_key, &parent->stream_peer);
+    if (ar_resolve(parent, &work->owner_key, &work->request, &work->resolved, &work->resolution))
+        return -1;
+    if (ar_result(&work->resolved.flow.route, work->key.family) == 1)
+        return -1;
+    ss_copy_route(&work->resolution.proposed, &work->resolved.flow.route);
+    struct ss_state *child =
+        ss_initialize_cookie(address->sk, work->key.cookie,
+                             parent->kind == SS_CLASSIFIED ? &parent->creator : 0, parent->kind);
+    if (!child)
+        return -1;
+    child->derived_stream = 1;
+    if (ss_restart_tcp(child))
+        return -1;
+    struct ss_table *table = ss_table_acquire(child);
+    if (!table)
+        return -1;
+    work->resolved.epoch = table->epoch;
+    int result = ss_freeze(table, &work->key, &work->resolution.proposed, &work->resolved.flow);
+    bpf_obj_drop_impl(table, 0);
+    if (result)
+        return -1;
+    result = ar_publish(child, &work->key, &work->resolved);
+    return result;
+}
+struct tcp_sock___mp {
+    __u8 is_mptcp : 1;
+} __attribute__((preserve_access_index));
+struct inet_connection_sock___mp {
+    void *icsk_ulp_data;
+} __attribute__((preserve_access_index));
+struct mptcp_subflow_context {
+    struct sock *conn;
+} __attribute__((preserve_access_index));
+struct mp_listen_context {
+    struct process_state creator;
+    __u64 owner, owner_cookie;
+    __u32 kind, active;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, int);
+    __type(value, struct mp_listen_context);
+} mptcp_listeners SEC(".maps");
+SEC("lsm/socket_listen")
+int BPF_PROG(route_mptcp_prepare_listener, struct socket *socket, int backlog, int ret) {
+    (void)ctx;
+    (void)backlog;
+    struct task_struct *task = bpf_get_current_task_btf();
+    struct mp_listen_context *work = bpf_task_storage_get(&mptcp_listeners, task, 0, 0);
+    if (work)
+        work->active = 0;
+    if (ret)
+        return ret;
+    struct sock *sock = socket->sk;
+    if (!sock || BPF_CORE_READ(sock, sk_protocol) != 262)
+        return 0;
+    struct ss_state *state = ss_adopt_clone(sock);
+    if (!state)
+        return -12;
+    if (!work)
+        work = bpf_task_storage_get(&mptcp_listeners, task, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+    if (!work)
+        return -12;
+    work->creator = state->creator;
+    work->owner = (unsigned long)sock;
+    work->owner_cookie = state->cookie;
+    work->kind = state->kind;
+    work->active = 1;
+    return 0;
+}
+/* Личность передается в пределах одного listen, до публикации TCP listen hash. */
+SEC("fentry/__inet_listen_sk") int BPF_PROG(route_mptcp_listen, struct sock *sock, int backlog) {
+    (void)ctx;
+    (void)backlog;
+    if (BPF_CORE_READ(sock, sk_protocol) != 6 ||
+        !BPF_CORE_READ_BITFIELD_PROBED((struct tcp_sock___mp *)sock, is_mptcp))
+        return 0;
+    struct mp_listen_context *work =
+        bpf_task_storage_get(&mptcp_listeners, bpf_get_current_task_btf(), 0, 0);
+    if (!work || !work->active)
+        return 0;
+    struct mptcp_subflow_context *subflow =
+        BPF_CORE_READ((struct inet_connection_sock___mp *)sock, icsk_ulp_data);
+    struct sock *owner = subflow ? BPF_CORE_READ(subflow, conn) : 0;
+    if (!owner || (unsigned long)owner != work->owner ||
+        (__u64)BPF_CORE_READ(owner, __sk_common.skc_cookie.counter) != work->owner_cookie)
+        return 0;
+    work->active = 0;
+    struct ss_state *state =
+        ss_identity_cookie(sock, bpf_get_socket_cookie(sock),
+                           work->kind == SS_CLASSIFIED ? &work->creator : 0, work->kind);
+    if (state)
+        state->derived_stream = 1;
+    return 0;
+}
+SEC("fexit/mptcp_listen")
+int BPF_PROG(route_mptcp_listen_done, struct socket *socket, int backlog, int result) {
+    (void)ctx;
+    (void)socket;
+    (void)backlog;
+    (void)result;
+    struct mp_listen_context *work =
+        bpf_task_storage_get(&mptcp_listeners, bpf_get_current_task_btf(), 0, 0);
+    if (work)
+        work->active = 0;
+    return 0;
+}
+struct sockaddr___mp {
+    unsigned short family;
+} __attribute__((preserve_access_index));
+SEC("lsm/socket_connect")
+int BPF_PROG(route_mptcp_epoch, struct socket *socket, struct sockaddr___mp *address, int length,
+             int ret) {
+    (void)ctx;
+    if (ret)
+        return ret;
+    struct sock *sock = socket->sk;
+    if (!sock || BPF_CORE_READ(sock, sk_protocol) != 262 ||
+        BPF_CORE_READ(sock, __sk_common.skc_state) != 7)
+        return 0;
+    unsigned short family = 0;
+    if (length < 2 || bpf_probe_read_kernel(&family, 2, address) || (family != 2 && family != 10) ||
+        length < (family == 2 ? 16 : 28))
+        return 0;
+    struct ss_state *state = ss_adopt_clone(sock);
+    return !state || ss_restart_tcp(state) ? -12 : 0;
+}
+static __always_inline void route_address_key(struct bpf_sock_addr *address, struct ar_work *work,
+                                              int family) {
+    work->key.cookie = bpf_get_socket_cookie(address);
+    work->key.family = family == 2 ? 4 : 6;
+    work->key.protocol = address->protocol;
+    work->key.port = __builtin_bswap16((__u16)address->user_port);
+    if (family == 2)
+        __builtin_memcpy(work->key.destination, &address->user_ip4, 4);
+    else {
+        __builtin_memcpy(work->key.destination, address->user_ip6, 16);
+        __u8 *bytes = work->key.destination;
+        if (!address->user_ip6[0] && !address->user_ip6[1] && bytes[8] == 0 && bytes[9] == 0 &&
+            bytes[10] == 255 && bytes[11] == 255) {
+            __u32 ipv4 = address->user_ip6[3];
+            __builtin_memset(work->key.destination, 0, 16);
+            __builtin_memcpy(work->key.destination, &ipv4, 4);
+            work->key.family = 4;
+        }
+    }
+}
+static __always_inline int route_address(struct bpf_sock_addr *address, int family, int restart) {
+    struct mptcp_sock *owner = restart ? bpf_skc_to_mptcp_sock(address->sk) : 0;
+    if (owner) {
+        struct ss_state *parent = bpf_sk_storage_get(&socket_states, owner, 0, 0);
+        if (parent) {
+            struct ar_work *work = route_begin(parent);
+            if (!work)
+                return 0;
+            route_address_key(address, work, family);
+            int result = route_mptcp(address, parent, work);
+            __sync_lock_test_and_set(&work->busy, 0);
+            return result == 0;
+        }
+        if (BPF_CORE_READ_BITFIELD_PROBED((struct sock *)owner, sk_kern_sock))
+            return 0;
+    }
+    struct ss_state *state = bpf_sk_storage_get(&socket_states, address->sk, 0, 0);
+    if (!state)
+        state = ss_initialize_cookie(address->sk, bpf_get_socket_cookie(address), 0, SS_PRESERVED);
+    if (!state)
+        return 0;
+    /* Старый логический SYSTEM сохраняет путь и для автономного нового подпотока. */
+    if (owner) {
+        if (state->kind != SS_PRESERVED)
+            return 0;
+        state->derived_stream = 1;
+    }
+    struct ar_work *work = route_begin(state);
+    if (!work)
+        return 0;
+    route_address_key(address, work, family);
+    work->resolution.retry_rejected = 3;
+    return route_finish(state, work, restart && address->protocol == 6) != 1;
+}
+SEC("cgroup/connect4") int route_connect4(struct bpf_sock_addr *address) {
+    return route_address(address, 2, 1);
+}
+SEC("cgroup/connect6") int route_connect6(struct bpf_sock_addr *address) {
+    return route_address(address, 10, 1);
+}
+SEC("cgroup/sendmsg4") int route_send4(struct bpf_sock_addr *address) {
+    return route_address(address, 2, 0);
+}
+SEC("cgroup/sendmsg6") int route_send6(struct bpf_sock_addr *address) {
+    return route_address(address, 10, 0);
+}
+struct msghdr___ar {
+    void *msg_name;
+    int msg_namelen;
+} __attribute__((preserve_access_index));
+SEC("lsm/socket_sendmsg")
+int BPF_PROG(route_before_send, struct socket *socket, struct msghdr___ar *message, int size,
+             int ret) {
+    (void)ctx;
+    (void)size;
+    if (ret)
+        return ret;
+    struct sock *sock = socket->sk;
+    if (!sock)
+        return 0;
+    unsigned family = BPF_CORE_READ(sock, __sk_common.skc_family);
+    if (family != 2 && family != 10)
+        return 0;
+    struct ss_state *state = ss_adopt_clone(sock);
+    if (!state)
+        return -12;
+    struct ar_work *work = route_begin(state);
+    if (!work)
+        return -12;
+    work->resolution.retry_rejected = 3;
+    work->key.protocol = BPF_CORE_READ(sock, sk_protocol);
+    if (work->key.protocol == 262)
+        work->key.protocol = 6;
+    void *name = BPF_CORE_READ(message, msg_name);
+    if (name) {
+        __u8 address[28] = {};
+        int length = BPF_CORE_READ(message, msg_namelen);
+        if (length < 8 || bpf_probe_read_kernel(address, length >= 28 ? 28 : 8, name))
+            goto skip;
+        __u16 address_family;
+        __builtin_memcpy(&address_family, address, 2);
+        if (address_family == 2) {
+            work->key.family = 4;
+            __builtin_memcpy(work->key.destination, address + 4, 4);
+        } else if (address_family == 10 && length >= 28) {
+            work->key.family = 6;
+            __builtin_memcpy(work->key.destination, address + 8, 16);
+        } else
+            goto skip;
+        if (work->key.protocol == 6 || work->key.protocol == 17)
+            work->key.port = ((__u32)address[2] << 8) | address[3];
+    } else {
+        work->key.family = family == 2 ? 4 : 6;
+        if (family == 2) {
+            __u32 ip = BPF_CORE_READ(sock, __sk_common.skc_daddr);
+            __builtin_memcpy(work->key.destination, &ip, 4);
+        } else
+            BPF_CORE_READ_INTO(&work->key.destination, sock, __sk_common.skc_v6_daddr);
+        if (work->key.protocol == 6 || work->key.protocol == 17)
+            work->key.port = __builtin_bswap16(BPF_CORE_READ(sock, __sk_common.skc_dport));
+    }
+    if (work->key.family == 6) {
+        __u8 *bytes = work->key.destination;
+        __u32 *words = (void *)bytes;
+        if (!words[0] && !words[1] && !bytes[8] && !bytes[9] && bytes[10] == 255 &&
+            bytes[11] == 255) {
+            __u32 ipv4 = words[3];
+            __builtin_memset(bytes, 0, 16);
+            __builtin_memcpy(bytes, &ipv4, 4);
+            work->key.family = 4;
+        }
+    }
+    if (BPF_CORE_READ(sock, sk_protocol) == 262) {
+        /* Логический MPTCP socket не является отправителем TCP-пакета. */
+        int result =
+            ar_resolve(state, &work->key, &work->request, &work->resolved, &work->resolution);
+        int action = result ? 1 : ar_result(&work->resolved.flow.route, work->key.family);
+        __sync_lock_test_and_set(&work->busy, 0);
+        return action == 1 ? -13 : 0;
+    }
+    return route_finish(state, work, 0) == 1 ? -13 : 0;
+skip:
+    __sync_lock_test_and_set(&work->busy, 0);
+    return 0;
+}

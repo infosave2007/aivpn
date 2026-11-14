@@ -1,0 +1,302 @@
+//! Владение libbpf-объектом. Здесь нет установки правил или изменения сети.
+
+use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
+use std::io;
+use std::ptr::NonNull;
+
+#[repr(C)]
+struct BpfObject {
+    _private: [u8; 0],
+}
+#[repr(C)]
+struct BpfMap {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub(super) struct BpfProgram {
+    _private: [u8; 0],
+}
+
+#[link(name = "bpf")]
+unsafe extern "C" {
+    fn bpf_object__open_mem(
+        image: *const c_void,
+        length: usize,
+        options: *const c_void,
+    ) -> *mut BpfObject;
+    fn libbpf_get_error(pointer: *const c_void) -> c_long;
+    fn bpf_object__close(object: *mut BpfObject);
+    fn bpf_object__load(object: *mut BpfObject) -> c_int;
+    fn bpf_object__find_map_by_name(object: *const BpfObject, name: *const c_char) -> *mut BpfMap;
+    fn bpf_map__type(map: *const BpfMap) -> c_uint;
+    fn bpf_map__key_size(map: *const BpfMap) -> c_uint;
+    fn bpf_map__value_size(map: *const BpfMap) -> c_uint;
+    fn bpf_map__max_entries(map: *const BpfMap) -> c_uint;
+    fn bpf_map__fd(map: *const BpfMap) -> c_int;
+    fn bpf_map_update_elem(
+        descriptor: c_int,
+        key: *const c_void,
+        value: *const c_void,
+        flags: u64,
+    ) -> c_int;
+    fn bpf_object__find_program_by_name(
+        object: *const BpfObject,
+        name: *const c_char,
+    ) -> *mut BpfProgram;
+    fn bpf_program__set_autoload(program: *mut BpfProgram, enabled: bool) -> c_int;
+    fn bpf_object__next_program(
+        object: *const BpfObject,
+        previous: *mut BpfProgram,
+    ) -> *mut BpfProgram;
+    fn bpf_program__section_name(program: *const BpfProgram) -> *const c_char;
+    fn bpf_program__name(program: *const BpfProgram) -> *const c_char;
+}
+
+/// Незагруженный встроенный образ. Объектом владеет один писатель.
+pub struct KernelImage {
+    object: NonNull<BpfObject>,
+}
+
+/// Загрузка программ еще не означает, что защита установлена или профиль готов.
+pub struct LoadedKernel {
+    image: KernelImage,
+}
+
+struct MapSchema {
+    name: &'static CStr,
+    kind: u32,
+    key: u32,
+    value: u32,
+    capacity: u32,
+}
+
+const SCHEMA: &[MapSchema] = &[
+    MapSchema {
+        name: c"path_key",
+        kind: 2,
+        key: 4,
+        value: 16,
+        capacity: 1,
+    },
+    MapSchema {
+        name: c"applications",
+        kind: 1,
+        key: 24,
+        value: 4,
+        capacity: 4096,
+    },
+    MapSchema {
+        name: c"file_bindings",
+        kind: 1,
+        key: 8,
+        value: 4,
+        capacity: 4096,
+    },
+    MapSchema {
+        name: c"policies",
+        kind: 1,
+        key: 8,
+        value: 14376,
+        capacity: 256,
+    },
+    MapSchema {
+        name: c"profiles",
+        kind: 1,
+        key: 4,
+        value: 64,
+        capacity: 256,
+    },
+    MapSchema {
+        name: c"interface_profiles",
+        kind: 1,
+        key: 16,
+        value: 4,
+        capacity: 256,
+    },
+    MapSchema {
+        name: c"mark_profiles",
+        kind: 1,
+        key: 16,
+        value: 4,
+        capacity: 512,
+    },
+    MapSchema {
+        name: c"profile_zones",
+        kind: 1,
+        key: 4,
+        value: 4,
+        capacity: 256,
+    },
+];
+
+impl KernelImage {
+    /// Проверяет образ без привилегий и без создания программ в ядре.
+    pub fn open() -> io::Result<Self> {
+        Self::open_bytes(super::embedded_programs())
+    }
+
+    fn open_bytes(bytes: &'static [u8]) -> io::Result<Self> {
+        // libbpf может читать образ до закрытия объекта; байты живут весь процесс.
+        let raw =
+            unsafe { bpf_object__open_mem(bytes.as_ptr().cast(), bytes.len(), std::ptr::null()) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let error = unsafe { libbpf_get_error(raw.cast()) };
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error((-error) as i32));
+        }
+        let image = Self {
+            object: NonNull::new(raw).expect("Проверен ненулевой объект"),
+        };
+        image.validate_schema()?;
+        // Для профилей служба создает отдельные программы с собственным селектором.
+        let selector = unsafe { bpf_object__find_program_by_name(raw, c"match_profile".as_ptr()) };
+        if selector.is_null() {
+            return Err(invalid_schema());
+        }
+        result(unsafe { bpf_program__set_autoload(selector, false) })?;
+        Ok(image)
+    }
+
+    fn validate_schema(&self) -> io::Result<()> {
+        for expected in SCHEMA {
+            let map = unsafe {
+                bpf_object__find_map_by_name(self.object.as_ptr(), expected.name.as_ptr())
+            };
+            if map.is_null() {
+                return Err(invalid_schema());
+            }
+            let matches = unsafe {
+                bpf_map__type(map) == expected.kind
+                    && bpf_map__key_size(map) == expected.key
+                    && bpf_map__value_size(map) == expected.value
+                    && bpf_map__max_entries(map) == expected.capacity
+            };
+            if !matches {
+                return Err(invalid_schema());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load(self) -> io::Result<LoadedKernel> {
+        result(unsafe { bpf_object__load(self.object.as_ptr()) })?;
+        let programs = LoadedKernel { image: self };
+        programs.initialize_path_key()?;
+        Ok(programs)
+    }
+}
+
+impl Drop for KernelImage {
+    fn drop(&mut self) {
+        unsafe { bpf_object__close(self.object.as_ptr()) };
+    }
+}
+
+impl LoadedKernel {
+    pub(super) fn root_program_names(&self) -> io::Result<Vec<CString>> {
+        let mut names = Vec::new();
+        let mut program = std::ptr::null_mut();
+        loop {
+            program = unsafe { bpf_object__next_program(self.image.object.as_ptr(), program) };
+            if program.is_null() {
+                return Ok(names);
+            }
+            let section = unsafe { bpf_program__section_name(program) };
+            let name = unsafe { bpf_program__name(program) };
+            if section.is_null() || name.is_null() {
+                return Err(invalid_schema());
+            }
+            let section = unsafe { CStr::from_ptr(section) };
+            // У этих программ отдельные владельцы: selector, файл приложения и TUN.
+            if ![c"socket", c"uprobe.multi", c"tcx/ingress"].contains(&section) {
+                names.push(unsafe { CStr::from_ptr(name) }.to_owned());
+            }
+        }
+    }
+
+    fn initialize_path_key(&self) -> io::Result<()> {
+        let mut key = [0u8; 16];
+        let length = unsafe { libc::getrandom(key.as_mut_ptr().cast(), key.len(), 0) };
+        if length < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if length as usize != key.len() {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        let map = unsafe {
+            bpf_object__find_map_by_name(self.image.object.as_ptr(), c"path_key".as_ptr())
+        };
+        if map.is_null() {
+            return Err(invalid_schema());
+        }
+        let descriptor = unsafe { bpf_map__fd(map) };
+        if descriptor < 0 {
+            return Err(invalid_schema());
+        }
+        let zero = 0u32;
+        result(unsafe {
+            bpf_map_update_elem(
+                descriptor,
+                (&zero as *const u32).cast(),
+                key.as_ptr().cast(),
+                0,
+            )
+        })
+    }
+
+    /// Проверка схемы не меняет карты и не подтверждает установку защиты.
+    pub fn validate_schema(&self) -> io::Result<()> {
+        self.image.validate_schema()
+    }
+
+    pub(super) fn program(&self, name: &CStr) -> io::Result<NonNull<BpfProgram>> {
+        NonNull::new(unsafe {
+            bpf_object__find_program_by_name(self.image.object.as_ptr(), name.as_ptr())
+        })
+        .ok_or_else(invalid_schema)
+    }
+}
+
+fn result(status: c_int) -> io::Result<()> {
+    if status < 0 {
+        Err(io::Error::from_raw_os_error(-status))
+    } else {
+        Ok(())
+    }
+}
+
+fn invalid_schema() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Схема программ ядра не соответствует службе",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" {
+        fn bpf_map__set_max_entries(map: *mut BpfMap, capacity: c_uint) -> c_int;
+    }
+
+    #[test]
+    fn rejects_non_object_input() {
+        assert!(KernelImage::open_bytes(b"invalid object").is_err());
+    }
+
+    #[test]
+    fn rejects_incompatible_map_schema_before_loading() {
+        let image = KernelImage::open().unwrap();
+        let map =
+            unsafe { bpf_object__find_map_by_name(image.object.as_ptr(), c"profiles".as_ptr()) };
+        assert!(!map.is_null());
+        result(unsafe { bpf_map__set_max_entries(map, 255) }).unwrap();
+        assert_eq!(
+            image.validate_schema().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
