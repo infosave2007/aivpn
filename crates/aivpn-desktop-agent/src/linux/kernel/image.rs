@@ -106,7 +106,7 @@ const SCHEMA: &[MapSchema] = &[
         kind: 1,
         key: 24,
         value: 4,
-        capacity: 4096,
+        capacity: 16384,
     },
     MapSchema {
         name: c"file_bindings",
@@ -275,6 +275,7 @@ impl KernelImage {
     }
 
     pub fn load(self) -> io::Result<LoadedKernel> {
+        super::capabilities::require_path_sequence()?;
         result(unsafe { bpf_object__load(self.object.as_ptr()) })?;
         let programs = LoadedKernel { image: self };
         programs.initialize_path_key()?;

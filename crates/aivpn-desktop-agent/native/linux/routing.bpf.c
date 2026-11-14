@@ -32,7 +32,7 @@ static __always_inline __u32 packet_zone(struct __sk_buff *packet) {
 }
 struct path {
     void *mnt;
-    void *dentry;
+    struct dentry *dentry;
 } __attribute__((preserve_access_index));
 struct inode {
     unsigned long i_ino;
@@ -65,8 +65,12 @@ struct task_struct {
     int tgid;
     struct nsproxy *nsproxy;
 } __attribute__((preserve_access_index));
+struct path_buffer {
+    char bytes[4096];
+};
 struct working_buffer {
-    char path[4096];
+    char reverse_path[4096];
+    struct path_buffer path;
     struct ap_context context;
     __u32 busy, reserved;
 };
@@ -76,6 +80,12 @@ struct {
     __type(key, int);
     __type(value, struct process_state);
 } processes SEC(".maps");
+struct {
+    __uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, int);
+    __type(value, __u64);
+} task_identities SEC(".maps");
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __uint(max_entries, 4);
@@ -90,7 +100,7 @@ struct {
 } path_key SEC(".maps");
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 4096);
+    __uint(max_entries, 16384);
     __type(key, struct application_key);
     __type(value, __u32);
 } applications SEC(".maps");
@@ -181,6 +191,19 @@ static __noinline __u64 next_file_cookie(void) {
     }
     return 0;
 }
+static __noinline __u64 task_identity(struct task_struct *task, int create) {
+    __u64 *identity = bpf_task_storage_get(&task_identities, task, 0,
+                                           create ? BPF_LOCAL_STORAGE_GET_F_CREATE : 0);
+    if (!identity)
+        return 0;
+    if (!*identity && create) {
+        /* Файлы и процессы используют общий неповторяющийся счетчик. */
+        __u64 candidate = next_file_cookie();
+        if (candidate)
+            __sync_val_compare_and_swap(identity, 0, candidate);
+    }
+    return *identity;
+}
 SEC("socket") int allocate_file_cookie(struct __sk_buff *packet) {
     (void)packet;
     __u32 zero = 0;
@@ -204,15 +227,20 @@ static __noinline __u64 inode_cookie(struct file *file) {
     bpf_rcu_read_unlock();
     return cookie;
 }
-__noinline void hash_resolved_path(struct working_buffer *work, __u32 length,
+__noinline void hash_resolved_path(struct path_buffer *path, __u32 length,
                                    const struct ph_hash *key, struct ph_hash *output) {
-    if (!work || !key || !output || length < 1 || length >= sizeof(work->path))
+    if (!path || !key || !output || length < 1 || length >= sizeof(path->bytes))
         return;
-    *output = ph_path((const __u8 *)work->path, length, key->low, key->high);
+    *output = ph_path((const __u8 *)path->bytes, length, key->low, key->high);
 }
+#include "file-identity.h"
+
 static __noinline void classify(struct origin_hash *origin, struct file *file) {
-    origin->resolved = 0;
+    origin->path_flags = 0;
     origin->file_cookie = 0;
+    origin->filesystem_device = 0;
+    origin->path = (struct ph_hash){0};
+    origin->logical_path = (struct ph_hash){0};
     if (!file)
         return;
     origin->file_cookie = inode_cookie(file);
@@ -223,13 +251,25 @@ static __noinline void classify(struct origin_hash *origin, struct file *file) {
     struct working_buffer *work = scratch_acquire();
     if (!work)
         return;
-    int length = bpf_path_d_path(&file->f_path, work->path, sizeof(work->path));
-    if (length < 2 || length > 4096) {
+    __u32 before = 0, after = 0;
+    if (physical_rename_sequence(&before) || (before & 1)) {
         scratch_release(work);
         return;
     }
-    hash_resolved_path(work, (__u32)length - 1, key, &origin->path);
-    origin->resolved = 1;
+    physical_read_barrier(work);
+    int length = physical_file_path(file, work, &origin->filesystem_device);
+    if (length > 0 && length < 4096) {
+        hash_resolved_path(&work->path, (__u32)length, key, &origin->path);
+        origin->path_flags |= AP_PATH_PHYSICAL;
+    }
+    length = bpf_path_d_path(&file->f_path, work->path.bytes, sizeof(work->path.bytes));
+    if (length > 1 && length <= 4096) {
+        hash_resolved_path(&work->path, (__u32)length - 1, key, &origin->logical_path);
+        origin->path_flags |= AP_PATH_LOGICAL;
+    }
+    physical_read_barrier(work);
+    if (physical_rename_sequence(&after) || before != after)
+        origin->path_flags = 0;
     scratch_release(work);
 }
 static __noinline void snapshot_parents(struct process_state *state) {
@@ -238,7 +278,7 @@ static __noinline void snapshot_parents(struct process_state *state) {
     if (!cursor)
         return;
     state->parent_count = 0;
-    state->overflow = 0;
+    state->ancestry_flags = 0;
     AP_FOR(index, AP_PARENT_LIMIT) {
         bpf_rcu_read_lock();
         struct task_struct *parent = bpf_task_acquire(cursor->real_parent);
@@ -251,8 +291,8 @@ static __noinline void snapshot_parents(struct process_state *state) {
         }
         struct origin_hash *origin = &state->parents[index];
         origin->uid = BPF_CORE_READ(parent, real_cred, uid.val);
-        origin->mount_namespace = BPF_CORE_READ(parent, nsproxy, mnt_ns, ns.inum);
-        origin->resolved = 0;
+        origin->path_flags = 0;
+        origin->task_identity = task_identity(parent, 1);
         state->parent_count = index + 1;
         if (origin->uid != state->self.uid) {
             bpf_task_release(parent);
@@ -263,12 +303,65 @@ static __noinline void snapshot_parents(struct process_state *state) {
             classify(origin, file);
             bpf_put_file(file);
         }
+        if (origin->path_flags != AP_PATH_COMPLETE)
+            state->ancestry_flags |= AP_ANCESTRY_PENDING;
         if (index == AP_PARENT_LIMIT - 1)
-            state->overflow = 1;
+            state->ancestry_flags |= AP_ANCESTRY_OVERFLOW;
         bpf_task_release(cursor);
         cursor = parent;
     }
     bpf_task_release(cursor);
+}
+static __noinline void retry_parents(struct process_state *state) {
+    struct task_struct *current = bpf_get_current_task_btf();
+    struct task_struct *cursor = bpf_task_acquire(current);
+    if (!cursor)
+        return;
+    AP_FOR(index, AP_PARENT_LIMIT) {
+        if ((unsigned)index >= state->parent_count)
+            break;
+        struct origin_hash *origin = &state->parents[index];
+        if (origin->uid != state->self.uid)
+            break;
+        bpf_rcu_read_lock();
+        struct task_struct *parent = bpf_task_acquire(cursor->real_parent);
+        bpf_rcu_read_unlock();
+        if (!parent)
+            break;
+        if (parent == cursor || !origin->task_identity ||
+            origin->task_identity != task_identity(parent, 0)) {
+            bpf_task_release(parent);
+            break;
+        }
+        if (origin->path_flags != AP_PATH_COMPLETE && origin->file_cookie &&
+            origin->uid == BPF_CORE_READ(parent, real_cred, uid.val)) {
+            struct file *file = bpf_get_task_exe_file(parent);
+            if (file) {
+                struct origin_hash candidate = {0};
+                classify(&candidate, file);
+                bpf_put_file(file);
+                /* Не подменяем исторического родителя после exec или reparent. */
+                if (candidate.path_flags == AP_PATH_COMPLETE &&
+                    candidate.file_cookie == origin->file_cookie) {
+                    candidate.uid = origin->uid;
+                    candidate.task_identity = origin->task_identity;
+                    *origin = candidate;
+                }
+            }
+        }
+        bpf_task_release(cursor);
+        cursor = parent;
+    }
+    bpf_task_release(cursor);
+    int pending = 0;
+    AP_FOR(index, AP_PARENT_LIMIT) {
+        if ((unsigned)index >= state->parent_count || state->parents[index].uid != state->self.uid)
+            break;
+        if (state->parents[index].path_flags != AP_PATH_COMPLETE)
+            pending = 1;
+    }
+    if (!pending)
+        state->ancestry_flags &= ~AP_ANCESTRY_PENDING;
 }
 static __noinline struct process_state *ensure_identity(void) {
     struct task_struct *task = bpf_get_current_task_btf();
@@ -278,11 +371,10 @@ static __noinline struct process_state *ensure_identity(void) {
         if (!state)
             return 0;
         state->self.uid = (__u32)bpf_get_current_uid_gid();
-        state->self.mount_namespace = BPF_CORE_READ(task, nsproxy, mnt_ns, ns.inum);
+        state->self.task_identity = task_identity(task, 1);
         snapshot_parents(state);
     }
-    if (!state->self.resolved) {
-        state->self.mount_namespace = BPF_CORE_READ(task, nsproxy, mnt_ns, ns.inum);
+    if (state->self.path_flags != AP_PATH_COMPLETE) {
         struct file *file = bpf_get_task_exe_file(task);
         if (file) {
             classify(&state->self, file);
@@ -290,6 +382,8 @@ static __noinline struct process_state *ensure_identity(void) {
         }
     }
     state->self.uid = (__u32)bpf_get_current_uid_gid();
+    if (state->ancestry_flags & AP_ANCESTRY_PENDING)
+        retry_parents(state);
     return state;
 }
 SEC("lsm/socket_create")
@@ -315,12 +409,18 @@ int BPF_PROG(inherit_process, struct task_struct *child, unsigned long flags, in
     if (!state)
         return 0;
     state->self = parent->self;
+    state->self.task_identity = task_identity(child, 1);
     unsigned prepend = (flags & 0x10000UL) ? 0 : 1;
     unsigned count = parent->parent_count + prepend;
-    state->overflow = parent->overflow || count > AP_PARENT_LIMIT;
+    state->ancestry_flags = parent->ancestry_flags;
+    if (count > AP_PARENT_LIMIT)
+        state->ancestry_flags |= AP_ANCESTRY_OVERFLOW;
     state->parent_count = count > AP_PARENT_LIMIT ? AP_PARENT_LIMIT : count;
-    if (prepend)
+    if (prepend) {
         state->parents[0] = parent->self;
+        if (parent->self.path_flags != AP_PATH_COMPLETE)
+            state->ancestry_flags |= AP_ANCESTRY_PENDING;
+    }
     for (unsigned index = 0; index < AP_PARENT_LIMIT; index++) {
         if (index >= parent->parent_count || index + prepend >= AP_PARENT_LIMIT)
             break;
@@ -333,8 +433,6 @@ int BPF_PROG(classify_exec, struct linux_binprm *bprm) {
     (void)ctx;
     struct process_state *state = ensure_identity();
     if (state) {
-        state->self.mount_namespace = BPF_CORE_READ(
-            (struct task_struct *)bpf_get_current_task_btf(), nsproxy, mnt_ns, ns.inum);
         classify(&state->self, bprm->file);
     }
     return 0;
@@ -370,23 +468,14 @@ int BPF_PROG(prepare_connect, struct socket *sock, struct sockaddr *address, int
         ensure_identity();
     return ret;
 }
-SEC("lsm/socket_sendmsg")
-int BPF_PROG(prepare_sendmsg, struct socket *sock, struct msghdr *message, int size, int ret) {
-    (void)ctx;
-    (void)sock;
-    (void)message;
-    (void)size;
-    if (!ret)
-        ensure_identity();
-    return ret;
-}
-static __always_inline void fill_origin(struct ap_origin *origin, const struct origin_hash *source,
-                                        const struct ap_policy *policy,
-                                        const struct ap_context *context, unsigned depth) {
+__noinline void fill_origin(struct ap_origin *origin __arg_nonnull,
+                            const struct origin_hash *source __arg_nonnull,
+                            const struct ap_policy *policy __arg_nonnull,
+                            const struct ap_context *context __arg_nonnull, unsigned depth) {
     origin->owner_kind = 1;
     origin->owner = source->uid;
     origin->package = 0;
-    origin->resolved = source->resolved;
+    origin->resolved = source->path_flags == AP_PATH_COMPLETE;
     __u32 *file_application =
         source->file_cookie ? bpf_map_lookup_elem(&file_bindings, &source->file_cookie) : 0;
     if (file_application) {
@@ -394,19 +483,37 @@ static __always_inline void fill_origin(struct ap_origin *origin, const struct o
         origin->resolved = 1;
         return;
     }
-    struct application_key key = {source->path, source->mount_namespace};
-    __u32 *application = source->mount_namespace ? bpf_map_lookup_elem(&applications, &key) : 0;
-    if (!application) {
-        key.mount_namespace = 0;
-        application = bpf_map_lookup_elem(&applications, &key);
-    }
-    /* Совпадение пути требует повторной проверки изменившегося файла службой. */
+    struct application_key key = {source->path, source->filesystem_device};
+    __u32 *application =
+        (source->path_flags & AP_PATH_PHYSICAL) ? bpf_map_lookup_elem(&applications, &key) : 0;
+    /* Каждый marker проверяется по правилам владельца, включая область сети. */
     if (application) {
         origin->application = *application;
-        if (ap_origin_matches(policy, context, origin, depth))
+        if (ap_origin_matches(policy, context, origin, depth)) {
             origin->resolved = 0;
+            origin->application = 0;
+            return;
+        }
+    }
+    if (source->path_flags & AP_PATH_LOGICAL) {
+        key.path = source->logical_path;
+        key.filesystem_device = AP_LOGICAL_SCOPE;
+        application = bpf_map_lookup_elem(&applications, &key);
+        if (application) {
+            origin->application = *application;
+            if (ap_origin_matches(policy, context, origin, depth))
+                origin->resolved = 0;
+        }
     }
     origin->application = 0;
+}
+
+__noinline void copy_process_state(struct process_state *target __arg_nonnull,
+                                   const struct process_state *source __arg_nonnull) {
+    target->self = source->self;
+    target->parent_count = source->parent_count;
+    target->ancestry_flags = source->ancestry_flags;
+    AP_FOR(index, AP_PARENT_LIMIT) { target->parents[index] = source->parents[index]; }
 }
 
 #include "policy-choice.h"

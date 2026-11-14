@@ -219,7 +219,7 @@ static __noinline struct ss_state *ss_initialize_cookie(void *sock, __u64 cookie
         return 0;
     }
     if (creator)
-        state->creator = *creator;
+        copy_process_state(&state->creator, creator);
     __sync_lock_test_and_set(&state->kind, kind);
     return state;
 }
@@ -277,7 +277,7 @@ static __noinline struct ss_state *ss_identity_cookie(void *sock, __u64 cookie,
     state->cookie = cookie;
     state->known_creator = kind == SS_CLASSIFIED;
     if (creator)
-        state->creator = *creator;
+        copy_process_state(&state->creator, creator);
     __sync_lock_test_and_set(&state->kind, kind);
     return state;
 }

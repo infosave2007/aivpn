@@ -192,7 +192,7 @@ int BPF_PROG(route_mptcp_prepare_listener, struct socket *socket, int backlog, i
         work = bpf_task_storage_get(&mptcp_listeners, task, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
     if (!work)
         return -12;
-    work->creator = state->creator;
+    copy_process_state(&work->creator, &state->creator);
     work->owner = (unsigned long)sock;
     work->owner_cookie = state->cookie;
     work->kind = state->kind;
@@ -339,6 +339,8 @@ int BPF_PROG(route_before_send, struct socket *socket, struct msghdr___ar *messa
     unsigned family = BPF_CORE_READ(sock, __sk_common.skc_family);
     if (family != 2 && family != 10)
         return 0;
+    /* Классификация должна предшествовать собственному отказу sendmsg. */
+    ensure_identity();
     struct ss_state *state = ss_adopt_clone(sock);
     if (!state)
         return -12;

@@ -8,6 +8,32 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 #[test]
+#[ignore = "Меняет kptr_restrict только в изолированной VM"]
+fn hidden_kernel_symbol_cannot_confirm_a_new_guard_instance() {
+    require_native_guest();
+    struct Restore(String);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            std::fs::write("/proc/sys/kernel/kptr_restrict", &self.0).unwrap();
+        }
+    }
+    let restore = Restore(std::fs::read_to_string("/proc/sys/kernel/kptr_restrict").unwrap());
+    std::fs::write("/proc/sys/kernel/kptr_restrict", b"2").unwrap();
+    let path = PathBuf::from("/sys/fs/bpf/aivpn_app_routes").join("3d".repeat(16));
+    let _cleanup = OwnPins(path.clone());
+    let error = PinnedKernel::install_new([0x3d; 16])
+        .err()
+        .expect("Нулевой адрес символа не подтверждает проверку путей");
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    assert!(
+        !path.exists(),
+        "Отказ capability probe не оставляет начальную установку"
+    );
+    drop(restore);
+    drop(PinnedKernel::install_new([0x3d; 16]).unwrap());
+}
+
+#[test]
 #[ignore = "Нужен изолированный стенд с bpffs и BPF LSM"]
 fn new_writer_cannot_initialize_counter_for_existing_kernel() {
     require_native_guest();
@@ -630,7 +656,9 @@ fn recovery_refuses_incomplete_inventory_without_changing_existing_guards() {
 fn killing_during_pin_prefix_does_not_break_system_sockets() {
     require_native_guest();
     use std::os::unix::process::ExitStatusExt;
-    for cut in ["maps/path_key", "links/root_16", "links/root_28"] {
+    for cut in ["maps/path_key", "links/root_16", "links/root_27"] {
+        let path = PathBuf::from("/sys/fs/bpf/aivpn_app_routes").join("35".repeat(16));
+        let cleanup = OwnPins(path.clone());
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
@@ -650,8 +678,6 @@ fn killing_during_pin_prefix_does_not_break_system_sockets() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        let path = PathBuf::from("/sys/fs/bpf/aivpn_app_routes").join("35".repeat(16));
-        let cleanup = OwnPins(path.clone());
         assert!(path.exists());
         assert!(!path.join("metadata").exists());
         let error = recovery_refusal([0x35; 16]);
@@ -855,6 +881,7 @@ fn pin_failures_remove_only_the_new_instance_and_preserve_system_sockets() {
         "links/root_16",
         "metadata",
     ] {
+        let _cleanup = OwnPins(PathBuf::from("/sys/fs/bpf/aivpn_app_routes").join("33".repeat(16)));
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",

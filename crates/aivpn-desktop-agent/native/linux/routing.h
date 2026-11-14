@@ -1,20 +1,29 @@
 #pragma once
 #include "kernel-policy/schema.h"
 #include "kernel-policy/path_hash.h"
+#define AP_PATH_PHYSICAL 1U
+#define AP_PATH_LOGICAL 2U
+#define AP_PATH_COMPLETE (AP_PATH_PHYSICAL | AP_PATH_LOGICAL)
+#define AP_LOGICAL_SCOPE (~(AP_U64)0)
+#define AP_ANCESTRY_OVERFLOW 1U
+#define AP_ANCESTRY_PENDING 2U
+
 struct origin_hash {
-    AP_U32 uid, resolved;
-    AP_U64 mount_namespace;
+    AP_U32 uid, path_flags;
+    AP_U64 filesystem_device;
     struct ph_hash path;
     AP_U64 file_cookie;
+    struct ph_hash logical_path;
+    AP_U64 task_identity;
 };
 struct process_state {
     struct origin_hash self;
-    AP_U32 parent_count, overflow;
+    AP_U32 parent_count, ancestry_flags;
     struct origin_hash parents[AP_PARENT_LIMIT];
 };
 struct application_key {
     struct ph_hash path;
-    AP_U64 mount_namespace;
+    AP_U64 filesystem_device;
 };
 struct interface_key {
     AP_U64 network_namespace;

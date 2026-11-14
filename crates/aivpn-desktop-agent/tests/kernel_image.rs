@@ -19,7 +19,7 @@ fn embedded_image_loads_on_native_kernel() {
     let programs = KernelImage::open().unwrap().load().unwrap();
     programs.validate_schema().unwrap();
     let guards = programs.attach_root_hooks().unwrap();
-    assert_eq!(guards.link_count(), 29);
+    assert_eq!(guards.link_count(), 28);
 }
 
 #[test]
@@ -185,12 +185,12 @@ fn kernel_link_probe_child() {
             .err()
             .expect("Отказ третьего cgroup hook");
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-        16
+        15
     } else {
         let guards = programs.attach_root_hooks().unwrap();
         unsafe { arm() };
         drop(guards);
-        29
+        28
     };
     let observed = unsafe { result() };
     assert_eq!(

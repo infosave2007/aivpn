@@ -69,7 +69,6 @@ const LSM: &[&CStr] = &[
     c"inherit_process",
     c"classify_exec",
     c"prepare_connect",
-    c"prepare_sendmsg",
     c"record_udp_reuse",
     c"route_clone",
     c"route_mptcp_prepare_listener",

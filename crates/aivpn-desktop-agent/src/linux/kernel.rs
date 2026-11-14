@@ -14,6 +14,7 @@ mod recovery;
 pub use recovery::RecoveredKernel;
 mod writer;
 pub use writer::KernelWriter;
+mod capabilities;
 
 /// Встроенный объект CO-RE. Обычным клиентам и мобильным сборкам clang не нужен.
 pub fn embedded_programs() -> &'static [u8] {
