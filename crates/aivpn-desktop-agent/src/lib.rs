@@ -11,7 +11,9 @@ pub mod unix;
 
 pub mod state;
 
+pub mod bindings;
 pub mod control;
+pub mod slots;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
