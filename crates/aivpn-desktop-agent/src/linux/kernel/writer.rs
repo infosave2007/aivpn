@@ -10,6 +10,9 @@ use std::ffi::{c_int, c_void};
 use std::io;
 use std::os::fd::AsRawFd;
 
+mod executable;
+pub use executable::PreparedExecutable;
+
 unsafe extern "C" {
     fn bpf_map_update_elem(
         descriptor: c_int,

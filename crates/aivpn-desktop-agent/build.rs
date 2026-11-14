@@ -9,7 +9,16 @@ fn main() {
         && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
     {
         build_programs();
+        build_path_hash();
     }
+}
+
+fn build_path_hash() {
+    #[cfg(feature = "linux-kernel")]
+    cc::Build::new()
+        .file("native/linux/path_hash.c")
+        .warnings_into_errors(true)
+        .compile("aivpn_path_hash");
 }
 
 fn build_programs() {

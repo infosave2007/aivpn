@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::io;
 
 pub struct BindingPlan {
+    namespace: [u8; 16],
     bindings: KernelBindings,
     policies: Vec<KernelPolicy>,
 }
@@ -44,7 +45,11 @@ impl BindingPlan {
             })
             .collect::<io::Result<Vec<_>>>()?;
         policies.sort_by_cached_key(KernelPolicy::to_native_bytes);
-        Ok(Self { bindings, policies })
+        Ok(Self {
+            namespace: catalog.namespace(),
+            bindings,
+            policies,
+        })
     }
 
     pub fn bindings(&self) -> &KernelBindings {
@@ -53,6 +58,28 @@ impl BindingPlan {
 
     pub fn policies(&self) -> &[KernelPolicy] {
         &self.policies
+    }
+
+    pub fn namespace(&self) -> [u8; 16] {
+        self.namespace
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-kernel"))]
+    pub(crate) fn executable_slot<S: ControlStore>(
+        &self,
+        slots: &KernelSlotStore<S>,
+        path: &str,
+    ) -> io::Result<std::num::NonZeroU32> {
+        if self.namespace != slots.namespace() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let number = *self
+            .bindings
+            .executables
+            .get(path)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        slots.require_binding(&SlotKey::new(SlotKind::Executable, path.into())?, number)?;
+        Ok(number)
     }
 }
 

@@ -107,6 +107,15 @@ impl<S: ControlStore> KernelSlotStore<S> {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", feature = "linux-kernel"))]
+    pub(crate) fn require_binding(&self, key: &SlotKey, number: NonZeroU32) -> io::Result<()> {
+        self.ensure_available()?;
+        if self.bindings.get(key) != Some(&number) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(())
+    }
+
     /// Хранилище принадлежит только нумерации и должно иметь единственного писателя.
     pub fn open(store: S, namespace: [u8; 16], state: KernelState) -> io::Result<Self> {
         if store.load(StateFile::Pending)?.is_some() {

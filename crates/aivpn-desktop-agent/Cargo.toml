@@ -6,7 +6,10 @@ license.workspace = true
 description = "Local desktop routing service and client transport"
 
 [features]
-linux-kernel = ["dep:sha2"]
+linux-kernel = ["dep:sha2", "dep:cc"]
+
+[build-dependencies]
+cc = { version = "1.4", optional = true }
 
 [dependencies]
 aivpn-desktop-policy = { path = "../aivpn-desktop-policy" }

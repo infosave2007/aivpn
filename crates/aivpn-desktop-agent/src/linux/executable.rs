@@ -63,6 +63,11 @@ impl ExecutableFile {
         &self.canonical
     }
 
+    #[cfg(feature = "linux-kernel")]
+    pub(crate) fn source_path(&self) -> &Path {
+        &self.source
+    }
+
     /// Проверяется и удерживаемый inode, и текущее имя. Замена не становится
     /// доверенной только потому, что путь совпал с прежним.
     pub fn verify(&self) -> io::Result<()> {

@@ -75,6 +75,11 @@ impl MountSnapshot {
 }
 
 impl LocatedExecutable {
+    #[cfg(feature = "linux-kernel")]
+    pub(crate) fn source_path(&self) -> &Path {
+        self.executable.source_path()
+    }
+
     pub fn canonical_path(&self) -> &Path {
         self.executable.canonical_path()
     }

@@ -215,6 +215,7 @@ name = "aivpn-desktop-agent"
 version = "1.2.0"
 dependencies = [
  "aivpn-desktop-policy",
+ "cc",
  "libc",
  "serde",
  "serde_json",
