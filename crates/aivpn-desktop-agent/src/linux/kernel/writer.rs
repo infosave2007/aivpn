@@ -11,7 +11,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 
 mod executable;
-pub use executable::PreparedExecutable;
+pub use executable::{PinnedRetention, PreparedExecutable};
 
 unsafe extern "C" {
     fn bpf_map_update_elem(

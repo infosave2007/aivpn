@@ -17,6 +17,7 @@ fn build_path_hash() {
     #[cfg(feature = "linux-kernel")]
     cc::Build::new()
         .file("native/linux/path_hash.c")
+        .file("native/linux/retention.c")
         .warnings_into_errors(true)
         .compile("aivpn_path_hash");
 }

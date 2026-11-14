@@ -47,6 +47,12 @@ impl Completion {
 }
 
 impl RecoveredKernel {
+    pub(super) fn program(&self, name: &CStr) -> io::Result<&OwnedFd> {
+        self._resources
+            .get(&qualified(c"programs", name))
+            .ok_or_else(invalid_object)
+    }
+
     pub(super) fn map(&self, name: &CStr) -> io::Result<&OwnedFd> {
         self._resources
             .get(&qualified(c"maps", name))

@@ -13,6 +13,9 @@ use std::path::Path;
 mod path_key;
 use path_key::PathKey;
 
+mod retention;
+pub use retention::PinnedRetention;
+
 /// Удерживает проверенные файл и экземпляр карты. Перед установкой привязки
 /// backend повторяет verify; сам объект не меняет правила ядра.
 pub struct PreparedExecutable {
