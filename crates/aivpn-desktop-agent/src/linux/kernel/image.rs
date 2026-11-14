@@ -33,6 +33,9 @@ unsafe extern "C" {
     fn bpf_map__value_size(map: *const BpfMap) -> c_uint;
     fn bpf_map__max_entries(map: *const BpfMap) -> c_uint;
     fn bpf_map__fd(map: *const BpfMap) -> c_int;
+    fn bpf_object__next_map(object: *const BpfObject, previous: *const BpfMap) -> *mut BpfMap;
+    fn bpf_map__name(map: *const BpfMap) -> *const c_char;
+    fn bpf_map__is_internal(map: *const BpfMap) -> bool;
     fn bpf_map_update_elem(
         descriptor: c_int,
         key: *const c_void,
@@ -50,6 +53,7 @@ unsafe extern "C" {
     ) -> *mut BpfProgram;
     fn bpf_program__section_name(program: *const BpfProgram) -> *const c_char;
     fn bpf_program__name(program: *const BpfProgram) -> *const c_char;
+    fn bpf_program__fd(program: *const BpfProgram) -> c_int;
 }
 
 /// Незагруженный встроенный образ. Объектом владеет один писатель.
@@ -195,6 +199,57 @@ impl Drop for KernelImage {
 }
 
 impl LoadedKernel {
+    pub(super) fn pin_resources(&self, pins: &mut super::pins::PinTransaction) -> io::Result<()> {
+        self.pin_maps(pins)?;
+        self.pin_programs(pins)
+    }
+
+    fn pin_maps(&self, pins: &mut super::pins::PinTransaction) -> io::Result<()> {
+        let mut map = std::ptr::null_mut();
+        loop {
+            map = unsafe { bpf_object__next_map(self.image.object.as_ptr(), map) };
+            if map.is_null() {
+                return Ok(());
+            }
+            if unsafe { bpf_map__is_internal(map) } {
+                continue;
+            }
+            let name = unsafe { bpf_map__name(map) };
+            if name.is_null() {
+                return Err(invalid_schema());
+            }
+            let name = unsafe { CStr::from_ptr(name) };
+            let descriptor = unsafe { bpf_map__fd(map) };
+            if descriptor < 0 {
+                return Err(invalid_schema());
+            }
+            pins.pin(c"maps", name, descriptor)?;
+        }
+    }
+
+    fn pin_programs(&self, pins: &mut super::pins::PinTransaction) -> io::Result<()> {
+        let mut program = std::ptr::null_mut();
+        loop {
+            program = unsafe { bpf_object__next_program(self.image.object.as_ptr(), program) };
+            if program.is_null() {
+                return Ok(());
+            }
+            let name = unsafe { bpf_program__name(program) };
+            if name.is_null() {
+                return Err(invalid_schema());
+            }
+            let name = unsafe { CStr::from_ptr(name) };
+            if name == c"match_profile" {
+                continue;
+            }
+            let descriptor = unsafe { bpf_program__fd(program) };
+            if descriptor < 0 {
+                return Err(invalid_schema());
+            }
+            pins.pin(c"programs", name, descriptor)?;
+        }
+    }
+
     pub(super) fn root_program_names(&self) -> io::Result<Vec<CString>> {
         let mut names = Vec::new();
         let mut program = std::ptr::null_mut();
@@ -259,7 +314,7 @@ impl LoadedKernel {
     }
 }
 
-fn result(status: c_int) -> io::Result<()> {
+pub(super) fn result(status: c_int) -> io::Result<()> {
     if status < 0 {
         Err(io::Error::from_raw_os_error(-status))
     } else {

@@ -6,7 +6,7 @@ license.workspace = true
 description = "Local desktop routing service and client transport"
 
 [features]
-linux-kernel = []
+linux-kernel = ["dep:sha2"]
 
 [dependencies]
 aivpn-desktop-policy = { path = "../aivpn-desktop-policy" }
@@ -16,3 +16,4 @@ thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+sha2 = { workspace = true, optional = true }

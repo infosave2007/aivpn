@@ -34,6 +34,7 @@ unsafe extern "C" {
         options: *const NetfilterOptions,
     ) -> *mut BpfLink;
     fn bpf_link__destroy(link: *mut BpfLink) -> c_int;
+    fn bpf_link__fd(link: *const BpfLink) -> c_int;
 }
 
 struct Link(NonNull<BpfLink>);
@@ -99,6 +100,21 @@ enum HookKind {
 
 impl LoadedKernel {
     pub fn attach_root_hooks(self) -> io::Result<UnpublishedKernel> {
+        self.attach_with_pins(None)
+    }
+
+    pub(super) fn attach_pinned_root_hooks(
+        self,
+        pins: &mut super::pins::PinTransaction,
+    ) -> io::Result<UnpublishedKernel> {
+        self.pin_resources(pins)?;
+        self.attach_with_pins(Some(pins))
+    }
+
+    fn attach_with_pins(
+        self,
+        mut pins: Option<&mut super::pins::PinTransaction>,
+    ) -> io::Result<UnpublishedKernel> {
         verify_hook_coverage(&self)?;
         let cgroup = system_cgroup()?;
         let mut links = Links::default();
@@ -107,9 +123,9 @@ impl LoadedKernel {
             (TRACING, HookKind::Tracing),
             (CGROUP, HookKind::Cgroup),
         ] {
-            attach_programs(&self, names, kind, &cgroup, &mut links)?;
+            attach_programs(&self, names, kind, &cgroup, &mut links, &mut pins)?;
         }
-        attach_network_guards(&self, &mut links)?;
+        attach_network_guards(&self, &mut links, &mut pins)?;
         Ok(UnpublishedKernel {
             links,
             _programs: self,
@@ -147,6 +163,7 @@ fn attach_programs(
     kind: HookKind,
     cgroup: &File,
     links: &mut Links,
+    pins: &mut Option<&mut super::pins::PinTransaction>,
 ) -> io::Result<()> {
     for name in names {
         let program = programs.program(name)?;
@@ -159,12 +176,16 @@ fn attach_programs(
                 }
             }
         };
-        links.push(Link::new(link)?);
+        retain_link(links, Link::new(link)?, pins)?;
     }
     Ok(())
 }
 
-fn attach_network_guards(programs: &LoadedKernel, links: &mut Links) -> io::Result<()> {
+fn attach_network_guards(
+    programs: &LoadedKernel,
+    links: &mut Links,
+    pins: &mut Option<&mut super::pins::PinTransaction>,
+) -> io::Result<()> {
     for (name, hook, priority) in [
         (c"guard_profile_input", 0, -150),
         (c"guard_profile_forward", 2, -150),
@@ -180,9 +201,11 @@ fn attach_network_guards(programs: &LoadedKernel, links: &mut Links) -> io::Resu
                 priority,
                 flags: 0,
             };
-            links.push(Link::new(unsafe {
-                bpf_program__attach_netfilter(program.as_ptr(), &options)
-            })?);
+            retain_link(
+                links,
+                Link::new(unsafe { bpf_program__attach_netfilter(program.as_ptr(), &options) })?,
+                pins,
+            )?;
         }
     }
     Ok(())
@@ -192,6 +215,28 @@ impl UnpublishedKernel {
     pub fn link_count(&self) -> usize {
         self.links.0.len()
     }
+}
+
+fn retain_link(
+    links: &mut Links,
+    link: Link,
+    pins: &mut Option<&mut super::pins::PinTransaction>,
+) -> io::Result<()> {
+    if let Some(pins) = pins.as_mut() {
+        // Производитель закрепляется до установки следующего потребителя.
+        // SIGKILL между attach и pin не оставит потребителя без его состояния.
+        let name = std::ffi::CString::new(format!("root_{:02}", links.0.len())).unwrap();
+        let descriptor = unsafe { bpf_link__fd(link.0.as_ptr()) };
+        if descriptor < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "У hook нет дескриптора",
+            ));
+        }
+        pins.pin(c"links", &name, descriptor)?;
+    }
+    links.push(link);
+    Ok(())
 }
 
 impl Link {
@@ -223,7 +268,7 @@ fn system_cgroup() -> io::Result<File> {
     Ok(directory)
 }
 
-fn require_system_namespaces() -> io::Result<()> {
+pub(super) fn require_system_namespaces() -> io::Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }

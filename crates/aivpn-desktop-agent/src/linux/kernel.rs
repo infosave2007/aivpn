@@ -7,6 +7,8 @@ mod image;
 pub use image::{KernelImage, LoadedKernel};
 mod hooks;
 pub use hooks::UnpublishedKernel;
+mod pins;
+pub use pins::PinnedKernel;
 
 /// Встроенный объект CO-RE. Обычным клиентам и мобильным сборкам clang не нужен.
 pub fn embedded_programs() -> &'static [u8] {

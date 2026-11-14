@@ -1,0 +1,279 @@
+//! Закрепление ресурсов до публикации политик. При выходе службы защита остается в ядре.
+
+use super::{embedded_programs, KernelImage, UnpublishedKernel};
+use sha2::{Digest, Sha256};
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+const GROUPS: &[&CStr] = &[c"maps", c"programs", c"links"];
+
+unsafe extern "C" {
+    fn bpf_obj_pin(descriptor: c_int, path: *const c_char) -> c_int;
+    fn bpf_map_create(
+        kind: c_uint,
+        name: *const c_char,
+        key: c_uint,
+        value: c_uint,
+        capacity: c_uint,
+        options: *const c_void,
+    ) -> c_int;
+    fn bpf_map_update_elem(
+        descriptor: c_int,
+        key: *const c_void,
+        value: *const c_void,
+        flags: u64,
+    ) -> c_int;
+    fn bpf_map_freeze(descriptor: c_int) -> c_int;
+}
+
+/// Ресурсы закреплены, но маршруты, DNS и готовность VPN еще проверяются backend.
+/// Закрытие этого владельца сохраняет pins. Повторный запуск должен проверить
+/// существующие ресурсы, а не загружать поверх них новый пустой экземпляр.
+pub struct PinnedKernel {
+    _programs: UnpublishedKernel,
+    _pins: PinTransaction,
+}
+
+pub(super) struct PinTransaction {
+    base: File,
+    directory: File,
+    name: CString,
+    files: Vec<CString>,
+    committed: bool,
+}
+
+impl PinnedKernel {
+    pub fn install_new(namespace: [u8; 16]) -> io::Result<Self> {
+        // Резервируем namespace до load/attach: старые hooks могут занимать
+        // ту же точку netfilter и должны восстанавливаться, а не заменяться.
+        let mut pins = PinTransaction::create(namespace)?;
+        let programs = KernelImage::open()?
+            .load()?
+            .attach_pinned_root_hooks(&mut pins)?;
+        pins.pin_metadata(namespace)?;
+        pins.committed = true;
+        Ok(PinnedKernel {
+            _programs: programs,
+            _pins: pins,
+        })
+    }
+}
+
+impl PinTransaction {
+    fn create(namespace: [u8; 16]) -> io::Result<Self> {
+        super::hooks::require_system_namespaces()?;
+        let base = open_base()?;
+        let name = CString::new(
+            namespace
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        // EEXIST сохраняет прежние ресурсы, включая незавершенную установку.
+        create_directory(&base, &name)?;
+        let directory = match open_directory_at(&base, &name) {
+            Ok(directory) => directory,
+            Err(error) => {
+                unsafe { libc::unlinkat(base.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
+                return Err(error);
+            }
+        };
+        let pins = Self {
+            base,
+            directory,
+            name,
+            files: Vec::new(),
+            committed: false,
+        };
+        for group in GROUPS {
+            create_directory(&pins.directory, group)?;
+        }
+        Ok(pins)
+    }
+
+    pub(super) fn pin(&mut self, group: &CStr, name: &CStr, descriptor: c_int) -> io::Result<()> {
+        if !GROUPS.contains(&group)
+            || name.to_bytes().is_empty()
+            || !name
+                .to_bytes()
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let relative = CString::new([group.to_bytes(), b"/", name.to_bytes()].concat()).unwrap();
+        self.pin_relative(relative, descriptor)
+    }
+
+    fn pin_relative(&mut self, relative: CString, descriptor: c_int) -> io::Result<()> {
+        let path = CString::new(format!(
+            "/proc/thread-self/fd/{}/{}",
+            self.directory.as_raw_fd(),
+            relative.to_str().unwrap()
+        ))
+        .unwrap();
+        super::image::result(unsafe { bpf_obj_pin(descriptor, path.as_ptr()) })?;
+        // Успешно созданные имена принадлежат только этой транзакции.
+        self.files.push(relative);
+        if unsafe {
+            libc::fchmodat(
+                self.directory.as_raw_fd(),
+                self.files.last().unwrap().as_ptr(),
+                0o600,
+                0,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn pin_metadata(&mut self, namespace: [u8; 16]) -> io::Result<()> {
+        let descriptor =
+            unsafe { bpf_map_create(2, c"aivpn_engine".as_ptr(), 4, 64, 1, std::ptr::null()) };
+        if descriptor < 0 {
+            return Err(io::Error::from_raw_os_error(-descriptor));
+        }
+        let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor) };
+        let mut metadata = [0u8; 64];
+        metadata[..4].copy_from_slice(&1u32.to_ne_bytes());
+        metadata[8..24].copy_from_slice(&namespace);
+        metadata[24..56].copy_from_slice(&Sha256::digest(embedded_programs()));
+        let zero = 0u32;
+        super::image::result(unsafe {
+            bpf_map_update_elem(
+                descriptor.as_raw_fd(),
+                (&zero as *const u32).cast(),
+                metadata.as_ptr().cast(),
+                0,
+            )
+        })?;
+        super::image::result(unsafe { bpf_map_freeze(descriptor.as_raw_fd()) })?;
+        // Наличие metadata подтверждает завершение pinning, но не готовность VPN.
+        self.pin_relative(c"metadata".to_owned(), descriptor.as_raw_fd())
+    }
+}
+
+impl Drop for PinTransaction {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for name in self.files.iter().rev() {
+            unsafe { libc::unlinkat(self.directory.as_raw_fd(), name.as_ptr(), 0) };
+        }
+        for group in GROUPS.iter().rev() {
+            unsafe {
+                libc::unlinkat(
+                    self.directory.as_raw_fd(),
+                    group.as_ptr(),
+                    libc::AT_REMOVEDIR,
+                )
+            };
+        }
+        unsafe {
+            libc::unlinkat(
+                self.base.as_raw_fd(),
+                self.name.as_ptr(),
+                libc::AT_REMOVEDIR,
+            )
+        };
+    }
+}
+
+fn open_base() -> io::Result<File> {
+    let parent = bpffs_root()?;
+    let name = c"aivpn_app_routes";
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    open_directory_at(&parent, name)
+}
+
+fn bpffs_root() -> io::Result<File> {
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open("/sys/fs/bpf")?;
+    verify_permanent_root(&directory)?;
+    verify_bpffs(&directory)?;
+    Ok(directory)
+}
+
+fn verify_permanent_root(directory: &File) -> io::Result<()> {
+    let metadata = directory.metadata()?;
+    let host = std::fs::metadata("/proc/1/root/sys/fs/bpf")?;
+    if (metadata.dev(), metadata.ino()) != (host.dev(), host.ino()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Pins должны сохраняться в bpffs основной системы",
+        ));
+    }
+    if metadata.uid() != 0 || (metadata.mode() & 0o22 != 0 && metadata.mode() & 0o1000 == 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Корень bpffs доступен на запись другому владельцу",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_bpffs(directory: &File) -> io::Result<()> {
+    let mut filesystem: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(directory.as_raw_fd(), &mut filesystem) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if filesystem.f_type != libc::BPF_FS_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Каталог pins должен находиться в bpffs",
+        ));
+    }
+    Ok(())
+}
+
+fn create_directory(parent: &File, name: &CStr) -> io::Result<()> {
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn open_directory_at(parent: &File, name: &CStr) -> io::Result<File> {
+    let descriptor = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if descriptor < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let directory = unsafe { File::from_raw_fd(descriptor) };
+    verify_directory(&directory)?;
+    Ok(directory)
+}
+
+fn verify_directory(directory: &File) -> io::Result<()> {
+    let metadata = directory.metadata()?;
+    if !metadata.is_dir()
+        || metadata.uid() != 0
+        || metadata.gid() != 0
+        || metadata.mode() & 0o7777 != 0o700
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Нужен закрытый каталог root с правами 0700",
+        ));
+    }
+    Ok(())
+}
