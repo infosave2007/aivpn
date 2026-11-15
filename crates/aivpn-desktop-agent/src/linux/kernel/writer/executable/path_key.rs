@@ -8,6 +8,9 @@ unsafe extern "C" {
 }
 
 impl PathKey {
+    pub(super) fn words(&self) -> [u64; 3] {
+        self.0
+    }
     pub(super) fn new(seed: [u8; 16], path: &[u8], scope: u64) -> io::Result<Self> {
         if path.is_empty() || path.len() >= 4096 || path.contains(&0) {
             return Err(io::ErrorKind::InvalidInput.into());

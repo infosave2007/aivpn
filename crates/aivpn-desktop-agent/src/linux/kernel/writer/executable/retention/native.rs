@@ -40,7 +40,7 @@ pub(super) fn inspect(
     Ok(ids)
 }
 
-pub(super) fn record(bytes: &[u8; 128]) -> io::Result<OwnedFd> {
+pub(super) fn record(bytes: &[u8]) -> io::Result<OwnedFd> {
     descriptor(unsafe { ar_retention_record(bytes.as_ptr(), bytes.len() as u32) })
 }
 

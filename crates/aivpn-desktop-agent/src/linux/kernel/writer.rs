@@ -12,6 +12,11 @@ use std::os::fd::AsRawFd;
 
 mod executable;
 pub use executable::{PinnedRetention, PreparedExecutable};
+mod verified;
+pub use verified::{
+    BindingRecovery, BindingTxnId, FileGroupId, LinuxBindingRequest, SealedBindingManifest,
+    SelectorId, VerifiedAlias, VerifiedBindingSet, VerifiedGroup, VerifiedMembership,
+};
 
 unsafe extern "C" {
     fn bpf_map_update_elem(
@@ -29,6 +34,7 @@ pub struct KernelWriter {
     kernel: RecoveredKernel,
     slots: KernelSlotStore<StateDirectory>,
     owner_pid: u32,
+    verified_store: Option<verified::Registry>,
 }
 
 impl KernelWriter {
@@ -54,6 +60,7 @@ impl KernelWriter {
             kernel: RecoveredKernel::open_existing(namespace)?,
             slots,
             owner_pid: std::process::id(),
+            verified_store: None,
         })
     }
 
@@ -112,6 +119,9 @@ impl KernelWriter {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         self.slots.ensure_available()?;
+        if let Some(registry) = &self.verified_store {
+            registry.available()?;
+        }
         super::hooks::require_system_namespaces()
     }
 }

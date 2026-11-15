@@ -13,6 +13,10 @@ mod objects;
 mod recovery;
 pub use recovery::RecoveredKernel;
 mod writer;
+pub use writer::{
+    BindingRecovery, BindingTxnId, FileGroupId, LinuxBindingRequest, SealedBindingManifest,
+    SelectorId, VerifiedAlias, VerifiedBindingSet, VerifiedGroup, VerifiedMembership,
+};
 pub use writer::{KernelWriter, PinnedRetention, PreparedExecutable};
 mod capabilities;
 

@@ -14,8 +14,12 @@ unsafe extern "C" {
 }
 
 pub(super) fn base(namespace: [u8; 16], create: bool) -> io::Result<File> {
+    named_base(namespace, c"aivpn_app_retainers", create)
+}
+
+pub(super) fn named_base(namespace: [u8; 16], name: &CStr, create: bool) -> io::Result<File> {
     let root = bpffs_root()?;
-    let base = directory(&root, c"aivpn_app_retainers", create)?;
+    let base = directory(&root, name, create)?;
     let name = CString::new(
         namespace
             .iter()
@@ -26,7 +30,7 @@ pub(super) fn base(namespace: [u8; 16], create: bool) -> io::Result<File> {
     directory(&base, &name, create)
 }
 
-fn directory(parent: &File, name: &CStr, create: bool) -> io::Result<File> {
+pub(super) fn directory(parent: &File, name: &CStr, create: bool) -> io::Result<File> {
     if create && unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } < 0 {
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::AlreadyExists {

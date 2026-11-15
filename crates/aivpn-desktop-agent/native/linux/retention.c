@@ -56,7 +56,7 @@ int ar_retention_attach(int program, int file)
 
 int ar_retention_record(const unsigned char *bytes, uint32_t length)
 {
-    if (length != 128) return -EINVAL;
+    if (length != 128 && length != 256) return -EINVAL;
     int fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, "app_retention", 4, length, 1, NULL);
     if (fd < 0) return fd;
     uint32_t zero = 0;
@@ -64,4 +64,16 @@ int ar_retention_record(const unsigned char *bytes, uint32_t length)
     if (!status) status = bpf_map_freeze(fd);
     if (status) { close(fd); return status; }
     return fd;
+}
+
+int ar_allocate_file_cookie(int program)
+{
+    unsigned char packet[64] = {0};
+    struct bpf_test_run_opts options = {
+        .sz = sizeof(options), .data_in = packet,
+        .data_size_in = sizeof(packet), .repeat = 1,
+    };
+    int status = bpf_prog_test_run_opts(program, &options);
+    if (status) return status;
+    return options.retval == 1 ? 0 : -ENOSPC;
 }

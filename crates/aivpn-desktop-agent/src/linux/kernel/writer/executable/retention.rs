@@ -8,10 +8,13 @@ use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 
+mod group;
 mod mappings;
 mod native;
 mod record;
 mod storage;
+pub(in crate::linux::kernel::writer) use group::boot_digest;
+pub(in crate::linux::kernel::writer) use group::{GroupEvidence, GroupRetention};
 use record::{id, Record};
 
 /// Закрытие FD и Drop сохраняют pins. Старый inode не дает доверия файлу,
@@ -67,16 +70,16 @@ impl PinnedRetention {
         link: OwnedFd,
         ids: [u32; 3],
     ) -> io::Result<Self> {
-        let file = File::from(prepared.executable.as_fd().try_clone_to_owned()?);
+        let file = File::from(prepared.file.executable.as_fd().try_clone_to_owned()?);
         let record = Record::new(
             writer,
             ids,
             prepared.application.get(),
-            prepared.executable.filesystem_device(),
+            prepared.file.executable.filesystem_device(),
             file.metadata()?.ino(),
         )?;
         let metadata = native::record(&record.0)?;
-        let instance = prepared.instance.as_fd().try_clone_to_owned()?;
+        let instance = prepared.file.instance.as_fd().try_clone_to_owned()?;
         Ok(Self {
             record,
             link,
@@ -124,15 +127,25 @@ impl KernelWriter {
         plan: &BindingPlan,
         prepared: &PreparedExecutable,
     ) -> io::Result<PinnedRetention> {
-        self.check_owner()?;
+        self.check_legacy_retention()?;
         prepared.verify(self, plan)?;
         let base = self.retention_base()?;
         let (link, ids) = self.attach_retention(prepared)?;
         prepared.verify(self, plan)?;
-        mappings::exclude(&prepared.executable)?;
+        mappings::exclude(&prepared.file.executable)?;
         let retained = PinnedRetention::new(self, prepared, link, ids)?;
         retained.pin(&base)?;
         Ok(retained)
+    }
+
+    fn check_legacy_retention(&self) -> io::Result<()> {
+        self.check_owner()?;
+        if self.slots.grouped_mode() {
+            return Err(io::Error::other(
+                "Нужно удержание через проверенную группу inode",
+            ));
+        }
+        Ok(())
     }
 
     fn retention_base(&self) -> io::Result<File> {
@@ -145,9 +158,9 @@ impl KernelWriter {
     }
 
     fn attach_retention(&self, prepared: &PreparedExecutable) -> io::Result<(OwnedFd, [u32; 3])> {
-        mappings::exclude(&prepared.executable)?;
+        mappings::exclude(&prepared.file.executable)?;
         let program = self.kernel.program(c"retain_application_inode")?;
-        let link = native::attach(program, prepared.executable.as_fd())?;
+        let link = native::attach(program, prepared.file.executable.as_fd())?;
         let ids = native::inspect(&link, id(program)?, 0, std::process::id(), true)?;
         Ok((link, ids))
     }

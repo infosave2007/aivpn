@@ -47,6 +47,9 @@ impl Completion {
 }
 
 impl RecoveredKernel {
+    pub(super) fn identity_digest(&self) -> io::Result<[u8; 32]> {
+        read_array::<32>(&self._inventory)
+    }
     pub(super) fn program(&self, name: &CStr) -> io::Result<&OwnedFd> {
         self._resources
             .get(&qualified(c"programs", name))

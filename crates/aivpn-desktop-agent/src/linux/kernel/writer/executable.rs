@@ -10,18 +10,22 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-mod path_key;
+pub(super) mod path_key;
 use path_key::PathKey;
 
-mod retention;
+pub(super) mod retention;
 pub use retention::PinnedRetention;
 
 /// Удерживает проверенные файл и экземпляр карты. Перед установкой привязки
 /// backend повторяет verify; сам объект не меняет правила ядра.
 pub struct PreparedExecutable {
-    executable: LocatedExecutable,
-    instance: OwnedFd,
+    file: VerifiedFile,
     application: NonZeroU32,
+}
+
+pub(super) struct VerifiedFile {
+    pub(super) executable: LocatedExecutable,
+    pub(super) instance: OwnedFd,
     keys: [PathKey; 2],
 }
 
@@ -50,6 +54,36 @@ impl PreparedExecutable {
         executable: LocatedExecutable,
         application: NonZeroU32,
     ) -> io::Result<Self> {
+        Ok(Self {
+            file: VerifiedFile::new(writer, executable)?,
+            application,
+        })
+    }
+
+    pub fn verify(&self, writer: &KernelWriter, plan: &BindingPlan) -> io::Result<()> {
+        writer.check_owner()?;
+        self.verify_binding(writer, plan)?;
+        self.file.verify(writer)
+    }
+
+    fn verify_binding(&self, writer: &KernelWriter, plan: &BindingPlan) -> io::Result<()> {
+        let path = self
+            .file
+            .executable
+            .source_path()
+            .to_str()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let application = plan.executable_slot(&writer.slots, path)?;
+        if application != self.application {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(())
+    }
+}
+
+impl VerifiedFile {
+    pub(super) fn new(writer: &KernelWriter, executable: LocatedExecutable) -> io::Result<Self> {
+        executable.verify()?;
         let instance = writer
             .kernel
             .map(c"path_key")?
@@ -59,14 +93,13 @@ impl PreparedExecutable {
         Ok(Self {
             executable,
             instance,
-            application,
             keys,
         })
     }
 
-    pub fn verify(&self, writer: &KernelWriter, plan: &BindingPlan) -> io::Result<()> {
+    pub(super) fn verify(&self, writer: &KernelWriter) -> io::Result<()> {
         writer.check_owner()?;
-        self.verify_binding(writer, plan)?;
+        self.verify_instance(writer)?;
         self.executable.verify()?;
         if self.keys != path_keys(read_array::<16>(&self.instance)?, &self.executable)? {
             return Err(io::ErrorKind::InvalidData.into());
@@ -74,20 +107,16 @@ impl PreparedExecutable {
         Ok(())
     }
 
-    fn verify_binding(&self, writer: &KernelWriter, plan: &BindingPlan) -> io::Result<()> {
-        let path = self
-            .executable
-            .source_path()
-            .to_str()
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        let application = plan.executable_slot(&writer.slots, path)?;
-        if application != self.application
-            || ObjectInfo::read(&self.instance)?.words[1]
-                != ObjectInfo::read(writer.kernel.map(c"path_key")?)?.words[1]
+    fn verify_instance(&self, writer: &KernelWriter) -> io::Result<()> {
+        if ObjectInfo::read(&self.instance)?.words[1]
+            != ObjectInfo::read(writer.kernel.map(c"path_key")?)?.words[1]
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         Ok(())
+    }
+    pub(super) fn keys(&self) -> [[u64; 3]; 2] {
+        [self.keys[0].words(), self.keys[1].words()]
     }
 }
 

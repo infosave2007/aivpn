@@ -22,6 +22,16 @@ impl BindingPlan {
         authority: &Authority,
         slots: &mut KernelSlotStore<S>,
     ) -> io::Result<Self> {
+        Self::prepare_with(registry, catalog, authority, slots, false)
+    }
+
+    pub(crate) fn prepare_with<S: ControlStore>(
+        registry: &PolicyRegistry,
+        catalog: &ProfileCatalog,
+        authority: &Authority,
+        slots: &mut KernelSlotStore<S>,
+        grouped: bool,
+    ) -> io::Result<Self> {
         if slots.namespace() != catalog.namespace() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -30,7 +40,18 @@ impl BindingPlan {
         }
         let required = required_keys(registry, catalog, authority)?;
         // Номера сохраняются до передачи backend; ошибка не публикует частичный план.
-        let bindings = kernel_bindings(slots.synchronize(&required)?);
+        #[cfg(all(target_os = "linux", feature = "linux-kernel"))]
+        let values = if grouped {
+            slots.synchronize_grouped(&required)?
+        } else {
+            slots.synchronize(&required)?
+        };
+        #[cfg(not(all(target_os = "linux", feature = "linux-kernel")))]
+        let values = {
+            let _ = grouped;
+            slots.synchronize(&required)?
+        };
+        let bindings = kernel_bindings(values);
         let mut policies = registry
             .policies()
             .map(|policy| {
@@ -134,6 +155,7 @@ fn kernel_bindings(
             SlotKind::Executable => &mut bindings.executables,
             SlotKind::Package => &mut bindings.packages,
             SlotKind::Owner => &mut bindings.windows_owners,
+            SlotKind::FileIdentity => continue,
         };
         target.insert(key.name, number);
     }

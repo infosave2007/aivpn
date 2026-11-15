@@ -18,13 +18,15 @@ pub enum SlotKind {
     Executable,
     Package,
     Owner,
+    #[doc(hidden)]
+    FileIdentity,
 }
 
 impl SlotKind {
     fn capacity(self) -> usize {
         match self {
             Self::Profile | Self::Owner => 256,
-            Self::Executable | Self::Package => 4096,
+            Self::Executable | Self::Package | Self::FileIdentity => 4096,
         }
     }
 }
@@ -38,7 +40,20 @@ pub struct SlotKey {
 
 impl SlotKey {
     pub fn new(kind: SlotKind, name: String) -> io::Result<Self> {
+        if kind == SlotKind::FileIdentity {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let key = Self { kind, name };
+        key.validate()?;
+        Ok(key)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-kernel"))]
+    pub(crate) fn file_identity(name: String) -> io::Result<Self> {
+        let key = Self {
+            kind: SlotKind::FileIdentity,
+            name,
+        };
         key.validate()?;
         Ok(key)
     }
@@ -66,6 +81,8 @@ struct Record {
     namespace: [u8; 16],
     next: u64,
     bindings: Vec<Binding>,
+    #[serde(default)]
+    grouped: bool,
 }
 
 impl Record {
@@ -93,18 +110,33 @@ pub struct KernelSlotStore<S> {
     next: u64,
     bindings: BTreeMap<SlotKey, NonZeroU32>,
     poisoned: bool,
+    grouped: bool,
 }
 
 impl<S: ControlStore> KernelSlotStore<S> {
     pub fn namespace(&self) -> [u8; 16] {
         self.namespace
     }
+    #[cfg(all(target_os = "linux", feature = "linux-kernel"))]
+    pub(crate) fn grouped_mode(&self) -> bool {
+        self.grouped
+    }
 
-    pub(crate) fn ensure_available(&self) -> io::Result<()> {
-        if self.poisoned {
-            return Err(io::Error::other("Хранилище требует повторного открытия"));
+    #[cfg(all(target_os = "linux", feature = "linux-kernel"))]
+    pub(crate) fn require_selector(&self, number: u32) -> io::Result<()> {
+        self.ensure_available()?;
+        if !self
+            .bindings
+            .iter()
+            .any(|(key, value)| key.kind == SlotKind::Executable && value.get() == number)
+        {
+            return Err(invalid_record());
         }
         Ok(())
+    }
+
+    pub(crate) fn ensure_available(&self) -> io::Result<()> {
+        require_unpoisoned(self.poisoned)
     }
 
     #[cfg(all(target_os = "linux", feature = "linux-kernel"))]
@@ -128,6 +160,7 @@ impl<S: ControlStore> KernelSlotStore<S> {
             next: 1,
             bindings: BTreeMap::new(),
             poisoned: false,
+            grouped: false,
         };
         match bytes {
             Some(bytes) => result.restore(&bytes)?,
@@ -144,6 +177,57 @@ impl<S: ControlStore> KernelSlotStore<S> {
         required: &BTreeSet<SlotKey>,
     ) -> io::Result<BTreeMap<SlotKey, NonZeroU32>> {
         self.ensure_available()?;
+        if self.grouped
+            || required
+                .iter()
+                .any(|key| key.kind == SlotKind::FileIdentity)
+        {
+            return Err(io::Error::other("Нужен планировщик групп inode"));
+        }
+        self.synchronize_exact(required)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-kernel"))]
+    pub(crate) fn synchronize_grouped(
+        &mut self,
+        required: &BTreeSet<SlotKey>,
+    ) -> io::Result<BTreeMap<SlotKey, NonZeroU32>> {
+        self.ensure_available()?;
+        let mut union = required.clone();
+        union.extend(self.bindings.keys().cloned());
+        if !self.grouped {
+            self.grouped = true;
+            self.persist(&self.bindings.clone(), self.next)?;
+        }
+        self.synchronize_exact(&union)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-kernel"))]
+    pub(crate) fn forget_group(&mut self, key: &SlotKey) -> io::Result<()> {
+        self.ensure_available()?;
+        if !self.grouped || key.kind != SlotKind::FileIdentity {
+            return Err(invalid_record());
+        }
+        let mut bindings = self.bindings.clone();
+        bindings.remove(key);
+        self.persist(&bindings, self.next)?;
+        self.bindings = bindings;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-kernel"))]
+    pub(crate) fn group_keys(&self) -> Vec<SlotKey> {
+        self.bindings
+            .keys()
+            .filter(|key| key.kind == SlotKind::FileIdentity)
+            .cloned()
+            .collect()
+    }
+
+    fn synchronize_exact(
+        &mut self,
+        required: &BTreeSet<SlotKey>,
+    ) -> io::Result<BTreeMap<SlotKey, NonZeroU32>> {
         validate_keys(required.iter())?;
         let mut next = self.next;
         let mut bindings = BTreeMap::new();
@@ -186,6 +270,18 @@ impl<S: ControlStore> KernelSlotStore<S> {
             }
         }
         self.next = record.next;
+        self.grouped = record.grouped;
+        self.validate_mode()
+    }
+    fn validate_mode(&self) -> io::Result<()> {
+        if !self.grouped
+            && self
+                .bindings
+                .keys()
+                .any(|key| key.kind == SlotKind::FileIdentity)
+        {
+            return Err(invalid_record());
+        }
         Ok(())
     }
 
@@ -195,6 +291,7 @@ impl<S: ControlStore> KernelSlotStore<S> {
             version: FORMAT_VERSION,
             namespace: self.namespace,
             next,
+            grouped: self.grouped,
             bindings: bindings
                 .iter()
                 .map(|(key, number)| Binding {
@@ -216,6 +313,13 @@ impl<S: ControlStore> KernelSlotStore<S> {
     }
 }
 
+pub(crate) fn require_unpoisoned(poisoned: bool) -> io::Result<()> {
+    if poisoned {
+        return Err(io::Error::other("Хранилище требует повторного открытия"));
+    }
+    Ok(())
+}
+
 fn validate_keys<'a>(keys: impl Iterator<Item = &'a SlotKey>) -> io::Result<()> {
     let mut counts = BTreeMap::<SlotKind, usize>::new();
     for key in keys {
@@ -234,4 +338,91 @@ fn invalid_record() -> io::Error {
         io::ErrorKind::InvalidData,
         "Повреждена нумерация объектов ядра",
     )
+}
+
+#[cfg(all(test, target_os = "linux", feature = "linux-kernel"))]
+mod test_store {
+    extern crate self as aivpn_desktop_agent;
+    include!("../tests/support/kernel_slot_store.rs");
+}
+#[cfg(all(test, target_os = "linux", feature = "linux-kernel"))]
+mod grouped_tests {
+    use super::test_store::Store;
+    use super::*;
+    #[test]
+    fn grouped_slots_share_counter_preserve_history_and_block_legacy_after_reopen() {
+        let backing = Store::default();
+        let mut slots =
+            KernelSlotStore::open(backing.clone(), [4; 16], KernelState::Fresh).unwrap();
+        let a = SlotKey::new(SlotKind::Executable, "/a".into()).unwrap();
+        let h = SlotKey::new(SlotKind::Executable, "/h".into()).unwrap();
+        let selected = slots
+            .synchronize(&BTreeSet::from([a.clone(), h.clone()]))
+            .unwrap();
+        assert_ne!(selected[&a], selected[&h]);
+        let identity = SlotKey::file_identity("instance/1".into()).unwrap();
+        let grouped = slots
+            .synchronize_grouped(&BTreeSet::from([identity.clone()]))
+            .unwrap();
+        assert!(grouped[&identity] > selected[&h]);
+        assert_eq!(grouped[&a], selected[&a]);
+        drop(slots);
+        let mut slots = KernelSlotStore::open(backing, [4; 16], KernelState::Existing).unwrap();
+        assert!(slots.synchronize(&BTreeSet::from([a])).is_err());
+        assert_eq!(
+            slots.synchronize_grouped(&BTreeSet::new()).unwrap()[&identity],
+            grouped[&identity]
+        );
+    }
+    #[test]
+    fn modeled_4096_reuse_and_4097_refusal_preserve_numbers_and_burn_released_slots() {
+        let mut slots =
+            KernelSlotStore::open(Store::default(), [4; 16], KernelState::Fresh).unwrap();
+        let keys = (0..4096)
+            .map(|n| SlotKey::file_identity(format!("instance/{n}")).unwrap())
+            .collect::<BTreeSet<_>>();
+        let full = slots.synchronize_grouped(&keys).unwrap();
+        let first = keys.first().unwrap().clone();
+        assert_eq!(
+            slots
+                .synchronize_grouped(&BTreeSet::from([first.clone()]))
+                .unwrap(),
+            full
+        );
+        let extra = SlotKey::file_identity("instance/extra".into()).unwrap();
+        assert!(slots
+            .synchronize_grouped(&BTreeSet::from([extra.clone()]))
+            .is_err());
+        assert_eq!(slots.synchronize_grouped(&BTreeSet::new()).unwrap(), full);
+        slots.forget_group(&first).unwrap();
+        assert_eq!(
+            slots
+                .synchronize_grouped(&BTreeSet::from([extra.clone()]))
+                .unwrap()[&extra]
+                .get(),
+            4097
+        );
+    }
+    #[test]
+    fn grouped_reservation_exhaustion_and_ambiguous_store_write_refuse() {
+        let backing = Store::default();
+        let mut slots =
+            KernelSlotStore::open(backing.clone(), [4; 16], KernelState::Fresh).unwrap();
+        slots.next = FIRST_EXHAUSTED;
+        let key = SlotKey::file_identity("instance/1".into()).unwrap();
+        assert!(slots
+            .synchronize_grouped(&BTreeSet::from([key.clone()]))
+            .is_err());
+        slots.next = 1;
+        backing.0.borrow_mut().fault = Some(true);
+        assert!(slots
+            .synchronize_grouped(&BTreeSet::from([key.clone()]))
+            .is_err());
+        assert!(slots.synchronize_grouped(&BTreeSet::new()).is_err());
+        drop(slots);
+        let slots = KernelSlotStore::open(backing, [4; 16], KernelState::Existing).unwrap();
+        slots
+            .require_binding(&key, NonZeroU32::new(1).unwrap())
+            .unwrap();
+    }
 }
