@@ -393,12 +393,11 @@ fn preexisting_process_is_explicitly_unresolved() {
 #[test]
 #[ignore = "Требуется изолированный Windows-стенд с LocalSystem-службой и установленным драйвером"]
 fn repeated_bind_evaluate_exit_and_cleanup_release_resources() {
-    let before = accounts::resources();
     let scratch = os::Scratch::new();
     let copy = scratch.copy("repeated.exe");
     let path = os::native_path(&copy);
     let (policy, bindings) = os::policy(Some(&path), 0, 1, false);
-    for _ in 0..64 {
+    let cycle = || {
         let mut session = DriverSession::open().unwrap();
         os::bind(&mut session, &path, &bindings);
         session.stage(&policy).unwrap();
@@ -415,10 +414,20 @@ fn repeated_bind_evaluate_exit_and_cleanup_release_resources() {
         let moved = scratch.0.join("moved.exe");
         std::fs::rename(&copy, &moved).unwrap();
         std::fs::rename(&moved, &copy).unwrap();
+    };
+    for _ in 0..16 {
+        cycle();
     }
-    let after = accounts::resources();
-    assert!(after.0 <= before.0 + 2, "handles {before:?} -> {after:?}");
-    assert_eq!(before.1, after.1);
+    let before = accounts::resources();
+    for batch in 1..=3 {
+        for _ in 0..64 {
+            cycle();
+        }
+        let after = accounts::resources();
+        println!("resource batch={batch} baseline={before:?} after={after:?}");
+        assert!(after.0 <= before.0 + 2, "handles {before:?} -> {after:?}");
+        assert_eq!(before.1, after.1);
+    }
 }
 
 #[test]
