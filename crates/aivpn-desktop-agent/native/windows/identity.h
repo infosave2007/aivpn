@@ -26,6 +26,7 @@ typedef struct {
     SLIST_ENTRY retired;
     AR_ORIGIN *self;
     UINT32 parent_count;
+    BOOLEAN ancestry_truncated;
     AR_ORIGIN *parents[AP_PARENT_LIMIT];
 } AR_PROCESS;
 typedef struct {
@@ -106,6 +107,7 @@ static void process_notify(PEPROCESS process, HANDLE pid, PPS_CREATE_NOTIFY_INFO
     AR_PROCESS *parent = process_find(PsGetCurrentProcess());
     /* Actual creator, а не подменяемый ParentProcessId. */
     if (parent && info->CreatingThreadId.UniqueProcess == PsGetCurrentProcessId()) {
+        record->ancestry_truncated = parent->ancestry_truncated || parent->parent_count == AP_PARENT_LIMIT;
         record->parents[record->parent_count++] = parent->self;
         InterlockedIncrement(&parent->self->references);
         for (UINT32 i = 0; i < parent->parent_count && record->parent_count < AP_PARENT_LIMIT; i++) {
@@ -537,6 +539,27 @@ static NTSTATUS process_running(PEPROCESS process)
     return status == STATUS_TIMEOUT ? STATUS_SUCCESS : STATUS_PROCESS_IS_TERMINATING;
 }
 
+/* Неизвестный хвост важен лишь до первого доказанного совпадения или смены владельца. */
+static struct ap_decision evaluate_identity(const struct ap_policy *value,
+    const struct ap_context *context, BOOLEAN truncated)
+{
+    struct ap_decision decision = ap_evaluate(value, context);
+    if (!truncated || decision.unresolved || !ap_requires_identity(value, context, 1)) return decision;
+    if (value->owner_kind != 3 && (value->owner_kind != context->process.owner_kind ||
+        value->owner != context->process.owner)) return decision;
+    if (ap_origin_matches(value, context, &context->process, 0)) return decision;
+    for (UINT32 i = 0; i < context->parent_count; i++) {
+        if (!ap_same_owner(&context->parents[i], &context->process)) return decision;
+        if (ap_origin_matches(value, context, &context->parents[i], i + 1)) return decision;
+    }
+    RtlZeroMemory(&decision, sizeof(decision));
+    decision.action = 1;
+    decision.rule = AP_NO_RULE;
+    decision.unresolved = 1;
+    decision.generation = value->generation;
+    return decision;
+}
+
 static NTSTATUS diagnose(const AR_DIAGNOSE *request, const struct ap_policy *value, UINT64 session, AR_DIAGNOSTIC *output)
 {
     if (request->reserved || (request->family != 4 && request->family != 6) ||
@@ -571,7 +594,8 @@ static NTSTATUS diagnose(const AR_DIAGNOSE *request, const struct ap_policy *val
         output->header.session = session;
         output->origin = context.process;
         output->parent_count = context.parent_count;
-        struct ap_decision decision = ap_evaluate(value, &context);
+        struct ap_decision decision = evaluate_identity(value, &context,
+            record.ancestry_truncated && context.parent_count == record.parent_count);
         /* Padding shared struct не копируется в пользовательский ответ. */
         output->decision.action = decision.action;
         output->decision.profile = decision.profile;
