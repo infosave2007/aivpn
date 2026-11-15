@@ -368,7 +368,7 @@ fn reopen_files(
     let mut files = BTreeMap::new();
     for alias in &tx.aliases {
         if !files.contains_key(&alias.path) {
-            let file = mounts.locate(ExecutableFile::open(Path::new(&alias.path))?)?;
+            let file = mounts.locate(ExecutableFile::resolve_selected(Path::new(&alias.path))?)?;
             files.insert(alias.path.clone(), VerifiedFile::new(writer, file)?);
         }
     }

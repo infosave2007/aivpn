@@ -6,11 +6,22 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+mod selected;
+use selected::ChainProof;
+mod content;
+
 pub struct ExecutableFile {
     descriptor: File,
     source: PathBuf,
     canonical: PathBuf,
     stamp: FileStamp,
+    content: [u8; 32],
+    source_proof: SourceProof,
+}
+
+enum SourceProof {
+    Direct,
+    Resolved(ChainProof),
 }
 
 #[derive(PartialEq, Eq)]
@@ -24,6 +35,13 @@ struct FileStamp {
 }
 
 impl FileStamp {
+    fn verify(&self, metadata: io::Result<Metadata>) -> io::Result<()> {
+        if Self::read(metadata?)? != *self {
+            return Err(invalid_executable());
+        }
+        Ok(())
+    }
+
     fn read(metadata: Metadata) -> io::Result<Self> {
         if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
             return Err(invalid_executable());
@@ -50,10 +68,28 @@ impl ExecutableFile {
             .open(path)?;
         let stamp = FileStamp::read(descriptor.metadata()?)?;
         let prepared = Self {
+            content: content::fingerprint(&descriptor, &stamp)?,
             descriptor,
             source: path.into(),
             canonical: path.canonicalize()?,
             stamp,
+            source_proof: SourceProof::Direct,
+        };
+        prepared.verify()?;
+        Ok(prepared)
+    }
+
+    /// Удерживает выбранный путь вместе со всеми пройденными ссылками.
+    pub fn resolve_selected(path: &Path) -> io::Result<Self> {
+        let (proof, descriptor) = ChainProof::capture(path)?;
+        let stamp = FileStamp::read(descriptor.metadata()?)?;
+        let prepared = Self {
+            content: content::fingerprint(&descriptor, &stamp)?,
+            stamp,
+            descriptor,
+            source: path.into(),
+            canonical: path.canonicalize()?,
+            source_proof: SourceProof::Resolved(proof),
         };
         prepared.verify()?;
         Ok(prepared)
@@ -74,14 +110,22 @@ impl ExecutableFile {
         if self.source.canonicalize()? != self.canonical {
             return Err(invalid_executable());
         }
-        self.verify_stamp(self.descriptor.metadata())?;
-        self.verify_stamp(self.source.symlink_metadata())?;
-        self.verify_stamp(self.canonical.symlink_metadata())
+        self.stamp.verify(self.descriptor.metadata())?;
+        self.verify_source()?;
+        self.stamp.verify(self.canonical.symlink_metadata())?;
+        if content::fingerprint(&self.descriptor, &self.stamp)? != self.content {
+            return Err(invalid_executable());
+        }
+        Ok(())
     }
 
-    fn verify_stamp(&self, metadata: io::Result<Metadata>) -> io::Result<()> {
-        if FileStamp::read(metadata?)? != self.stamp {
-            return Err(invalid_executable());
+    fn verify_source(&self) -> io::Result<()> {
+        match &self.source_proof {
+            SourceProof::Direct => self.stamp.verify(self.source.symlink_metadata())?,
+            SourceProof::Resolved(proof) => {
+                let current = proof.verify(&self.source)?;
+                self.stamp.verify(current.metadata())?;
+            }
         }
         Ok(())
     }

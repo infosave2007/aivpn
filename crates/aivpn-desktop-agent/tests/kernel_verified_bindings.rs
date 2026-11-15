@@ -1110,3 +1110,144 @@ fn persisted_orphan_recovery_preserves_live_groups_and_foreign_pins() {
     writer.abort_unpublished(live.transaction()).unwrap();
     writer.abort_unpublished(again.transaction()).unwrap();
 }
+
+fn locate_selected(path: &str) -> aivpn_desktop_agent::linux::LocatedExecutable {
+    use aivpn_desktop_agent::linux::{ExecutableFile, MountSnapshot};
+    MountSnapshot::read_current()
+        .unwrap()
+        .locate(ExecutableFile::resolve_selected(Path::new(path)).unwrap())
+        .unwrap()
+}
+
+fn replace_selected(target: &str) {
+    let replacement = format!("{ALIAS}.new");
+    std::os::unix::fs::symlink(target, &replacement).unwrap();
+    std::fs::rename(replacement, ALIAS).unwrap();
+}
+
+#[test]
+#[ignore = "Нужен собственный изолированный root-стенд"]
+fn selected_symlink_stage_seal_and_resume_keep_selector_and_target_separate() {
+    let (mut writer, _cleanup) = start();
+    std::fs::copy("/usr/bin/verified-canary", TARGET).unwrap();
+    replace_selected(TARGET);
+    assert!(Path::new(ALIAS).is_symlink());
+    let before = routing_snapshot();
+    let (catalog, registry, authority) = policy_inputs(&[(TARGET, 1000), (ALIAS, 1000)], false);
+    let request = writer
+        .selected_executables(&registry, &catalog, &authority, 1)
+        .unwrap();
+    assert!(unsafe {
+        writer.stage_verified_bindings(
+            &request,
+            vec![locate_selected(TARGET), locate_selected(TARGET)],
+        )
+    }
+    .is_err());
+    let set = unsafe {
+        writer.stage_verified_bindings(
+            &request,
+            vec![locate_selected(TARGET), locate_selected(ALIAS)],
+        )
+    }
+    .unwrap();
+    let sealed = writer
+        .seal_for_publication(&set, request.desired_digest())
+        .unwrap();
+    writer.validate_sealed_bindings(&sealed, &request).unwrap();
+    assert_eq!(sealed.aliases().len(), 2);
+    let direct = sealed
+        .aliases()
+        .iter()
+        .find(|alias| alias.path() == TARGET)
+        .unwrap();
+    let selected = sealed
+        .aliases()
+        .iter()
+        .find(|alias| alias.path() == ALIAS)
+        .unwrap();
+    assert_eq!(selected.owner(), Owner::LinuxUser { uid: 1000 });
+    assert_ne!(selected.selector(), direct.selector());
+    assert_eq!(selected.group(), direct.group());
+    assert_eq!(selected.negative_keys(), direct.negative_keys());
+    assert_eq!(sealed.groups().len(), 1);
+    assert_eq!(cookie(TARGET), Some(sealed.groups()[0].cookie()));
+    assert_eq!(cookie(ALIAS), cookie(TARGET));
+    assert!(!Path::new("/lab/verified-entrypoint-canary").exists());
+    assert_eq!(routing_snapshot(), before);
+    assert!(writer.prepare(&registry, &catalog, &authority).is_err());
+    let transaction = set.transaction();
+    drop(set);
+    drop(writer);
+    let mut writer = reopen(false);
+    assert_eq!(
+        writer.recover_verified_bindings().unwrap().staged(),
+        &[transaction]
+    );
+    let resumed = writer.resume_verified_bindings(transaction).unwrap();
+    let again = writer
+        .seal_for_publication(&resumed, request.desired_digest())
+        .unwrap();
+    assert_eq!(again.groups()[0].cookie(), sealed.groups()[0].cookie());
+    assert_eq!(again.groups()[0].link_id(), sealed.groups()[0].link_id());
+    assert_eq!(routing_snapshot(), before);
+    assert!(!Path::new("/lab/verified-entrypoint-canary").exists());
+    writer.abort_unpublished(transaction).unwrap();
+}
+
+#[test]
+#[ignore = "Нужен собственный изолированный root-стенд"]
+fn selected_symlink_live_seal_refuses_retarget_and_same_target_replacement() {
+    let (mut writer, _cleanup) = start();
+    replace_selected(TARGET);
+    let before = routing_snapshot();
+    let (catalog, registry, authority) = policy_inputs(&[(ALIAS, 1000)], false);
+    for (serial, target) in [(1, TARGET), (2, CONTROL)] {
+        replace_selected(TARGET);
+        let request = writer
+            .selected_executables(&registry, &catalog, &authority, serial)
+            .unwrap();
+        let set = unsafe { writer.stage_verified_bindings(&request, vec![locate_selected(ALIAS)]) }
+            .unwrap();
+        writer
+            .seal_for_publication(&set, request.desired_digest())
+            .unwrap();
+        replace_selected(target);
+        assert!(writer
+            .seal_for_publication(&set, request.desired_digest())
+            .is_err());
+        writer.abort_unpublished(set.transaction()).unwrap();
+    }
+    assert_eq!(routing_snapshot(), before);
+}
+
+#[test]
+#[ignore = "Нужен собственный изолированный root-стенд"]
+fn selected_symlink_resume_proves_current_chain_and_retained_target() {
+    let (mut writer, _cleanup) = start();
+    replace_selected(TARGET);
+    let (catalog, registry, authority) = policy_inputs(&[(ALIAS, 1000)], false);
+    let request = writer
+        .selected_executables(&registry, &catalog, &authority, 1)
+        .unwrap();
+    let set =
+        unsafe { writer.stage_verified_bindings(&request, vec![locate_selected(ALIAS)]) }.unwrap();
+    let transaction = set.transaction();
+    drop(set);
+    drop(writer);
+    // Журнал хранит target group, но не историческую цепочку ссылок.
+    replace_selected(TARGET);
+    let mut writer = reopen(false);
+    writer.recover_verified_bindings().unwrap();
+    let resumed = writer.resume_verified_bindings(transaction).unwrap();
+    writer
+        .seal_for_publication(&resumed, request.desired_digest())
+        .unwrap();
+    drop(resumed);
+    drop(writer);
+    replace_selected(CONTROL);
+    let mut writer = reopen(false);
+    writer.recover_verified_bindings().unwrap();
+    assert!(writer.resume_verified_bindings(transaction).is_err());
+    writer.abort_unpublished(transaction).unwrap();
+}

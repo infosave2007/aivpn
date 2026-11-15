@@ -155,7 +155,7 @@ fn same_file(held: &File, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn mount_id(descriptor: BorrowedFd<'_>) -> io::Result<u64> {
+pub(super) fn mount_id(descriptor: BorrowedFd<'_>) -> io::Result<u64> {
     let mut metadata = std::mem::MaybeUninit::<libc::statx>::zeroed();
     let result = unsafe {
         libc::statx(

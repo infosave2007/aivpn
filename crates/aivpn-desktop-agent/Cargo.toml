@@ -6,7 +6,7 @@ license.workspace = true
 description = "Local desktop routing service and client transport"
 
 [features]
-linux-kernel = ["dep:sha2", "dep:cc"]
+linux-kernel = ["dep:cc"]
 
 [build-dependencies]
 cc = { version = "1.4", optional = true }
@@ -19,7 +19,7 @@ thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-sha2 = { workspace = true, optional = true }
+sha2.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO"] }
