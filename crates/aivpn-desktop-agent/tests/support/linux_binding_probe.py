@@ -27,8 +27,8 @@ def command(args, **kwargs):
 
 def endpoint():
     sockets = []
-    for family, addresses in [(socket.AF_INET, ['198.18.0.53', '198.18.0.54']),
-                              (socket.AF_INET6, ['2001:db8:53::53', '2001:db8:53::54'])]:
+    for family, addresses in [(socket.AF_INET, ['198.18.0.53', '198.18.0.54','192.0.2.1']),
+                              (socket.AF_INET6, ['2001:db8:53::53', '2001:db8:53::54','2001:db8:2::1'])]:
         for address in addresses:
             for kind in [socket.SOCK_DGRAM, socket.SOCK_STREAM]:
                 sock = socket.socket(family, kind)
@@ -46,9 +46,13 @@ def endpoint():
                 sock.sendto(data, peer)
             else:
                 connection, peer = sock.accept()
-                with connection:
-                    data = connection.recv(2048)
-                    connection.sendall(data)
+                def stream(connection,peer):
+                    with connection:
+                        while data:=connection.recv(2048):
+                            connection.sendall(data)
+                            print(json.dumps({'label':data.decode(),'peer':peer[0],'port':peer[1]}),flush=True)
+                threading.Thread(target=stream,args=(connection,peer),daemon=True).start()
+                continue
             print(json.dumps({'label': data.decode(), 'peer': peer[0], 'port': peer[1]}), flush=True)
 
 
@@ -125,6 +129,13 @@ class Capture:
             source, destination = data[22:38], data[38:54]
         else:
             return None
+        if family==socket.AF_INET6:
+            for _ in range(3):
+                if protocol not in [0,43,60] or len(data)<start+8:break
+                protocol,next_start=data[start],start+(data[start+1]+1)*8
+                start=next_start
+            if protocol==58 and len(data)>=start+8:
+                return {'interface':meta[0],'packet_type':meta[2],'source':socket.inet_ntop(family,source),'destination':socket.inet_ntop(family,destination),'source_port':0,'destination_port':0,'protocol':58,'tcp_flags':None,'icmp_type':data[start],'bytes':len(data)}
         if protocol not in [6, 17] or len(data) < start + 8:
             return None
         sport, dport = struct.unpack_from('!HH', data, start)
@@ -252,8 +263,9 @@ def identity(uid, bind):
 
 
 class Matrix:
-    def __init__(self, capture, echoes):
+    def __init__(self, capture, echoes, captured_bootstrap=False):
         self.capture, self.echoes, self.checks = capture, echoes, []
+        self.captured_bootstrap=captured_bootstrap
 
     def probe(self, case, path, expected, **options):
         for family in [socket.AF_INET, socket.AF_INET6]:
@@ -280,14 +292,19 @@ class Matrix:
                 return action
         return 'FIXTURE_UNCERTAIN'
 
-    def run_case(self, case, path, expected, family, kind, uid=1000, outside=False, bind=False, ancestor=False):
+    def run_case(self, case, path, expected, family, kind, uid=1000, outside=False, bind=False, ancestor=False, prefix=False, launch_errno=None):
         port = 24000 + len(self.checks)
         label = f'BINDING-{case}-{family}-{kind}'
         target = ('2001:db8:53::' if family == socket.AF_INET6 else '198.18.0.') + ('54' if outside else '53')
+        if prefix:target='2001:db8:2::1' if family==socket.AF_INET6 else '192.0.2.1'
         args = [path, '-c', ANCESTOR, CLIENT] if ancestor else [path, '-c', CLIENT]
+        if self.captured_bootstrap:
+            bootstrap='import os,sys,json\nuid=int(sys.argv[1]);os.setgroups([]);os.setgid(uid);os.setuid(uid)\ntry:os.execv(sys.argv[2],sys.argv[2:])\nexcept OSError as e:print(json.dumps({"sent":False,"echo":False,"error":str(e),"source":None,"launch_errno":e.errno}))'
+            args=['/usr/bin/python3','-c',bootstrap,str(uid),*args]
         output = command(args + [label, target, str(family), str(kind), str(port)],
-                         preexec_fn=identity(uid, bind), timeout=5)
+                         preexec_fn=identity(0 if self.captured_bootstrap else uid, bind), timeout=5)
         result = json.loads(output)
+        assert result.get('launch_errno')==launch_errno, 'Неожиданный результат exec: '+repr(result)
         time.sleep(.1)
         seen, outgoing, reply = self.observations(port, label)
         actual = self.decision(result, outgoing, reply, family)

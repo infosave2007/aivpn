@@ -59,7 +59,11 @@ static AP_INLINE int ap_view_requires_identity(const struct ap_policy_view *view
             break;
         const struct ap_rule *rule = AP_VIEW_RULE(view, index);
         if (!rule) return 1;
-        if (rule->selector && (!inherited || rule->inherit) && ap_network(rule, context))
+        if (!ap_network(rule, context))
+            continue;
+        if (!rule->selector)
+            return 0;
+        if (!inherited || rule->inherit)
             return 1;
     }
     return 0;

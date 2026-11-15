@@ -14,6 +14,31 @@ import binding_probe as lab
 a,b,h='/usr/bin/binding-a','/usr/bin/binding-b','/usr/bin/binding-a-alias'
 
 
+def capture_diagnostics(metadata):
+    bpf=ctypes.CDLL('libbpf.so.1',use_errno=True)
+    rows=[]
+    for path in sorted(Path(metadata['pins']+'/maps').iterdir()):
+        fd=bpf.bpf_obj_get(str(path).encode())
+        if fd<0:continue
+        info=ctypes.create_string_buffer(256);length=ctypes.c_uint(256)
+        assert bpf.bpf_map_get_info_by_fd(fd,info,ctypes.byref(length))==0
+        words=struct.unpack_from('=6I',info.raw)
+        row={'map':path.name,'kind':words[0],'key':words[2],'value':words[3],'capacity':words[4],'flags':words[5],
+             'fdinfo':Path(f'/proc/self/fdinfo/{fd}').read_text()}
+        if path.name=='processes':
+            pidfd=os.pidfd_open(os.getpid());key=ctypes.c_int(pidfd);value=ctypes.create_string_buffer(words[3])
+            row['current_lookup']=bpf.bpf_map_lookup_elem(fd,ctypes.byref(key),value)
+            row['current_errno']=ctypes.get_errno()
+            if row['current_lookup']==0:row['current_prefix']=value.raw[:160].hex()
+            os.close(pidfd)
+        if path.name=='capture_debug':
+            key=ctypes.c_uint(0);value=ctypes.create_string_buffer(words[3])
+            assert bpf.bpf_map_lookup_elem(fd,ctypes.byref(key),value)==0
+            row['counts']=list(struct.unpack('=16Q',value.raw))
+        rows.append(row);os.close(fd)
+    print('CAPTURE_INVENTORY '+json.dumps({'maps':rows,'optmem_max':Path('/proc/sys/net/core/optmem_max').read_text().strip()}),flush=True)
+
+
 def probe_failed_root(matrix):
     matrix.probe('fail-closed-selected',a,'BLOCK')
     matrix.probe('fail-closed-unrelated','/usr/bin/binding-unknown','BLOCK')
@@ -134,6 +159,10 @@ def run():
     os.symlink('/usr/bin/binding-a','/usr/bin/selected-link')
     Path('/usr/bin/selected-script').write_text('#!/usr/bin/python3\nimport sys\nsource=sys.argv[2]\nsys.argv=[sys.argv[0],*sys.argv[3:]]\nexec(source)\n')
     os.chmod('/usr/bin/selected-script',0o755)
+    variant=os.environ.get('SNAPSHOT_VARIANT','basic')
+    if variant.startswith('exec-'):
+        import exec_probe
+        exec_probe.prepare(variant)
     server = subprocess.Popen(['ip','netns','exec','binding-peer','python3','/lab/binding_probe.py','--server'], stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
     assert server.stdout.readline().strip() == 'ENDPOINT_READY'
     echoes = []
@@ -143,6 +172,7 @@ def run():
     reader = threading.Thread(target=read,daemon=True)
     reader.start()
     capture = lab.Capture()
+    if variant in ['exec-resources','exec-resource-inspect']:exec_probe.resource_begin()
     legacy=os.environ.get('CAPTURE_LEGACY')=='1'
     child='legacy_capture_writer_child' if legacy else 'snapshot_writer_child'
     loader = subprocess.Popen([os.environ['AIVPN_BINDING_FIXTURE'],'--ignored','--exact',child,'--nocapture'],env={**os.environ,'AIVPN_SNAPSHOT_CHILD':'1'},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
@@ -152,7 +182,12 @@ def run():
         if line.startswith('BINDING_READY ' if legacy else 'SNAPSHOT_READY '):
             metadata=json.loads(line.split(' ',1)[1]);break
         assert line,'Ошибка Snapshot writer'
-    maps=lab.Maps(metadata)
+    try:
+        maps=lab.Maps(metadata)
+    except OSError:
+        capture_diagnostics(metadata)
+        raise
+    capture_diagnostics(metadata)
     if variant_not_ready():
         raw=ctypes.create_string_buffer(64);key=ctypes.c_uint(metadata['profile'])
         assert maps.bpf.bpf_map_lookup_elem(maps.fds['profiles'],ctypes.byref(key),raw)==0
@@ -161,9 +196,13 @@ def run():
     if legacy:
         loader.stdin.write('inherit\n');loader.stdin.flush()
         assert loader.stdout.readline().strip()=='PUBLISHED'
-    matrix=lab.Matrix(capture,echoes)
+    matrix=lab.Matrix(capture,echoes,captured_bootstrap=os.environ.get('CAPTURE_FIXTURE_BOOTSTRAP')=='1')
+    matrix.metadata=metadata
+    matrix.endpoint_process=server
     variant=os.environ.get('SNAPSHOT_VARIANT','basic')
-    if variant.startswith('malformed-') or variant=='missing-root':
+    if variant.startswith('exec-'):
+        exec_probe.run(variant,matrix)
+    elif variant.startswith('malformed-') or variant=='missing-root':
         probe_failed_root(matrix)
     else:
         PROBES.get(variant,probe_basic)(matrix)
@@ -180,9 +219,17 @@ def run():
         assert not Path('/sys/fs/bpf/aivpn_app_retainers/73737373737373737373737373737373').exists()
         assert not Path('/lab/binding-state').exists()
     cleanup={'pins_absent':not Path(metadata['pins']).exists(),'retentions_absent':not Path('/sys/fs/bpf/aivpn_app_group_retainers/75757575757575757575757575757575').exists(),'state_absent':not Path('/lab/snapshot-state').exists()}
+    if variant in ['exec-resources','exec-resource-inspect']:exec_probe.resource_end()
     print('SNAPSHOT_SUMMARY '+json.dumps({'metadata':metadata,'checks':matrix.checks,'cleanup':cleanup}),flush=True)
     assert all(cleanup.values())
     assert all(row['pass'] for row in matrix.checks),'Неверный маршрут фиксированного Snapshot'
 
 if __name__=='__main__':
-    run()
+    if os.environ.get('CAPTURE_TRACE')=='1':
+        import trace
+        tracer=trace.Trace(count=True,trace=False)
+        try:tracer.runfunc(run)
+        finally:
+            rows=[(Path(path).name,line,hits) for (path,line),hits in tracer.results().counts.items() if Path(path).name in ['exec_probe.py','snapshot_probe.py','binding_probe.py']]
+            print('EXEC_TRACE '+json.dumps(rows),flush=True)
+    else:run()

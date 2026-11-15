@@ -154,6 +154,19 @@ const SCHEMA: &[MapSchema] = &[
     },
 ];
 
+// Полный creator состоит из двух согласованных частей, каждая помещается в local storage.
+const CAPTURE_SCHEMA: &[(&CStr, [u32; 5])] = &[
+    (c"processes", [29, 4, 5952, 0, 1]),
+    (c"process_companions", [29, 4, 5136, 0, 1]),
+    (c"socket_states", [24, 4, 5896, 0, 513]),
+    (c"socket_companions", [24, 4, 5136, 0, 513]),
+    (c"mptcp_listeners", [29, 4, 5832, 0, 1]),
+    (c"mptcp_companions", [29, 4, 5136, 0, 1]),
+    (c"routing_subjects", [1, 8, 5808, 65536, 1]),
+    (c"routing_companions", [1, 8, 5136, 65536, 1]),
+    (c"route_work", [6, 4, 5904, 4, 0]),
+];
+
 impl KernelImage {
     pub(super) fn expected_inventory(&self) -> io::Result<ExpectedInventory> {
         Ok(ExpectedInventory {
@@ -232,10 +245,7 @@ impl KernelImage {
     }
 
     pub(super) fn open_mode(mode: super::BindingMode) -> io::Result<Self> {
-        let mut image = Self::open_bytes(mode.image())?;
-        image.snapshot = mode == super::BindingMode::Snapshot;
-        image.validate_schema()?;
-        Ok(image)
+        Self::open_bytes(mode.image(), mode == super::BindingMode::Snapshot)
     }
 
     /// Открывает только образ Snapshot. До загрузки корня consumer безопасно отказывает.
@@ -243,7 +253,7 @@ impl KernelImage {
         Self::open_mode(super::BindingMode::Snapshot)
     }
 
-    fn open_bytes(bytes: &'static [u8]) -> io::Result<Self> {
+    fn open_bytes(bytes: &'static [u8], snapshot: bool) -> io::Result<Self> {
         // libbpf может читать образ до закрытия объекта; байты живут весь процесс.
         let raw =
             unsafe { bpf_object__open_mem(bytes.as_ptr().cast(), bytes.len(), std::ptr::null()) };
@@ -256,7 +266,7 @@ impl KernelImage {
         }
         let image = Self {
             object: NonNull::new(raw).expect("Проверен ненулевой объект"),
-            snapshot: false,
+            snapshot,
         };
         image.validate_schema()?;
         // Для профилей служба создает отдельные программы с собственным селектором.
@@ -269,27 +279,30 @@ impl KernelImage {
     }
 
     fn validate_schema(&self) -> io::Result<()> {
+        self.validate_capture_schema()?;
         for expected in SCHEMA {
             let map = unsafe {
                 bpf_object__find_map_by_name(self.object.as_ptr(), expected.name.as_ptr())
             };
-            if map.is_null() {
-                return Err(invalid_schema());
-            }
-            let matches = unsafe {
-                bpf_map__type(map) == expected.kind
-                    && bpf_map__key_size(map) == expected.key
-                    && bpf_map__value_size(map) == expected.value
-                    && bpf_map__max_entries(map) == expected.capacity
-            };
-            if !matches {
-                return Err(invalid_schema());
-            }
+            validate_map_schema(map, expected)?;
         }
         if self.snapshot {
             self.validate_snapshot_schema()?;
         }
         Ok(())
+    }
+
+    fn validate_capture_schema(&self) -> io::Result<()> {
+        for (name, shape) in CAPTURE_SCHEMA {
+            let map = unsafe { bpf_object__find_map_by_name(self.object.as_ptr(), name.as_ptr()) };
+            require_map_shape(map, *shape)?;
+        }
+        let scratch =
+            unsafe { bpf_object__find_map_by_name(self.object.as_ptr(), c"scratch".as_ptr()) };
+        require_map_shape(
+            scratch,
+            [6, 4, if self.snapshot { 8928 } else { 8884 }, 4, 0],
+        )
     }
 
     fn validate_snapshot_schema(&self) -> io::Result<()> {
@@ -450,6 +463,23 @@ fn require_map_shape(map: *mut BpfMap, expected: [u32; 5]) -> io::Result<()> {
     Ok(())
 }
 
+fn validate_map_schema(map: *mut BpfMap, expected: &MapSchema) -> io::Result<()> {
+    if map.is_null() {
+        return Err(invalid_schema());
+    }
+    let matches = unsafe {
+        bpf_map__type(map) == expected.kind
+            && bpf_map__key_size(map) == expected.key
+            && bpf_map__value_size(map) == expected.value
+            && bpf_map__max_entries(map) == expected.capacity
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(invalid_schema())
+    }
+}
+
 pub(super) fn result(status: c_int) -> io::Result<()> {
     if status < 0 {
         Err(io::Error::from_raw_os_error(-status))
@@ -464,11 +494,12 @@ mod tests {
 
     unsafe extern "C" {
         fn bpf_map__set_max_entries(map: *mut BpfMap, capacity: c_uint) -> c_int;
+        fn bpf_map__set_value_size(map: *mut BpfMap, size: c_uint) -> c_int;
     }
 
     #[test]
     fn rejects_non_object_input() {
-        assert!(KernelImage::open_bytes(b"invalid object").is_err());
+        assert!(KernelImage::open_bytes(b"invalid object", false).is_err());
     }
 
     #[test]
@@ -482,5 +513,19 @@ mod tests {
             image.validate_schema().unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn rejects_previous_capture_layout_before_loading() {
+        for (name, _) in CAPTURE_SCHEMA {
+            let image = KernelImage::open().unwrap();
+            let map = unsafe { bpf_object__find_map_by_name(image.object.as_ptr(), name.as_ptr()) };
+            let old_size = unsafe { bpf_map__value_size(map) } - 8;
+            result(unsafe { bpf_map__set_value_size(map, old_size) }).unwrap();
+            assert_eq!(
+                image.validate_schema().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
     }
 }

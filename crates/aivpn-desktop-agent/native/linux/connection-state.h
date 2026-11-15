@@ -76,7 +76,7 @@ static __noinline int observe_connection(struct __sk_buff *packet, __u64 action,
     struct ss_state *state = bpf_sk_storage_get(&socket_states, socket, 0, 0);
     if (!state)
         return action == 0;
-    struct ar_work *work = route_begin(state);
+    struct ar_work *work = route_begin(state, socket);
     if (!work)
         return action == 0;
     int allowed = action == 0;

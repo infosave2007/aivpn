@@ -55,7 +55,32 @@ static void controls(unsigned owner_kind,unsigned selector) {
     context.parents[0].owner=5;context.process.resolved=0;assert(ap_evaluate(&policy,&context).unresolved==1);
     context.process=context.parents[0];context.destination[0]=127;assert(ap_evaluate(&policy,&context).action==0);
 }
+static void early_any_unknown(void) {
+    struct ap_policy policy={.version=1,.owner_kind=1,.owner=5,.count=2,.generation=1};
+    struct ap_context context={.process={.owner_kind=1,.owner=5},.family=4};
+    policy.rules[0]=(struct ap_rule){.family=4,.address={192,0,2},.mask={255,255,255}};
+    policy.rules[1]=(struct ap_rule){.selector=1,.application=42,.inherit=1,.action=2,.profile=7};
+    for(unsigned action=0;action<3;action++) {
+        policy.rules[0].action=action;policy.rules[0].profile=action==2?7:0;
+        for(unsigned parent=0;parent<2;parent++) {
+            context.process.resolved=parent;
+            context.parent_count=parent;
+            context.parents[0]=(struct ap_origin){.owner_kind=1,.owner=5};
+            context.destination[0]=192;context.destination[1]=0;context.destination[2]=2;context.destination[3]=1;
+            struct ap_decision result=ap_evaluate(&policy,&context);
+            assert(result.action==action && result.rule==0 && !result.unresolved);
+            context.destination[0]=198;context.destination[1]=18;context.destination[2]=0;context.destination[3]=53;
+            assert(ap_evaluate(&policy,&context).unresolved);
+        }
+    }
+    struct test_view records={.missing=1};
+    records.rules[0]=policy.rules[0];records.rules[1]=policy.rules[1];
+    struct ap_policy_view view={.policy=&policy,.binding=&records};
+    context.destination[0]=192;context.destination[1]=0;context.destination[2]=2;
+    assert(ap_evaluate_view(&view,&context).unresolved);
+}
 int main(void) {
     controls(1,1);controls(2,1);controls(2,2);
+    early_any_unknown();
     puts("DEFAULT_WINDOWS_EQUALITY_AND_VIEW_PASS");
 }

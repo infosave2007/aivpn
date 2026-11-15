@@ -67,6 +67,7 @@ pub struct UnpublishedKernel {
 const LSM: &[&CStr] = &[
     c"prepare_socket",
     c"inherit_process",
+    c"capture_exec_begin",
     c"classify_exec",
     c"prepare_connect",
     c"record_udp_reuse",
@@ -76,6 +77,7 @@ const LSM: &[&CStr] = &[
     c"route_before_send",
 ];
 const TRACING: &[&CStr] = &[
+    c"observe_owner",
     c"route_free",
     c"forget_connection",
     c"route_mptcp_listen",

@@ -193,3 +193,92 @@ fn unknown_identity_does_not_block_unrelated_networks_or_global_rules() {
     assert_eq!(decision.rule_id.as_deref(), Some("global"));
     assert_eq!(decision.effective, Action::System {});
 }
+
+#[test]
+fn matching_any_before_app_rule_does_not_need_unknown_self_or_parent() {
+    for action in [
+        Action::System {},
+        Action::Block {},
+        Action::Vpn {
+            profile: "personal".into(),
+        },
+    ] {
+        let mut doc = document();
+        doc.rules = vec![
+            RuleDocument {
+                id: "early-any".into(),
+                application: Selector::Any {},
+                destination: Some("192.0.2.0/24".into()),
+                inherit_children: false,
+                action: action.clone(),
+            },
+            RuleDocument {
+                inherit_children: true,
+                action: Action::Vpn {
+                    profile: "personal".into(),
+                },
+                ..rule("selected".into(), "/usr/bin/example".into())
+            },
+        ];
+        let owner = doc.owner.clone();
+        let policy = validate(doc).unwrap();
+        let unknown = ProcessIdentity {
+            owner,
+            canonical_executable: String::new(),
+            package_sid: None,
+        };
+        for inherited in [false, true] {
+            let mut process = unknown.clone();
+            let ancestors = if inherited {
+                process.canonical_executable = "/usr/bin/ordinary".into();
+                vec![unknown.clone()]
+            } else {
+                vec![]
+            };
+            let decision = policy.decide_with_ancestors(
+                &process,
+                &ancestors,
+                "192.0.2.1".parse().unwrap(),
+                |_, _| true,
+            );
+            assert_eq!(decision.effective, action);
+            assert_eq!(decision.rule_id.as_deref(), Some("early-any"));
+            let outside = policy.decide_with_ancestors(
+                &process,
+                &ancestors,
+                "198.18.0.53".parse().unwrap(),
+                |_, _| true,
+            );
+            assert_eq!(outside.effective, Action::Block {});
+            assert!(matches!(
+                outside.reason,
+                DecisionReason::UnresolvedIdentity | DecisionReason::UnresolvedAncestry
+            ));
+        }
+    }
+}
+
+#[test]
+fn self_only_rule_needs_self_identity_but_not_parent_identity() {
+    let mut doc = document();
+    doc.rules
+        .push(rule("self-only".into(), "/usr/bin/example".into()));
+    let unknown = ProcessIdentity {
+        owner: doc.owner.clone(),
+        canonical_executable: String::new(),
+        package_sid: None,
+    };
+    let ordinary = ProcessIdentity {
+        canonical_executable: "/usr/bin/ordinary".into(),
+        ..unknown.clone()
+    };
+    let policy = validate(doc).unwrap();
+    let destination = "203.0.113.1".parse().unwrap();
+    let self_unknown = policy.decide(&unknown, destination, |_, _| true);
+    assert_eq!(self_unknown.effective, Action::Block {});
+    assert_eq!(self_unknown.reason, DecisionReason::UnresolvedIdentity);
+    let parent_unknown =
+        policy.decide_with_ancestors(&ordinary, &[unknown], destination, |_, _| true);
+    assert_eq!(parent_unknown.effective, Action::System {});
+    assert_ne!(parent_unknown.reason, DecisionReason::UnresolvedAncestry);
+}

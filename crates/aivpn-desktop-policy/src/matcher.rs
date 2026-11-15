@@ -23,14 +23,22 @@ pub(crate) fn unresolved_identity(
     if !process.canonical_executable.is_empty() || process.package_sid.is_some() {
         return false;
     }
-    policy
-        .document
-        .rules
-        .iter()
-        .enumerate()
-        .any(|(index, rule)| {
-            rule.application != Selector::Any {} && network_matches(policy, index, destination)
-        })
+    requires_identity(policy, destination, false)
+}
+
+fn requires_identity(policy: &Policy, destination: IpAddr, inherited: bool) -> bool {
+    for (index, rule) in policy.document.rules.iter().enumerate() {
+        if !network_matches(policy, index, destination) {
+            continue;
+        }
+        if rule.application == (Selector::Any {}) {
+            return false;
+        }
+        if !inherited || rule.inherit_children {
+            return true;
+        }
+    }
+    false
 }
 
 fn origin_matches(
@@ -60,16 +68,7 @@ fn nearest_origin<'a>(
     if origin_matches(policy, process, 0, destination) {
         return Ok(Some((0, process)));
     }
-    let inheritance_matters = policy
-        .document
-        .rules
-        .iter()
-        .enumerate()
-        .any(|(index, rule)| {
-            rule.inherit_children
-                && rule.application != Selector::Any {}
-                && network_matches(policy, index, destination)
-        });
+    let inheritance_matters = requires_identity(policy, destination, true);
     for (index, origin) in ancestors
         .iter()
         .take_while(|parent| parent.owner == process.owner)

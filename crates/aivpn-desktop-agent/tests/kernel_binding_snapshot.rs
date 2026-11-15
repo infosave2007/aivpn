@@ -121,6 +121,11 @@ fn fixed_root_packet_matrix() {
         include_str!("support/linux_snapshot_probe.py"),
     )
     .unwrap();
+    std::fs::write(
+        "/lab/exec_probe.py",
+        include_str!("support/linux_exec_probe.py"),
+    )
+    .unwrap();
     let status = std::process::Command::new("python3")
         .arg("/lab/snapshot_probe.py")
         .env("AIVPN_BINDING_FIXTURE", std::env::current_exe().unwrap())

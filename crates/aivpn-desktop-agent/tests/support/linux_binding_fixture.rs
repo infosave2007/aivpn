@@ -67,7 +67,7 @@ fn hash(seed: [u64; 2], path: &[u8], scope: u64) -> [u64; 3] {
 fn registry(authority: &Authority, profile: &str, inherit: bool) -> PolicyRegistry {
     let mut registry = PolicyRegistry::new(Platform::Linux);
     for (uid, path) in [(1000, A), (1001, B)] {
-        let rules = ["198.18.0.53/32", "2001:db8:53::53/128"]
+        let mut rules: Vec<RuleDocument> = ["198.18.0.53/32", "2001:db8:53::53/128"]
             .into_iter()
             .enumerate()
             .map(|(index, network)| RuleDocument {
@@ -80,6 +80,26 @@ fn registry(authority: &Authority, profile: &str, inherit: bool) -> PolicyRegist
                 },
             })
             .collect();
+        if uid == 1000 && std::env::var("SNAPSHOT_VARIANT").as_deref() == Ok("exec-sockets") {
+            rules = vec![
+                RuleDocument {
+                    id: "selected-a".into(),
+                    application: Selector::Executable { path: A.into() },
+                    destination: None,
+                    inherit_children: inherit,
+                    action: Action::Vpn {
+                        profile: profile.to_owned(),
+                    },
+                },
+                RuleDocument {
+                    id: "selected-b".into(),
+                    application: Selector::Executable { path: B.into() },
+                    destination: None,
+                    inherit_children: inherit,
+                    action: Action::System {},
+                },
+            ];
+        }
         let mut document = PolicyDocument {
             version: 1,
             id: format!("binding-{uid}"),

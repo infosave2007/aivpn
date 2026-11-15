@@ -46,6 +46,7 @@ struct file {
 } __attribute__((preserve_access_index));
 struct linux_binprm {
     struct file *file;
+    unsigned int is_check : 1;
 } __attribute__((preserve_access_index));
 struct kuid_t {
     __u32 val;
@@ -67,6 +68,7 @@ struct task_struct {
     const struct cred *real_cred;
     int tgid;
     struct nsproxy *nsproxy;
+    unsigned int in_execve : 1;
 } __attribute__((preserve_access_index));
 struct path_buffer {
     char bytes[4096];
@@ -75,14 +77,23 @@ struct working_buffer {
     char reverse_path[4096];
     struct path_buffer path;
     struct ap_context context;
+#ifdef AP_BINDING_SNAPSHOT
+    struct bs_key lookup_key;
+#endif
     __u32 busy, reserved;
 };
 struct {
     __uint(type, BPF_MAP_TYPE_TASK_STORAGE);
     __uint(map_flags, BPF_F_NO_PREALLOC);
     __type(key, int);
-    __type(value, struct process_state);
+    __type(value, struct task_capture);
 } processes SEC(".maps");
+struct {
+    __uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, int);
+    __type(value, struct process_companion);
+} process_companions SEC(".maps");
 struct {
     __uint(type, BPF_MAP_TYPE_TASK_STORAGE);
     __uint(map_flags, BPF_F_NO_PREALLOC);
@@ -160,8 +171,6 @@ struct {
     __type(value, __u32);
 } profile_zones SEC(".maps");
 extern int bpf_path_d_path(struct path *, char *, size_t) __ksym;
-extern struct file *bpf_get_task_exe_file(struct task_struct *) __ksym;
-extern void bpf_put_file(struct file *) __ksym;
 extern struct task_struct *bpf_task_acquire(struct task_struct *) __ksym;
 extern void bpf_task_release(struct task_struct *) __ksym;
 extern void bpf_rcu_read_lock(void) __ksym;
@@ -247,6 +256,8 @@ static __noinline void classify(struct origin_hash *origin, struct file *file) {
     if (!file)
         return;
     origin->file_cookie = inode_cookie(file);
+    if (!origin->file_cookie || !origin->task_identity || !origin->exec_identity || !origin->owner_epoch)
+        return;
     __u32 zero = 0;
     struct ph_hash *key = bpf_map_lookup_elem(&path_key, &zero);
     if (!key)
@@ -275,120 +286,100 @@ static __noinline void classify(struct origin_hash *origin, struct file *file) {
         origin->path_flags = 0;
     scratch_release(work);
 }
-static __noinline void snapshot_parents(struct process_state *state) {
-    struct task_struct *current = bpf_get_current_task_btf();
-    struct task_struct *cursor = bpf_task_acquire(current);
-    if (!cursor)
-        return;
-    state->parent_count = 0;
-    state->ancestry_flags = 0;
-    AP_FOR(index, AP_PARENT_LIMIT) {
-        bpf_rcu_read_lock();
-        struct task_struct *parent = bpf_task_acquire(cursor->real_parent);
-        bpf_rcu_read_unlock();
-        if (!parent)
-            break;
-        if (parent == cursor) {
-            bpf_task_release(parent);
-            break;
-        }
-        struct origin_hash *origin = &state->parents[index];
-        origin->uid = BPF_CORE_READ(parent, real_cred, uid.val);
-        origin->path_flags = 0;
-        origin->task_identity = task_identity(parent, 1);
-        state->parent_count = index + 1;
-        if (origin->uid != state->self.uid) {
-            bpf_task_release(parent);
-            break;
-        }
-        struct file *file = bpf_get_task_exe_file(parent);
-        if (file) {
-            classify(origin, file);
-            bpf_put_file(file);
-        }
-        if (origin->path_flags != AP_PATH_COMPLETE)
-            state->ancestry_flags |= AP_ANCESTRY_PENDING;
-        if (index == AP_PARENT_LIMIT - 1)
-            state->ancestry_flags |= AP_ANCESTRY_OVERFLOW;
-        bpf_task_release(cursor);
-        cursor = parent;
-    }
-    bpf_task_release(cursor);
+#include "exec-history.h"
+
+static __always_inline struct process_companion *task_companion(struct task_struct *task, int create) {
+    return bpf_task_storage_get(&process_companions, task, 0,
+        create ? BPF_LOCAL_STORAGE_GET_F_CREATE : 0);
 }
-static __noinline void retry_parents(struct process_state *state) {
-    struct task_struct *current = bpf_get_current_task_btf();
-    struct task_struct *cursor = bpf_task_acquire(current);
-    if (!cursor)
-        return;
-    AP_FOR(index, AP_PARENT_LIMIT) {
-        if ((unsigned)index >= state->parent_count)
-            break;
-        struct origin_hash *origin = &state->parents[index];
-        if (origin->uid != state->self.uid)
-            break;
-        bpf_rcu_read_lock();
-        struct task_struct *parent = bpf_task_acquire(cursor->real_parent);
-        bpf_rcu_read_unlock();
-        if (!parent)
-            break;
-        if (parent == cursor || !origin->task_identity ||
-            origin->task_identity != task_identity(parent, 0)) {
-            bpf_task_release(parent);
-            break;
-        }
-        if (origin->path_flags != AP_PATH_COMPLETE && origin->file_cookie &&
-            origin->uid == BPF_CORE_READ(parent, real_cred, uid.val)) {
-            struct file *file = bpf_get_task_exe_file(parent);
-            if (file) {
-                struct origin_hash candidate = {0};
-                classify(&candidate, file);
-                bpf_put_file(file);
-                /* Не подменяем исторического родителя после exec или reparent. */
-                if (candidate.path_flags == AP_PATH_COMPLETE &&
-                    candidate.file_cookie == origin->file_cookie) {
-                    candidate.uid = origin->uid;
-                    candidate.task_identity = origin->task_identity;
-                    *origin = candidate;
-                }
-            }
-        }
-        bpf_task_release(cursor);
-        cursor = parent;
-    }
-    bpf_task_release(cursor);
-    int pending = 0;
-    AP_FOR(index, AP_PARENT_LIMIT) {
-        if ((unsigned)index >= state->parent_count || state->parents[index].uid != state->self.uid)
-            break;
-        if (state->parents[index].path_flags != AP_PATH_COMPLETE)
-            pending = 1;
-    }
-    if (!pending)
-        state->ancestry_flags &= ~AP_ANCESTRY_PENDING;
+static __always_inline void publish_capture(struct task_capture *capture,
+                                            struct process_companion *companion) {
+    __u64 token = next_file_cookie();
+    if (companion)
+        companion->snapshot_identity = token;
+    capture->committed.snapshot_identity = token;
 }
-static __noinline struct process_state *ensure_identity(void) {
+/* Без source, захваченного до binfmt, текущий ELF не доказывает прежний запуск. */
+static __noinline struct task_capture *capture_current(int create) {
     struct task_struct *task = bpf_get_current_task_btf();
-    struct process_state *state = bpf_task_storage_get(&processes, task, 0, 0);
-    if (!state) {
-        state = bpf_task_storage_get(&processes, task, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
-        if (!state)
-            return 0;
-        state->self.uid = (__u32)bpf_get_current_uid_gid();
-        state->self.task_identity = task_identity(task, 1);
-        snapshot_parents(state);
+    struct task_capture *capture = bpf_task_storage_get(&processes, task, 0,
+        create ? BPF_LOCAL_STORAGE_GET_F_CREATE : 0);
+    if (capture && !capture->committed.self.source.task_identity) {
+        __u64 identity = task_identity(task, create);
+        __u64 epoch = next_file_cookie();
+        frame_owner(&capture->committed.self, (__u32)bpf_get_current_uid_gid(), epoch, identity);
+        capture->committed.self.source.exec_identity = next_file_cookie();
+        capture->committed.self.image.exec_identity = capture->committed.self.source.exec_identity;
+        publish_capture(capture, task_companion(task, create));
     }
-    if (state->self.path_flags != AP_PATH_COMPLETE) {
-        struct file *file = bpf_get_task_exe_file(task);
-        if (file) {
-            classify(&state->self, file);
-            bpf_put_file(file);
-        }
-    }
-    state->self.uid = (__u32)bpf_get_current_uid_gid();
-    if (state->ancestry_flags & AP_ANCESTRY_PENDING)
-        retry_parents(state);
-    return state;
+    return capture;
 }
+
+static __noinline int owner_needs_capture(__u32 uid) {
+    struct ap_policy_view view = {0};
+#ifdef AP_BINDING_SNAPSHOT
+    /* Пока root не опубликован, exec не получает нового ограничения. */
+    __u32 zero = 0;
+    if (!bpf_map_lookup_elem(&binding_root, &zero))
+        return 0;
+    int found = bs_begin(&view, uid);
+    if (found <= 0)
+        return 0;
+#else
+    __u64 owner = 3ULL << 32;
+    view.policy = bpf_map_lookup_elem(&policies, &owner);
+    if (!view.policy) {
+        owner = (1ULL << 32) | uid;
+        view.policy = bpf_map_lookup_elem(&policies, &owner);
+    }
+    if (!view.policy)
+        return 0;
+#endif
+    int needs_capture = 0;
+    AP_FOR(index, AP_RULE_LIMIT) {
+        if ((unsigned)index >= view.policy->count)
+            break;
+        const struct ap_rule *rule = AP_VIEW_RULE(&view, index);
+        if (!rule)
+            return 0;
+        needs_capture |= rule->selector != 0;
+    }
+    return needs_capture;
+}
+
+static __noinline struct process_state *ensure_identity(void) {
+    struct task_capture *capture = capture_current(1);
+    if (!capture)
+        return 0;
+    /* Captured partial не повышается по имени, прочитанному после exec. */
+    return &capture->committed;
+}
+
+SEC("fexit/commit_creds")
+int BPF_PROG(observe_owner, struct cred *credentials, int ret) {
+    (void)ctx;
+    (void)credentials;
+    if (ret)
+        return 0;
+    struct task_struct *task = bpf_get_current_task_btf();
+    struct task_capture *capture = bpf_task_storage_get(&processes, task, 0, 0);
+    if (!capture)
+        return 0;
+    __u32 owner = BPF_CORE_READ(task, real_cred, uid.val);
+    int in_exec = BPF_CORE_READ_BITFIELD_PROBED(task, in_execve);
+    __u32 previous = capture->pending.active && in_exec ? capture->pending.source.uid :
+                                                        capture->committed.self.source.uid;
+    if (owner != previous) {
+        struct process_companion *companion = task_companion(task, 0);
+        if (!process_pair_valid(&capture->committed, companion))
+            history_unknown_pair(&capture->committed, companion);
+        history_owner(capture, companion, owner, next_file_cookie(),
+                      in_exec);
+        publish_capture(capture, companion);
+    }
+    return 0;
+}
+
 SEC("lsm/socket_create")
 int BPF_PROG(prepare_socket, int family, int type, int protocol, int kern, int ret) {
     (void)ctx;
@@ -399,45 +390,84 @@ int BPF_PROG(prepare_socket, int family, int type, int protocol, int kern, int r
     ensure_identity();
     return 0;
 }
+
 SEC("lsm/task_alloc")
 int BPF_PROG(inherit_process, struct task_struct *child, unsigned long flags, int ret) {
     (void)ctx;
     if (ret)
         return ret;
     struct process_state *parent = ensure_identity();
-    if (!parent)
-        return 0;
-    struct process_state *state =
+    struct task_capture *capture =
         bpf_task_storage_get(&processes, child, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
-    if (!state)
-        return 0;
-    state->self = parent->self;
-    state->self.task_identity = task_identity(child, 1);
-    unsigned prepend = (flags & 0x10000UL) ? 0 : 1;
-    unsigned count = parent->parent_count + prepend;
-    state->ancestry_flags = parent->ancestry_flags;
-    if (count > AP_PARENT_LIMIT)
-        state->ancestry_flags |= AP_ANCESTRY_OVERFLOW;
-    state->parent_count = count > AP_PARENT_LIMIT ? AP_PARENT_LIMIT : count;
-    if (prepend) {
-        state->parents[0] = parent->self;
-        if (parent->self.path_flags != AP_PATH_COMPLETE)
-            state->ancestry_flags |= AP_ANCESTRY_PENDING;
+    if (!parent || !capture)
+        return owner_needs_capture((__u32)bpf_get_current_uid_gid()) ? -12 : 0;
+    struct process_companion *companion = task_companion(child, 1);
+    const struct process_companion *parent_companion = task_companion(bpf_get_current_task_btf(), 0);
+    if (!companion && owner_needs_capture((__u32)bpf_get_current_uid_gid()))
+        return -12;
+    if (companion) {
+        copy_process_companion(companion, parent_companion);
+        if (!parent_companion || parent_companion->snapshot_identity != parent->snapshot_identity)
+            companion->available = 0;
     }
-    for (unsigned index = 0; index < AP_PARENT_LIMIT; index++) {
-        if (index >= parent->parent_count || index + prepend >= AP_PARENT_LIMIT)
-            break;
-        state->parents[index + prepend] = parent->parents[index];
+    history_fork(capture, parent, companion, task_identity(child, 1), next_file_cookie(),
+                 (flags & 0x10000UL) != 0);
+    if (!process_pair_valid(parent, parent_companion)) {
+        history_unknown_pair(&capture->committed, companion);
+        capture->witness.armed = 0;
     }
+    publish_capture(capture, companion);
     return 0;
 }
+
+SEC("lsm/bprm_creds_for_exec")
+int BPF_PROG(capture_exec_begin, struct linux_binprm *bprm, int ret) {
+    (void)ctx;
+    struct task_capture *capture = capture_current(1);
+    if (capture)
+        capture->pending.active = 0;
+    if (ret || BPF_CORE_READ_BITFIELD_PROBED(bprm, is_check))
+        return ret;
+    struct process_companion *companion = task_companion(bpf_get_current_task_btf(), 1);
+    if ((!capture || !companion) && owner_needs_capture((__u32)bpf_get_current_uid_gid()))
+        return -12;
+    if (!capture)
+        return 0;
+    capture->pending.source = (struct origin_hash){0};
+    capture->pending.attempt = next_file_cookie();
+    capture->pending.previous_owner = 0;
+    capture->pending.source.uid = (__u32)bpf_get_current_uid_gid();
+    capture->pending.source.task_identity = capture->committed.self.source.task_identity;
+    capture->pending.source.owner_epoch = capture->committed.self.source.owner_epoch;
+    capture->pending.source.exec_identity = capture->pending.attempt;
+    classify(&capture->pending.source, bprm->file);
+    capture->pending.active = 1;
+    return 0;
+}
+
 SEC("lsm/bprm_committed_creds")
 int BPF_PROG(classify_exec, struct linux_binprm *bprm) {
     (void)ctx;
-    struct process_state *state = ensure_identity();
-    if (state) {
-        classify(&state->self, bprm->file);
+    struct task_capture *capture = capture_current(1);
+    if (!capture)
+        return 0;
+    struct process_companion *companion = task_companion(bpf_get_current_task_btf(), 0);
+    if (!process_pair_valid(&capture->committed, companion)) {
+        history_unknown_pair(&capture->committed, companion);
+        capture->witness.armed = 0;
     }
+    history_commit_exec(capture, companion);
+    struct exec_frame *frame = &capture->committed.self;
+    frame->source = capture->pending.active ? capture->pending.source : (struct origin_hash){0};
+    frame->image = (struct origin_hash){0};
+    __u64 exec = capture->pending.active ? capture->pending.attempt : next_file_cookie();
+    __u64 epoch = capture->pending.active ? frame->source.owner_epoch : next_file_cookie();
+    frame_owner(frame, (__u32)bpf_get_current_uid_gid(), epoch,
+                task_identity(bpf_get_current_task_btf(), 1));
+    frame->source.exec_identity = frame->image.exec_identity = exec;
+    classify(&frame->image, bprm->file);
+    capture->pending.active = 0;
+    publish_capture(capture, companion);
     return 0;
 }
 struct atomic64_t {
@@ -520,6 +550,7 @@ __noinline void fill_origin(struct ap_origin *origin __arg_nonnull,
 __noinline void copy_process_state(struct process_state *target __arg_nonnull,
                                    const struct process_state *source __arg_nonnull) {
     target->self = source->self;
+    target->snapshot_identity = source->snapshot_identity;
     target->parent_count = source->parent_count;
     target->ancestry_flags = source->ancestry_flags;
     AP_FOR(index, AP_PARENT_LIMIT) { target->parents[index] = source->parents[index]; }
@@ -582,6 +613,13 @@ struct {
     __type(key, __u64);
     __type(value, struct process_state);
 } routing_subjects SEC(".maps");
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __uint(max_entries, AR_CACHE_LIMIT);
+    __type(key, __u64);
+    __type(value, struct process_companion);
+} routing_companions SEC(".maps");
 #include "socket-routing-state.h"
 #include "connection-types.h"
 #include "socket-hooks.h"
@@ -1129,7 +1167,9 @@ static __always_inline __u64 early_packet_decision(struct __sk_buff *packet, str
         const struct process_state *subject = bpf_map_lookup_elem(&routing_subjects, &work->key.cookie);
         if (!subject)
             return 1;
-        if (ar_choose(subject, &work->key, &work->desired))
+        const struct process_companion *companion =
+            bpf_map_lookup_elem(&routing_companions, &work->key.cookie);
+        if (!companion || ar_choose(subject, companion, &work->key, &work->desired))
             return 1;
         work->desired.network_generation = ar_generation(&work->desired, work->key.family);
         return ar_result(&work->desired, work->key.family);
@@ -1389,7 +1429,7 @@ static __noinline int approved_connection_input(struct bpf_nf_ctx *context, __u3
     struct ct_entry *entry = bpf_map_lookup_elem(&connection_routes, &connection);
     if (!entry)
         return 0;
-    struct ar_work *work = route_begin(0);
+    struct ar_work *work = route_begin(0, 0);
     if (!work)
         return 0;
     int allowed = 0;

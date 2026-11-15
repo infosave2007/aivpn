@@ -87,6 +87,12 @@ fn rules(path: &str, action: Action, inherit: bool, outside: bool) -> Vec<RuleDo
         .collect()
 }
 fn selected_rules(profile: &str, variant: &str) -> Vec<RuleDocument> {
+    if variant.starts_with("exec-") {
+        let source = fs::read_to_string("/lab/exec-policy.json").unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&source.replace("@PROFILE@", profile)).unwrap();
+        return serde_json::from_value(value["rules"].clone()).unwrap();
+    }
     let mut selected = rules(
         A,
         Action::Vpn {
@@ -185,6 +191,17 @@ fn registry(authority: &Authority, profile: &str, variant: &str) -> PolicyRegist
             rules(H, Action::Block {}, false, false),
         ),
     ];
+    if variant.starts_with("exec-") {
+        let fixture: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string("/lab/exec-policy.json").unwrap()).unwrap();
+        if fixture["machine"].as_bool() == Some(true) {
+            documents = vec![document(
+                Owner::Machine {},
+                profile,
+                selected_rules(profile, variant),
+            )];
+        }
+    }
     if variant == "capture-owner" {
         documents[1]
             .rules
@@ -281,10 +298,13 @@ pub fn run() {
         .seal_for_publication(&staged, request.desired_digest())
         .unwrap();
     let frozen = writer.prepare_binding_snapshot(&request, &staged).unwrap();
-    let alias = manifest.aliases().iter().find(|a| a.path() == A).unwrap();
-    let hardlink = manifest.aliases().iter().find(|a| a.path() == H).unwrap();
-    assert_ne!(alias.selector(), hardlink.selector());
-    assert_eq!(alias.group(), hardlink.group());
+    let alias = manifest.aliases().iter().find(|a| a.path() == A);
+    if !variant.starts_with("exec-") {
+        let alias = alias.unwrap();
+        let hardlink = manifest.aliases().iter().find(|a| a.path() == H).unwrap();
+        assert_ne!(alias.selector(), hardlink.selector());
+        assert_eq!(alias.group(), hardlink.group());
+    }
     let mut value = [0u8; 64];
     let key = [7u64, 0, 0, 0, 0];
     let fd = frozen.as_fd().as_raw_fd();
@@ -322,7 +342,7 @@ pub fn run() {
         );
     }
     if variant == "full" {
-        let keys = alias.negative_keys();
+        let keys = alias.unwrap().negative_keys();
         for kind in [5u64, 6] {
             let k = keys[(kind - 5) as usize];
             let key = [kind, (1 << 32) | 1000, k[0], k[1], k[2]];
@@ -413,6 +433,11 @@ fn fixture_image(
     variant: &str,
     manifest: &aivpn_desktop_agent::linux::kernel::SealedBindingManifest,
 ) -> Option<OwnedFd> {
+    let variant = match variant {
+        "exec-fault-invalid" => "malformed-missing-meta",
+        "exec-fault-missing-rule" => "malformed-missing-first-rule",
+        value => value,
+    };
     if !variant.starts_with("malformed-")
         && !matches!(variant, "modeled-history" | "modeled-owner-precedence")
     {
@@ -464,6 +489,9 @@ fn fixture_image(
 fn skip_record(key: &[u64; 5], variant: &str) -> bool {
     match variant {
         "malformed-missing-meta" => key[0] == 7,
+        "malformed-missing-first-rule" => {
+            key[0] == 2 && key[1] == ((1 << 32) | 1000) && key[2] == 0
+        }
         "malformed-missing-rule" => key[0] == 2 && key[1] == ((1 << 32) | 1000) && key[2] == 3,
         _ => false,
     }

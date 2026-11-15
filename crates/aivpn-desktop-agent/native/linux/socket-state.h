@@ -75,12 +75,29 @@ struct ss_state {
     struct flow_key stream_peer;
     __u32 stream_peer_state, derived_stream;
 };
+AP_LOCAL_STORAGE_CHECK(ss_state);
 struct {
     __uint(type, BPF_MAP_TYPE_SK_STORAGE);
     __uint(map_flags, SS_STORAGE_FLAGS);
     __type(key, int);
     __type(value, struct ss_state);
 } socket_states SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_SK_STORAGE);
+    __uint(map_flags, SS_STORAGE_FLAGS);
+    __type(key, int);
+    __type(value, struct process_companion);
+} socket_companions SEC(".maps");
+
+static __always_inline int ss_copy_companion(void *sock, const struct process_companion *source) {
+    struct process_companion *mate =
+        bpf_sk_storage_get(&socket_companions, sock, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+    if (!mate)
+        return -1;
+    copy_process_companion(mate, source);
+    return 0;
+}
 
 extern void *bpf_obj_new_impl(__u64 type, void *meta) __ksym;
 extern void *bpf_refcount_acquire_impl(void *object, void *meta) __ksym;
@@ -204,7 +221,8 @@ static __noinline int ss_rotate(struct ss_state *state, __u64 epoch) {
 
 static __noinline struct ss_state *ss_initialize_cookie(void *sock, __u64 cookie,
                                                         const struct process_state *creator,
-                                                        enum ss_kind kind) {
+                                                        enum ss_kind kind,
+                                                        const struct process_companion *companion) {
     struct ss_state *state =
         bpf_sk_storage_get(&socket_states, sock, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
     if (!state)
@@ -212,6 +230,10 @@ static __noinline struct ss_state *ss_initialize_cookie(void *sock, __u64 cookie
     __u32 previous = __sync_val_compare_and_swap(&state->kind, SS_EMPTY, SS_INITIALIZING);
     if (previous)
         return previous == SS_CLASSIFIED || previous == SS_PRESERVED ? state : 0;
+    if (ss_copy_companion(sock, companion)) {
+        __sync_lock_test_and_set(&state->kind, SS_EMPTY);
+        return 0;
+    }
     state->cookie = cookie;
     state->known_creator = kind == SS_CLASSIFIED;
     if (!state->cookie || ss_rotate(state, 0)) {
@@ -226,15 +248,19 @@ static __noinline struct ss_state *ss_initialize_cookie(void *sock, __u64 cookie
 
 /* Этот вариант подходит hook, где helper принимает сам переданный socket context. */
 static __always_inline struct ss_state *
-ss_initialize(void *sock, const struct process_state *creator, enum ss_kind kind) {
-    return ss_initialize_cookie(sock, bpf_get_socket_cookie(sock), creator, kind);
+ss_initialize(void *sock, const struct process_state *creator, enum ss_kind kind,
+              const struct process_companion *companion) {
+    return ss_initialize_cookie(sock, bpf_get_socket_cookie(sock), creator, kind, companion);
 }
 
 /* После kernel clone личность сохранена, но у нового сокета еще нет своих kptr. */
 static __always_inline struct ss_state *ss_adopt_cookie(void *sock, __u64 cookie) {
     struct ss_state *state = bpf_sk_storage_get(&socket_states, sock, 0, 0);
     if (!state)
-        return ss_initialize_cookie(sock, cookie, 0, SS_PRESERVED);
+        return ss_initialize_cookie(sock, cookie, 0, SS_PRESERVED, 0);
+    const struct process_companion *mate = bpf_sk_storage_get(&socket_companions, sock, 0, 0);
+    if (!mate)
+        return 0;
     __u32 kind = __sync_val_compare_and_swap(&state->kind, SS_EMPTY, SS_EMPTY);
     if (!cookie || kind == SS_INITIALIZING)
         return 0;
@@ -266,7 +292,8 @@ static __always_inline struct ss_state *ss_adopt_clone(void *sock) {
 /* В tracing хранится только личность. Граф создается вне tracing до допуска пакета. */
 static __noinline struct ss_state *ss_identity_cookie(void *sock, __u64 cookie,
                                                       const struct process_state *creator,
-                                                      enum ss_kind kind) {
+                                                      enum ss_kind kind,
+                                                        const struct process_companion *companion) {
     struct ss_state *state =
         bpf_sk_storage_get(&socket_states, sock, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
     if (!state || !cookie)
@@ -274,6 +301,10 @@ static __noinline struct ss_state *ss_identity_cookie(void *sock, __u64 cookie,
     __u32 previous = __sync_val_compare_and_swap(&state->kind, SS_EMPTY, SS_INITIALIZING);
     if (previous)
         return previous == SS_CLASSIFIED || previous == SS_PRESERVED ? state : 0;
+    if (ss_copy_companion(sock, companion)) {
+        __sync_lock_test_and_set(&state->kind, SS_EMPTY);
+        return 0;
+    }
     state->cookie = cookie;
     state->known_creator = kind == SS_CLASSIFIED;
     if (creator)

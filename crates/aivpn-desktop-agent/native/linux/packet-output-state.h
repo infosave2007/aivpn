@@ -7,7 +7,7 @@ static __always_inline const struct net_device *packet_device(struct __sk_buff *
 static __noinline __u64 packet_route(struct __sk_buff *packet, struct admission_work *admission) {
     struct bpf_sock *socket = packet->sk;
     struct ss_state *state = socket ? bpf_sk_storage_get(&socket_states, socket, 0, 0) : 0;
-    struct ar_work *work = route_begin(state);
+    struct ar_work *work = route_begin(state, socket);
     if (!work)
         return 1;
     struct tcp_tuple *tuple = &work->tuple;
@@ -15,7 +15,7 @@ static __noinline __u64 packet_route(struct __sk_buff *packet, struct admission_
     __u64 action = 1;
     if (packet_key(packet, &work->key, 0, tuple)) {
         action =
-            state && state->kind == SS_CLASSIFIED && ar_has_policy(state->creator.self.uid) ? 1 : 0;
+            state && state->kind == SS_CLASSIFIED && ar_has_policy(state->creator.self.source.uid) ? 1 : 0;
         goto done;
     }
     struct sk_buff___ct *internal = bpf_cast_to_kern_ctx(packet);
@@ -35,12 +35,12 @@ static __noinline __u64 packet_route(struct __sk_buff *packet, struct admission_
         goto done;
     }
     if (!state)
-        state = ss_initialize_cookie(socket, work->key.cookie, 0, SS_PRESERVED);
+        state = ss_initialize_cookie(socket, work->key.cookie, 0, SS_PRESERVED, 0);
     if (!state)
         goto done;
     if (work->key.protocol == 6 && socket->state == 10) {
         __builtin_memset(&work->resolution.proposed, 0, sizeof(work->resolution.proposed));
-        if (!ar_desired(state, &work->key, &work->resolution.proposed) &&
+        if (!ar_desired(state, &work->key, &work->resolution.proposed, &work->resolution.companion) &&
             work->resolution.proposed.decision.action == 0 &&
             !owned_interface_profile(bpf_get_netns_cookie(packet), packet_device(packet)))
             action = 0;

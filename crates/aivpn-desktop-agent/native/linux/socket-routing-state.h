@@ -13,6 +13,7 @@ struct ar_record {
     __u64 epoch;
 };
 struct ar_resolution_work {
+    struct process_companion companion;
     struct ss_request lookup;
     struct cached_route proposed;
     __u32 incoming, retry_rejected;
@@ -57,12 +58,13 @@ static __noinline int ar_has_policy(__u32 uid) {
     return ar_policy(uid) != 0;
 #endif
 }
-static __always_inline int ar_choose(const struct process_state *state, const struct flow_key *key,
+static __always_inline int ar_choose(const struct process_state *state,
+                                     const struct process_companion *companion, const struct flow_key *key,
                                      struct cached_route *out) {
 #ifdef AP_BINDING_SNAPSHOT
-    return choose_snapshot_policy(state, key, out);
+    return choose_snapshot_policy(state, companion, key, out);
 #else
-    return choose_flow_policy(state, key, ar_policy(state->self.uid), out);
+    return choose_flow_policy(state, companion, key, ar_policy(state->self.source.uid), out);
 #endif
 }
 
@@ -79,14 +81,14 @@ static __always_inline __u64 ar_generation(const struct cached_route *route, __u
 #define AR_DESIRED_INLINE __noinline
 #endif
 static AR_DESIRED_INLINE int ar_desired(struct ss_state *state, const struct flow_key *key,
-                                 struct cached_route *out) {
+                                 struct cached_route *out, const struct process_companion *companion) {
     if (state->kind == SS_PRESERVED) {
         out->decision.rule = AP_NO_RULE;
         return 0;
     }
     if (state->kind != SS_CLASSIFIED)
         return -1;
-    if (ar_choose(&state->creator, key, out))
+    if (ar_choose(&state->creator, companion, key, out))
         return -1;
     out->network_generation = ar_generation(out, key->family);
     return 0;
@@ -130,7 +132,7 @@ static __noinline int ar_resolve(struct ss_state *state, const struct flow_key *
         const struct cached_route *desired = 0;
         if ((work->retry_rejected & 2) && cc_prepared(&routing_overrides, key)) {
             __builtin_memset(&work->proposed, 0, sizeof(work->proposed));
-            if (ar_desired(state, key, &work->proposed))
+            if (ar_desired(state, key, &work->proposed, &work->companion))
                 return -1;
             desired = &work->proposed;
         }
@@ -146,7 +148,7 @@ static __noinline int ar_resolve(struct ss_state *state, const struct flow_key *
     int error = found < 0;
     if (!found || found == 2) {
         __builtin_memset(&work->proposed, 0, sizeof(work->proposed));
-        if (ar_desired(state, key, &work->proposed))
+        if (ar_desired(state, key, &work->proposed, &work->companion))
             error = 1;
         else {
             if (found == 2 && ar_retire(key, table->epoch, out->flow.id))
@@ -179,17 +181,29 @@ static __noinline int ar_resolve(struct ss_state *state, const struct flow_key *
 #define AR_BEFORE_PUBLISH(state, key, record) ((void)(state), (void)(key), (void)(record))
 #endif
 static __noinline int ar_publish(struct ss_state *state, const struct flow_key *key,
-                                 const struct ar_record *record) {
+                                 const struct ar_record *record,
+                                 const struct process_companion *companion) {
     if (!record->flow.id)
         return 0;
     AR_BEFORE_PUBLISH(state, key, record);
     if (record->flow.route.decision.action == 2) {
-        if (key->protocol == 17 && !bpf_map_lookup_elem(&routing_subjects, &key->cookie)) {
+        if (key->protocol == 17) {
             if (state->kind != SS_CLASSIFIED)
                 return -1;
+            int inserted = !bpf_map_update_elem(&routing_companions, &key->cookie, companion, BPF_NOEXIST);
+            const struct process_companion *mate = bpf_map_lookup_elem(&routing_companions, &key->cookie);
+            if (!mate || mate->snapshot_identity != companion->snapshot_identity)
+                goto subject_failed;
             if (bpf_map_update_elem(&routing_subjects, &key->cookie, &state->creator,
                                     BPF_NOEXIST) &&
-                !bpf_map_lookup_elem(&routing_subjects, &key->cookie))
+                !bpf_map_lookup_elem(&routing_subjects, &key->cookie)) {
+              subject_failed:
+                if (inserted)
+                    bpf_map_delete_elem(&routing_companions, &key->cookie);
+                return -1;
+            }
+            const struct process_state *subject = bpf_map_lookup_elem(&routing_subjects, &key->cookie);
+            if (!subject || subject->snapshot_identity != state->creator.snapshot_identity)
                 return -1;
         }
         return cc_store(&routing_overrides, key, state, &record->flow, record->epoch);

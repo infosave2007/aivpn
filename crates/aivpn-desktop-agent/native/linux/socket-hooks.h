@@ -25,9 +25,10 @@ struct {
 SEC("cgroup/sock_create") int route_socket(struct bpf_sock *sock) {
     if (sock->family != 2 && sock->family != 10)
         return 1;
-    struct process_state *creator =
+    struct task_capture *capture =
         bpf_task_storage_get(&processes, bpf_get_current_task_btf(), 0, 0);
-    return creator && ss_initialize(sock, creator, SS_CLASSIFIED) ? 1 : 0;
+    return capture && ss_initialize(sock, &capture->committed, SS_CLASSIFIED,
+                                    task_companion(bpf_get_current_task_btf(), 0)) ? 1 : 0;
 }
 
 SEC("lsm/inet_csk_clone")
@@ -41,6 +42,7 @@ SEC("fentry/sk_destruct") int BPF_PROG(route_free, struct sock *sock) {
     (void)ctx;
     __u64 cookie = BPF_CORE_READ(sock, __sk_common.skc_cookie.counter);
     bpf_map_delete_elem(&routing_subjects, &cookie);
+    bpf_map_delete_elem(&routing_companions, &cookie);
     ss_mark_closed(sock);
     return 0;
 }
@@ -49,7 +51,7 @@ static __always_inline struct ar_work *route_slot(__u32 slot) {
     struct ar_work *work = bpf_map_lookup_elem(&route_work, &slot);
     return work && !__sync_val_compare_and_swap(&work->busy, 0, 1) ? work : 0;
 }
-static __always_inline struct ar_work *route_begin(struct ss_state *state) {
+static __always_inline struct ar_work *route_begin(struct ss_state *state, void *socket) {
     struct ar_work *work = route_slot(0);
     if (!work)
         work = route_slot(1);
@@ -62,6 +64,15 @@ static __always_inline struct ar_work *route_begin(struct ss_state *state) {
     struct flow_key empty = {};
     ss_copy_key(&work->key, &empty);
     ss_clear_request(&work->request);
+    const struct process_companion *companion = socket ?
+        bpf_sk_storage_get(&socket_companions, socket, 0, 0) : 0;
+    if (!companion || !state || !state->creator.snapshot_identity ||
+        companion->snapshot_identity != state->creator.snapshot_identity) {
+        work->resolution.companion.snapshot_identity = 0;
+        work->resolution.companion.available = 0;
+    } else if (work->resolution.companion.snapshot_identity != companion->snapshot_identity) {
+        copy_process_companion(&work->resolution.companion, companion);
+    }
     work->resolution.incoming = 0;
     work->resolution.retry_rejected = 0;
     work->key.cookie = state ? state->cookie : 0;
@@ -73,7 +84,7 @@ static __always_inline int route_evaluate(struct ss_state *state, struct ar_work
     if (!result)
         result = ar_resolve(state, &work->key, &work->request, &work->resolved, &work->resolution);
     if (!result)
-        result = ar_publish(state, &work->key, &work->resolved);
+        result = ar_publish(state, &work->key, &work->resolved, &work->resolution.companion);
     return result;
 }
 static __always_inline int route_finish(struct ss_state *state, struct ar_work *work, int restart) {
@@ -87,7 +98,7 @@ static __noinline void route_accept(struct sock *sock, const struct request_sock
     struct ss_state *state = ss_adopt_clone(sock);
     if (!state || !request)
         return;
-    struct ar_work *work = route_begin(state);
+    struct ar_work *work = route_begin(state, sock);
     if (!work)
         return;
     unsigned family = BPF_CORE_READ(request, __req_common.skc_family);
@@ -135,7 +146,8 @@ static __noinline int route_mptcp(struct bpf_sock_addr *address, struct ss_state
     ss_copy_route(&work->resolution.proposed, &work->resolved.flow.route);
     struct ss_state *child =
         ss_initialize_cookie(address->sk, work->key.cookie,
-                             parent->kind == SS_CLASSIFIED ? &parent->creator : 0, parent->kind);
+                             parent->kind == SS_CLASSIFIED ? &parent->creator : 0, parent->kind,
+                             &work->resolution.companion);
     if (!child)
         return -1;
     child->derived_stream = 1;
@@ -149,7 +161,7 @@ static __noinline int route_mptcp(struct bpf_sock_addr *address, struct ss_state
     bpf_obj_drop_impl(table, 0);
     if (result)
         return -1;
-    result = ar_publish(child, &work->key, &work->resolved);
+    result = ar_publish(child, &work->key, &work->resolved, &work->resolution.companion);
     return result;
 }
 struct tcp_sock___mp {
@@ -166,12 +178,19 @@ struct mp_listen_context {
     __u64 owner, owner_cookie;
     __u32 kind, active;
 };
+AP_LOCAL_STORAGE_CHECK(mp_listen_context);
 struct {
     __uint(type, BPF_MAP_TYPE_TASK_STORAGE);
     __uint(map_flags, BPF_F_NO_PREALLOC);
     __type(key, int);
     __type(value, struct mp_listen_context);
 } mptcp_listeners SEC(".maps");
+struct {
+    __uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, int);
+    __type(value, struct process_companion);
+} mptcp_companions SEC(".maps");
 SEC("lsm/socket_listen")
 int BPF_PROG(route_mptcp_prepare_listener, struct socket *socket, int backlog, int ret) {
     (void)ctx;
@@ -192,6 +211,12 @@ int BPF_PROG(route_mptcp_prepare_listener, struct socket *socket, int backlog, i
         work = bpf_task_storage_get(&mptcp_listeners, task, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
     if (!work)
         return -12;
+    struct process_companion *mate =
+        bpf_task_storage_get(&mptcp_companions, task, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+    const struct process_companion *source = bpf_sk_storage_get(&socket_companions, sock, 0, 0);
+    if (!mate || !source)
+        return -12;
+    copy_process_companion(mate, source);
     copy_process_state(&work->creator, &state->creator);
     work->owner = (unsigned long)sock;
     work->owner_cookie = state->cookie;
@@ -217,9 +242,13 @@ SEC("fentry/__inet_listen_sk") int BPF_PROG(route_mptcp_listen, struct sock *soc
         (__u64)BPF_CORE_READ(owner, __sk_common.skc_cookie.counter) != work->owner_cookie)
         return 0;
     work->active = 0;
+    const struct process_companion *mate =
+        bpf_task_storage_get(&mptcp_companions, bpf_get_current_task_btf(), 0, 0);
+    if (!mate || mate->snapshot_identity != work->creator.snapshot_identity)
+        return 0;
     struct ss_state *state =
         ss_identity_cookie(sock, bpf_get_socket_cookie(sock),
-                           work->kind == SS_CLASSIFIED ? &work->creator : 0, work->kind);
+                           work->kind == SS_CLASSIFIED ? &work->creator : 0, work->kind, mate);
     if (state)
         state->derived_stream = 1;
     return 0;
@@ -281,7 +310,7 @@ static __always_inline int route_address(struct bpf_sock_addr *address, int fami
     if (owner) {
         struct ss_state *parent = bpf_sk_storage_get(&socket_states, owner, 0, 0);
         if (parent) {
-            struct ar_work *work = route_begin(parent);
+            struct ar_work *work = route_begin(parent, owner);
             if (!work)
                 return 0;
             route_address_key(address, work, family);
@@ -294,7 +323,7 @@ static __always_inline int route_address(struct bpf_sock_addr *address, int fami
     }
     struct ss_state *state = bpf_sk_storage_get(&socket_states, address->sk, 0, 0);
     if (!state)
-        state = ss_initialize_cookie(address->sk, bpf_get_socket_cookie(address), 0, SS_PRESERVED);
+        state = ss_initialize_cookie(address->sk, bpf_get_socket_cookie(address), 0, SS_PRESERVED, 0);
     if (!state)
         return 0;
     /* Старый логический SYSTEM сохраняет путь и для автономного нового подпотока. */
@@ -303,7 +332,7 @@ static __always_inline int route_address(struct bpf_sock_addr *address, int fami
             return 0;
         state->derived_stream = 1;
     }
-    struct ar_work *work = route_begin(state);
+    struct ar_work *work = route_begin(state, address->sk);
     if (!work)
         return 0;
     route_address_key(address, work, family);
@@ -344,7 +373,7 @@ int BPF_PROG(route_before_send, struct socket *socket, struct msghdr___ar *messa
     struct ss_state *state = ss_adopt_clone(sock);
     if (!state)
         return -12;
-    struct ar_work *work = route_begin(state);
+    struct ar_work *work = route_begin(state, sock);
     if (!work)
         return -12;
     work->resolution.retry_rejected = 3;

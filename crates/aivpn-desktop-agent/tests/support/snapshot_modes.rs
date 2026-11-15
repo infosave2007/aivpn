@@ -12,6 +12,66 @@ use std::{
 };
 unsafe extern "C" {
     fn bpf_obj_get_info_by_fd(fd: i32, info: *mut c_void, length: *mut u32) -> i32;
+    fn btf__new_empty() -> *mut c_void;
+    fn btf__add_int(btf: *mut c_void, name: *const i8, bytes: usize, encoding: i32) -> i32;
+    fn btf__add_struct(btf: *mut c_void, name: *const i8, bytes: u32) -> i32;
+    fn btf__load_into_kernel(btf: *mut c_void) -> i32;
+    fn btf__fd(btf: *const c_void) -> i32;
+    fn btf__resolve_size(btf: *const c_void, type_id: u32) -> i64;
+    fn btf__free(btf: *mut c_void);
+}
+const OLD_CAPTURE_MAPS: [(&str, u32, u32, u32); 2] =
+    [("processes", 29, 4, 0), ("routing_subjects", 1, 8, 65536)];
+struct FixtureBtf {
+    pointer: *mut c_void,
+    key: i32,
+    wide_key: i32,
+    value: i32,
+}
+impl FixtureBtf {
+    fn new() -> Self {
+        let pointer = unsafe { btf__new_empty() };
+        assert!(!pointer.is_null());
+        let mut btf = Self {
+            pointer,
+            key: 0,
+            wide_key: 0,
+            value: 0,
+        };
+        btf.key = unsafe { btf__add_int(pointer, c"int".as_ptr(), 4, 1) };
+        btf.wide_key = unsafe { btf__add_int(pointer, c"unsigned long long".as_ptr(), 8, 0) };
+        btf.value = unsafe { btf__add_struct(pointer, c"old_capture".as_ptr(), 2120) };
+        assert!(btf.key > 0 && btf.wide_key > 0 && btf.value > 0);
+        btf
+    }
+    fn key_type(&self, bytes: u32) -> u32 {
+        match bytes {
+            4 => self.key as u32,
+            8 => self.wide_key as u32,
+            _ => panic!("Неизвестный размер ключа старого capture"),
+        }
+    }
+}
+impl Drop for FixtureBtf {
+    fn drop(&mut self) {
+        unsafe { btf__free(self.pointer) };
+    }
+}
+#[test]
+fn old_capture_btf_matches_map_key_and_value_sizes_without_kernel_load() {
+    let btf = FixtureBtf::new();
+    for (_, _, key, _) in OLD_CAPTURE_MAPS {
+        let key_type = btf.key_type(key);
+        assert!(key_type > 0 && btf.value > 0);
+        assert_eq!(
+            unsafe { btf__resolve_size(btf.pointer, key_type) },
+            i64::from(key)
+        );
+        assert_eq!(
+            unsafe { btf__resolve_size(btf.pointer, btf.value as u32) },
+            2120
+        );
+    }
 }
 fn files(root: &Path) -> Vec<PathBuf> {
     let mut result = Vec::new();
@@ -110,6 +170,11 @@ fn check_metadata(namespace: [u8; 16], root: &Path, pins: &Path, snapshot: bool)
     for (offset, value, label) in [
         (0, 2u32, "v2-refused-by-v3"),
         (4, u32::from(!snapshot), "wrong-v3-mode"),
+        (
+            24,
+            u32::from_ne_bytes(bytes[24..28].try_into().unwrap()).wrapping_add(1),
+            "old-image-digest",
+        ),
     ] {
         let mut changed = bytes;
         changed[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
@@ -125,6 +190,55 @@ fn check_metadata(namespace: [u8; 16], root: &Path, pins: &Path, snapshot: bool)
         drop(open(namespace, root, snapshot).unwrap());
         assert_eq!(identities(pins), before);
         assert_eq!(state(root), saved);
+    }
+}
+
+fn check_old_capture_layout(namespace: [u8; 16], root: &Path, pins: &Path, snapshot: bool) {
+    #[repr(C)]
+    struct Options {
+        size: usize,
+        btf_and_inner: [u32; 5],
+        flags: u32,
+    }
+    let btf = FixtureBtf::new();
+    assert_eq!(unsafe { btf__load_into_kernel(btf.pointer) }, 0);
+    let mut options = Options {
+        size: std::mem::size_of::<Options>(),
+        btf_and_inner: [
+            unsafe { btf__fd(btf.pointer) } as u32,
+            btf.key_type(4),
+            btf.value as u32,
+            0,
+            0,
+        ],
+        flags: 1,
+    };
+    let saved = state(root);
+    for (name, kind, key, capacity) in OLD_CAPTURE_MAPS {
+        let path = pins.join("maps").join(name);
+        let original = lab::open(&path);
+        options.btf_and_inner[1] = btf.key_type(key);
+        let raw = unsafe {
+            lab::bpf_map_create(
+                kind,
+                c"old_capture".as_ptr(),
+                key,
+                2120,
+                capacity,
+                (&options as *const Options).cast(),
+            )
+        };
+        assert!(raw >= 0);
+        let replacement = unsafe { OwnedFd::from_raw_fd(raw) };
+        fs::remove_file(&path).unwrap();
+        lab::pin(&replacement, &path);
+        let expected = identities(pins);
+        refusal(namespace, root, snapshot, name);
+        assert_eq!(identities(pins), expected);
+        assert_eq!(state(root), saved);
+        fs::remove_file(&path).unwrap();
+        lab::pin(&original, &path);
+        drop(open(namespace, root, snapshot).unwrap());
     }
 }
 pub fn run() {
@@ -155,6 +269,7 @@ pub fn run() {
         assert_eq!(state(&root), saved);
         assert_eq!(identities(&pins), ids);
         check_metadata(namespace, &root, &pins, snapshot);
+        check_old_capture_layout(namespace, &root, &pins, snapshot);
         let mut restored = open(namespace, &root, snapshot).unwrap();
         assert_eq!(
             restored

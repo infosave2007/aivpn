@@ -22,7 +22,7 @@ int record_incoming_datagram(struct __sk_buff *packet) {
             /* Новый owner обязан иметь личность; отсутствие допустимо лишь до активации. */
             if (parent)
                 return 0;
-            state = ss_initialize_cookie(socket, key.cookie, 0, SS_PRESERVED);
+            state = ss_initialize_cookie(socket, key.cookie, 0, SS_PRESERVED, 0);
             if (!state)
                 return 0;
             state->derived_stream = 1;
@@ -31,10 +31,10 @@ int record_incoming_datagram(struct __sk_buff *packet) {
     if (state)
         state = ss_adopt_cookie(socket, key.cookie);
     else
-        state = ss_initialize_cookie(socket, key.cookie, 0, SS_PRESERVED);
+        state = ss_initialize_cookie(socket, key.cookie, 0, SS_PRESERVED, 0);
     if (!state)
         return 0;
-    struct ar_work *work = route_begin(state);
+    struct ar_work *work = route_begin(state, socket);
     if (!work)
         return 0;
     ss_copy_key(&work->key, &key);
@@ -42,7 +42,7 @@ int record_incoming_datagram(struct __sk_buff *packet) {
     /* Listener проверяет новую заявку, но не хранит поток принятого ребенка. */
     if (key.protocol == 6 && socket->state == 10) {
         __builtin_memset(&work->resolution.proposed, 0, sizeof(work->resolution.proposed));
-        int allowed = !ar_desired(state, &work->key, &work->resolution.proposed) &&
+        int allowed = !ar_desired(state, &work->key, &work->resolution.proposed, &work->resolution.companion) &&
                       work->resolution.proposed.decision.action == 0 && !slot;
         __sync_lock_test_and_set(&work->busy, 0);
         return allowed;
