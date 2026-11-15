@@ -37,6 +37,7 @@ static __always_inline int ar_retire(const struct flow_key *key, __u64 epoch, __
     return protected || system ? -1 : 0;
 }
 
+#ifndef AP_BINDING_SNAPSHOT
 static __always_inline struct ap_policy *ar_policy(__u32 uid) {
     __u64 owner = 3ULL << 32;
     struct ap_policy *policy = bpf_map_lookup_elem(&policies, &owner);
@@ -46,6 +47,25 @@ static __always_inline struct ap_policy *ar_policy(__u32 uid) {
     return bpf_map_lookup_elem(&policies, &owner);
 }
 
+#endif
+
+static __noinline int ar_has_policy(__u32 uid) {
+#ifdef AP_BINDING_SNAPSHOT
+    struct ap_policy_view view = {0};
+    return bs_begin(&view, uid) != 0;
+#else
+    return ar_policy(uid) != 0;
+#endif
+}
+static __always_inline int ar_choose(const struct process_state *state, const struct flow_key *key,
+                                     struct cached_route *out) {
+#ifdef AP_BINDING_SNAPSHOT
+    return choose_snapshot_policy(state, key, out);
+#else
+    return choose_flow_policy(state, key, ar_policy(state->self.uid), out);
+#endif
+}
+
 static __always_inline __u64 ar_generation(const struct cached_route *route, __u32 family) {
     if (route->decision.action != 2 || !route->decision.profile)
         return 0;
@@ -53,7 +73,12 @@ static __always_inline __u64 ar_generation(const struct cached_route *route, __u
     return profile && (family == 4 ? profile->ready4 : profile->ready6) ? profile->generation : 0;
 }
 
-static __noinline int ar_desired(struct ss_state *state, const struct flow_key *key,
+#ifdef AP_BINDING_SNAPSHOT
+#define AR_DESIRED_INLINE __always_inline
+#else
+#define AR_DESIRED_INLINE __noinline
+#endif
+static AR_DESIRED_INLINE int ar_desired(struct ss_state *state, const struct flow_key *key,
                                  struct cached_route *out) {
     if (state->kind == SS_PRESERVED) {
         out->decision.rule = AP_NO_RULE;
@@ -61,7 +86,7 @@ static __noinline int ar_desired(struct ss_state *state, const struct flow_key *
     }
     if (state->kind != SS_CLASSIFIED)
         return -1;
-    if (choose_flow_policy(&state->creator, key, ar_policy(state->creator.self.uid), out))
+    if (ar_choose(&state->creator, key, out))
         return -1;
     out->network_generation = ar_generation(out, key->family);
     return 0;

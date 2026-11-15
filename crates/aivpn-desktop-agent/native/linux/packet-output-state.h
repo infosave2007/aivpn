@@ -15,7 +15,7 @@ static __noinline __u64 packet_route(struct __sk_buff *packet, struct admission_
     __u64 action = 1;
     if (packet_key(packet, &work->key, 0, tuple)) {
         action =
-            state && state->kind == SS_CLASSIFIED && ar_policy(state->creator.self.uid) ? 1 : 0;
+            state && state->kind == SS_CLASSIFIED && ar_has_policy(state->creator.self.uid) ? 1 : 0;
         goto done;
     }
     struct sk_buff___ct *internal = bpf_cast_to_kern_ctx(packet);

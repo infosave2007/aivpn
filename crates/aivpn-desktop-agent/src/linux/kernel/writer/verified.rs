@@ -465,3 +465,7 @@ fn validate_linux_inputs(registry: &PolicyRegistry, authority: &Authority) -> io
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "snapshot/model_tests.rs"]
+mod snapshot_model_tests;

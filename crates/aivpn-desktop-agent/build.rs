@@ -17,12 +17,18 @@ fn build_path_hash() {
     #[cfg(feature = "linux-kernel")]
     cc::Build::new()
         .file("native/linux/path_hash.c")
+        .file("native/linux/snapshot.c")
         .file("native/linux/retention.c")
         .warnings_into_errors(true)
         .compile("aivpn_path_hash");
 }
 
 fn build_programs() {
+    build_variant("routing.bpf.o", false);
+    build_variant("routing-snapshot.bpf.o", true);
+}
+
+fn build_variant(name: &str, snapshot: bool) {
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR не задан"));
     let clang = env::var_os("AIVPN_BPF_CLANG").unwrap_or_else(|| "clang".into());
     let mut command = Command::new(clang);
@@ -40,12 +46,15 @@ fn build_programs() {
         "native/linux/routing.bpf.c",
         "-o",
     ]);
-    command.arg(output.join("routing.bpf.o"));
+    command.arg(output.join(name));
+    if snapshot {
+        command.arg("-DAP_BINDING_SNAPSHOT=1");
+    }
     let result = command
         .output()
         .expect("Не удалось запустить clang с поддержкой BPF");
     require_success(result);
-    require_object(&output.join("routing.bpf.o"));
+    require_object(&output.join(name));
 }
 
 fn target_architecture() -> &'static str {

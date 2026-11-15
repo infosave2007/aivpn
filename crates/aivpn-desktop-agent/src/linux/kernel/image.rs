@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn bpf_object__close(object: *mut BpfObject);
     fn bpf_object__load(object: *mut BpfObject) -> c_int;
     fn bpf_object__find_map_by_name(object: *const BpfObject, name: *const c_char) -> *mut BpfMap;
+    fn bpf_map__inner_map(map: *mut BpfMap) -> *mut BpfMap;
     fn bpf_map__type(map: *const BpfMap) -> c_uint;
     fn bpf_map__key_size(map: *const BpfMap) -> c_uint;
     fn bpf_map__value_size(map: *const BpfMap) -> c_uint;
@@ -62,6 +63,7 @@ unsafe extern "C" {
 /// Незагруженный встроенный образ. Объектом владеет один писатель.
 pub struct KernelImage {
     object: NonNull<BpfObject>,
+    snapshot: bool,
 }
 
 /// Загрузка программ еще не означает, что защита установлена или профиль готов.
@@ -226,7 +228,19 @@ impl KernelImage {
 
     /// Проверяет образ без привилегий и без создания программ в ядре.
     pub fn open() -> io::Result<Self> {
-        Self::open_bytes(super::embedded_programs())
+        Self::open_mode(super::BindingMode::Legacy)
+    }
+
+    pub(super) fn open_mode(mode: super::BindingMode) -> io::Result<Self> {
+        let mut image = Self::open_bytes(mode.image())?;
+        image.snapshot = mode == super::BindingMode::Snapshot;
+        image.validate_schema()?;
+        Ok(image)
+    }
+
+    /// Открывает только образ Snapshot. До загрузки корня consumer безопасно отказывает.
+    pub fn open_snapshot() -> io::Result<Self> {
+        Self::open_mode(super::BindingMode::Snapshot)
     }
 
     fn open_bytes(bytes: &'static [u8]) -> io::Result<Self> {
@@ -242,6 +256,7 @@ impl KernelImage {
         }
         let image = Self {
             object: NonNull::new(raw).expect("Проверен ненулевой объект"),
+            snapshot: false,
         };
         image.validate_schema()?;
         // Для профилей служба создает отдельные программы с собственным селектором.
@@ -271,7 +286,18 @@ impl KernelImage {
                 return Err(invalid_schema());
             }
         }
+        if self.snapshot {
+            self.validate_snapshot_schema()?;
+        }
         Ok(())
+    }
+
+    fn validate_snapshot_schema(&self) -> io::Result<()> {
+        let root =
+            unsafe { bpf_object__find_map_by_name(self.object.as_ptr(), c"binding_root".as_ptr()) };
+        require_map_shape(root, [12, 4, 4, 1, 0])?;
+        let inner = unsafe { bpf_map__inner_map(root) };
+        require_map_shape(inner, [1, 40, 64, 270336, 129])
     }
 
     pub fn load(self) -> io::Result<LoadedKernel> {
@@ -403,6 +429,25 @@ impl LoadedKernel {
         })
         .ok_or_else(invalid_schema)
     }
+}
+
+fn require_map_shape(map: *mut BpfMap, expected: [u32; 5]) -> io::Result<()> {
+    if map.is_null() {
+        return Err(invalid_schema());
+    }
+    let actual = unsafe {
+        [
+            bpf_map__type(map),
+            bpf_map__key_size(map),
+            bpf_map__value_size(map),
+            bpf_map__max_entries(map),
+            bpf_map__map_flags(map),
+        ]
+    };
+    if actual != expected {
+        return Err(invalid_schema());
+    }
+    Ok(())
 }
 
 pub(super) fn result(status: c_int) -> io::Result<()> {

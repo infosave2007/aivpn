@@ -15,6 +15,7 @@ use std::os::unix::ffi::OsStrExt;
 /// Принадлежность начальных guards проверена. Готовность профилей, TUN и DNS
 /// подтверждается отдельно; открытие объектов не меняет их данные.
 pub struct RecoveredKernel {
+    pub(super) mode: super::BindingMode,
     _directory: File,
     _resources: BTreeMap<CString, OwnedFd>,
     _metadata: OwnedFd,
@@ -33,9 +34,9 @@ struct Completion {
 }
 
 impl Completion {
-    fn read(directory: &File, namespace: [u8; 16]) -> io::Result<Self> {
+    fn read(directory: &File, namespace: [u8; 16], mode: super::BindingMode) -> io::Result<Self> {
         let metadata = completed_pin(directory, c"metadata")?;
-        verify_metadata(&metadata, namespace)?;
+        verify_metadata(&metadata, namespace, mode)?;
         let inventory = completed_pin(directory, c"inventory")?;
         let digest = read_array::<32>(&inventory)?;
         Ok(Self {
@@ -63,18 +64,23 @@ impl RecoveredKernel {
     }
 
     pub fn open_existing(namespace: [u8; 16]) -> io::Result<Self> {
+        Self::open_mode(namespace, super::BindingMode::Legacy)
+    }
+
+    pub(super) fn open_mode(namespace: [u8; 16], mode: super::BindingMode) -> io::Result<Self> {
         let directory = open_namespace(namespace)?;
         require_names(
             &directory,
             &names(["maps", "programs", "links", "metadata", "inventory"]),
         )?;
-        let completion = Completion::read(&directory, namespace)?;
-        let expected = KernelImage::open()?.expected_inventory()?;
+        let completion = Completion::read(&directory, namespace, mode)?;
+        let expected = KernelImage::open_mode(mode)?.expected_inventory()?;
         let resources = read_resources(&directory, expected)?;
         if inventory_digest(&resources.info)? != completion.digest {
             return Err(invalid_object());
         }
         Ok(Self {
+            mode,
             _directory: directory,
             _resources: resources.handles,
             _metadata: completion.metadata,
@@ -107,12 +113,13 @@ fn completed_pin(directory: &File, name: &CStr) -> io::Result<OwnedFd> {
     })
 }
 
-fn verify_metadata(fd: &OwnedFd, namespace: [u8; 16]) -> io::Result<()> {
+fn verify_metadata(fd: &OwnedFd, namespace: [u8; 16], mode: super::BindingMode) -> io::Result<()> {
     let metadata = read_array::<64>(fd)?;
     let mut expected = [0u8; 64];
-    expected[..4].copy_from_slice(&2u32.to_ne_bytes());
+    expected[..4].copy_from_slice(&3u32.to_ne_bytes());
+    expected[4..8].copy_from_slice(&mode.code().to_ne_bytes());
     expected[8..24].copy_from_slice(&namespace);
-    expected[24..56].copy_from_slice(&Sha256::digest(super::embedded_programs()));
+    expected[24..56].copy_from_slice(&Sha256::digest(mode.image()));
     if metadata != expected {
         return Err(invalid_object());
     }

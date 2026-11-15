@@ -1,6 +1,6 @@
 //! Закрепление ресурсов до публикации политик. При выходе службы защита остается в ядре.
 
-use super::{embedded_programs, KernelImage, UnpublishedKernel};
+use super::{BindingMode, KernelImage, UnpublishedKernel};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
@@ -55,14 +55,22 @@ impl PinnedKernel {
         namespace: [u8; 16],
         prepare: impl FnOnce() -> io::Result<T>,
     ) -> io::Result<(Self, T)> {
+        Self::install_reserved_mode(namespace, BindingMode::Legacy, prepare)
+    }
+
+    pub(super) fn install_reserved_mode<T>(
+        namespace: [u8; 16],
+        mode: BindingMode,
+        prepare: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<(Self, T)> {
         // Резервируем namespace до load/attach: старые hooks могут занимать
         // ту же точку netfilter и должны восстанавливаться, а не заменяться.
         let mut pins = PinTransaction::create(namespace)?;
         let prepared = prepare()?;
-        let programs = KernelImage::open()?
+        let programs = KernelImage::open_mode(mode)?
             .load()?
             .attach_pinned_root_hooks(&mut pins)?;
-        pins.pin_metadata(namespace)?;
+        pins.pin_metadata(namespace, mode)?;
         pins.committed = true;
         Ok((
             PinnedKernel {
@@ -145,7 +153,7 @@ impl PinTransaction {
         Ok(())
     }
 
-    fn pin_metadata(&mut self, namespace: [u8; 16]) -> io::Result<()> {
+    fn pin_metadata(&mut self, namespace: [u8; 16], mode: BindingMode) -> io::Result<()> {
         let mut entries = BTreeMap::new();
         for name in &self.files {
             let descriptor = super::objects::open_pin(&self.directory, name)?;
@@ -154,9 +162,10 @@ impl PinTransaction {
         let inventory = super::objects::inventory_digest(&entries)?;
         self.pin_frozen_array(c"inventory", &inventory)?;
         let mut metadata = [0u8; 64];
-        metadata[..4].copy_from_slice(&2u32.to_ne_bytes());
+        metadata[..4].copy_from_slice(&3u32.to_ne_bytes());
+        metadata[4..8].copy_from_slice(&mode.code().to_ne_bytes());
         metadata[8..24].copy_from_slice(&namespace);
-        metadata[24..56].copy_from_slice(&Sha256::digest(embedded_programs()));
+        metadata[24..56].copy_from_slice(&Sha256::digest(mode.image()));
         // Наличие metadata подтверждает завершение pinning, но не готовность VPN.
         self.pin_frozen_array(c"metadata", &metadata)
     }

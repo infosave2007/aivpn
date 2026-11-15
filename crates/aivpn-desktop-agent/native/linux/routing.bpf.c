@@ -8,8 +8,11 @@
 #define AP_FOR(index, limit)                                                                       \
     for (int index = 0, _once = 1; _once; _once = 0)                                               \
     bpf_for(index, 0, limit)
-#include "kernel-policy/evaluate.h"
 #include "routing.h"
+#ifdef AP_BINDING_SNAPSHOT
+#include "binding-snapshot.h"
+#endif
+#include "kernel-policy/evaluate.h"
 
 struct sk_buff___ct {
     unsigned long _nfct;
@@ -468,6 +471,7 @@ int BPF_PROG(prepare_connect, struct socket *sock, struct sockaddr *address, int
         ensure_identity();
     return ret;
 }
+#ifndef AP_BINDING_SNAPSHOT
 __noinline void fill_origin(struct ap_origin *origin __arg_nonnull,
                             const struct origin_hash *source __arg_nonnull,
                             const struct ap_policy *policy __arg_nonnull,
@@ -506,9 +510,12 @@ __noinline void fill_origin(struct ap_origin *origin __arg_nonnull,
         }
     }
     origin->application = confirmed_application;
-    if (confirmed_application)
-        origin->resolved = 1;
+    /* Известный inode не восполняет отсутствующие physical/logical facts. */
 }
+
+#else
+#include "binding-evaluate.h"
+#endif
 
 __noinline void copy_process_state(struct process_state *target __arg_nonnull,
                                    const struct process_state *source __arg_nonnull) {
@@ -893,7 +900,7 @@ static __noinline int remember_socket_tuple(struct __sk_buff *packet, struct ss_
         return -1;
     return 0;
 }
-static __always_inline __u64 finish_timewait(struct tcp_tuple_route *route, unsigned family) {
+static __noinline __u64 finish_timewait(struct tcp_tuple_route *route, unsigned family) {
     __u64 now = bpf_ktime_get_ns();
     struct tcp_route_snapshot saved = {};
     if (!tcp_route_read(route, now, &saved))
@@ -1085,10 +1092,24 @@ int guard_output(struct __sk_buff *packet) {
     __sync_lock_test_and_set(&work->busy, 0);
     return allowed;
 }
-static __noinline __u64 early_packet_route(struct __sk_buff *packet) {
-    struct flow_key key = {};
-    struct tcp_tuple tuple = {};
-    if (packet_key(packet, &key, 0, &tuple))
+struct early_work {
+    struct flow_key key;
+    struct tcp_tuple tuple;
+    struct cc_snapshot snapshot;
+    struct cached_route desired;
+    __u32 busy;
+};
+#ifdef AP_BINDING_SNAPSHOT
+/* Только временные скаляры текущего hook. Указатель inner сюда не попадает. */
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct early_work);
+} early_scratch SEC(".maps");
+#endif
+static __always_inline __u64 early_packet_decision(struct __sk_buff *packet, struct early_work *work) {
+    if (packet_key(packet, &work->key, 0, &work->tuple))
         return 0;
     struct bpf_sock *socket = packet->sk;
     struct sk_buff___ct *internal = bpf_cast_to_kern_ctx(packet);
@@ -1096,26 +1117,38 @@ static __noinline __u64 early_packet_route(struct __sk_buff *packet) {
     int control = 0;
     if (kernel_socket && socket && socket->state != 6 && socket->state != 12)
         control = BPF_CORE_READ_BITFIELD_PROBED(kernel_socket, sk_kern_sock);
-    if (key.protocol == 6 && (!socket || socket->state == 6 || control)) {
-        struct tcp_tuple_route *route = control_tuple_route(&tuple, socket);
+    if (work->key.protocol == 6 && (!socket || socket->state == 6 || control)) {
+        struct tcp_tuple_route *route = control_tuple_route(&work->tuple, socket);
         if (route)
-            return finish_timewait(route, key.family);
+            return finish_timewait(route, work->key.family);
     }
-    struct cc_snapshot snapshot = {};
-    int found = ar_read(&key, &snapshot);
+    int found = ar_read(&work->key, &work->snapshot);
     if (found < 0)
         return 1;
-    if (found && key.protocol == 17 && snapshot.admission == 0) {
-        const struct process_state *subject = bpf_map_lookup_elem(&routing_subjects, &key.cookie);
+    if (found && work->key.protocol == 17 && work->snapshot.admission == 0) {
+        const struct process_state *subject = bpf_map_lookup_elem(&routing_subjects, &work->key.cookie);
         if (!subject)
             return 1;
-        struct cached_route desired = {};
-        if (choose_flow_policy(subject, &key, ar_policy(subject->self.uid), &desired))
+        if (ar_choose(subject, &work->key, &work->desired))
             return 1;
-        desired.network_generation = ar_generation(&desired, key.family);
-        return ar_result(&desired, key.family);
+        work->desired.network_generation = ar_generation(&work->desired, work->key.family);
+        return ar_result(&work->desired, work->key.family);
     }
-    return found ? ar_result(&snapshot.route, key.family) : 0;
+    return found ? ar_result(&work->snapshot.route, work->key.family) : 0;
+}
+static __noinline __u64 early_packet_route(struct __sk_buff *packet) {
+#ifdef AP_BINDING_SNAPSHOT
+    __u32 zero = 0;
+    struct early_work *work = bpf_map_lookup_elem(&early_scratch, &zero);
+    if (!work || __sync_val_compare_and_swap(&work->busy, 0, 1)) return 1;
+    __builtin_memset(work, 0, offsetof(struct early_work, busy));
+    __u64 result = early_packet_decision(packet, work);
+    __sync_lock_test_and_set(&work->busy, 0);
+    return result;
+#else
+    struct early_work work = {};
+    return early_packet_decision(packet, &work);
+#endif
 }
 SEC("socket") int match_block(struct __sk_buff *packet) { return early_packet_route(packet) == 1; }
 SEC("socket") int match_vpn(struct __sk_buff *packet) { return early_packet_route(packet) >= 2; }

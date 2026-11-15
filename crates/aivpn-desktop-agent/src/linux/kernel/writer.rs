@@ -1,7 +1,7 @@
 //! Один владелец записи. Готовность сетевого пути и транзакции Control проверяются отдельно.
 
 use super::image::result;
-use super::{PinnedKernel, RecoveredKernel};
+use super::{BindingMode, PinnedKernel, RecoveredKernel};
 use crate::bindings::BindingPlan;
 use crate::slots::{KernelSlotStore, KernelState};
 use crate::state::StateDirectory;
@@ -39,25 +39,55 @@ pub struct KernelWriter {
 
 impl KernelWriter {
     pub fn install_new(namespace: [u8; 16], store: StateDirectory) -> io::Result<Self> {
+        Self::install_mode(namespace, store, BindingMode::Legacy)
+    }
+
+    /// Создает отдельный экземпляр Snapshot без активного корня и без readiness.
+    pub fn install_new_snapshot(namespace: [u8; 16], store: StateDirectory) -> io::Result<Self> {
+        Self::install_mode(namespace, store, BindingMode::Snapshot)
+    }
+
+    fn install_mode(
+        namespace: [u8; 16],
+        store: StateDirectory,
+        mode: BindingMode,
+    ) -> io::Result<Self> {
         super::hooks::require_system_namespaces()?;
         // Сначала доказываем отсутствие прежних pins, потом сохраняем счетчик,
         // затем загружаем hooks. Отказ новой установки не создает Fresh для старого ядра.
-        let (kernel, slots) = PinnedKernel::install_reserved(namespace, || {
+        let (kernel, slots) = PinnedKernel::install_reserved_mode(namespace, mode, || {
             KernelSlotStore::open(store, namespace, KernelState::Fresh)
         })?;
         drop(kernel);
-        Self::adopt(namespace, slots)
+        Self::adopt(namespace, slots, mode)
     }
 
     pub fn open_existing(namespace: [u8; 16], store: StateDirectory) -> io::Result<Self> {
-        super::hooks::require_system_namespaces()?;
-        let slots = KernelSlotStore::open(store, namespace, KernelState::Existing)?;
-        Self::adopt(namespace, slots)
+        Self::open_mode(namespace, store, BindingMode::Legacy)
     }
 
-    fn adopt(namespace: [u8; 16], slots: KernelSlotStore<StateDirectory>) -> io::Result<Self> {
+    /// Проверяет прежний экземпляр Snapshot, не публикуя политики.
+    pub fn open_existing_snapshot(namespace: [u8; 16], store: StateDirectory) -> io::Result<Self> {
+        Self::open_mode(namespace, store, BindingMode::Snapshot)
+    }
+
+    fn open_mode(
+        namespace: [u8; 16],
+        store: StateDirectory,
+        mode: BindingMode,
+    ) -> io::Result<Self> {
+        super::hooks::require_system_namespaces()?;
+        let slots = KernelSlotStore::open(store, namespace, KernelState::Existing)?;
+        Self::adopt(namespace, slots, mode)
+    }
+
+    fn adopt(
+        namespace: [u8; 16],
+        slots: KernelSlotStore<StateDirectory>,
+        mode: BindingMode,
+    ) -> io::Result<Self> {
         Ok(Self {
-            kernel: RecoveredKernel::open_existing(namespace)?,
+            kernel: RecoveredKernel::open_mode(namespace, mode)?,
             slots,
             owner_pid: std::process::id(),
             verified_store: None,
@@ -140,3 +170,6 @@ fn unsupported_owner() -> io::Error {
         "Владелец не поддерживается Linux",
     )
 }
+
+mod snapshot;
+pub use snapshot::FrozenBindingSnapshot;

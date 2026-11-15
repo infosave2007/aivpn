@@ -17,7 +17,7 @@ pub use writer::{
     BindingRecovery, BindingTxnId, FileGroupId, LinuxBindingRequest, SealedBindingManifest,
     SelectorId, VerifiedAlias, VerifiedBindingSet, VerifiedGroup, VerifiedMembership,
 };
-pub use writer::{KernelWriter, PinnedRetention, PreparedExecutable};
+pub use writer::{FrozenBindingSnapshot, KernelWriter, PinnedRetention, PreparedExecutable};
 mod capabilities;
 
 /// Встроенный объект CO-RE. Обычным клиентам и мобильным сборкам clang не нужен.
@@ -30,4 +30,29 @@ fn invalid_object() -> std::io::Error {
         std::io::ErrorKind::InvalidData,
         "Объекты ядра не соответствуют службе маршрутизации",
     )
+}
+
+/// Режим выбирается до load/hooks и не меняется у живого экземпляра.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BindingMode {
+    Legacy,
+    Snapshot,
+}
+impl BindingMode {
+    fn image(self) -> &'static [u8] {
+        match self {
+            Self::Legacy => embedded_programs(),
+            Self::Snapshot => embedded_snapshot_programs(),
+        }
+    }
+    fn code(self) -> u32 {
+        match self {
+            Self::Legacy => 0,
+            Self::Snapshot => 1,
+        }
+    }
+}
+/// Образ подготовки snapshot. Наличие образа не подтверждает активацию политик.
+pub fn embedded_snapshot_programs() -> &'static [u8] {
+    include_bytes!(concat!(env!("OUT_DIR"), "/routing-snapshot.bpf.o"))
 }

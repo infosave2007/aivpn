@@ -20,7 +20,7 @@ impl Instance {
         Ok(Self {
             namespace: writer.slots.namespace(),
             boot: boot_digest()?,
-            image: Sha256::digest(crate::linux::kernel::embedded_programs()).into(),
+            image: Sha256::digest(writer.kernel.mode.image()).into(),
             inventory: writer.kernel.identity_digest()?,
             path_map: ObjectInfo::read(writer.kernel.map(c"path_key")?)?.words[1],
             inode_map: ObjectInfo::read(writer.kernel.map(c"inode_tokens")?)?.words[1],
