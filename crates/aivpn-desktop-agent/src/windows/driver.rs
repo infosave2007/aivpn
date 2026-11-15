@@ -5,6 +5,9 @@ use aivpn_desktop_policy::KernelPolicy;
 use std::{io, num::NonZeroU64, ptr};
 use windows_sys::Win32::{Foundation::*, Storage::FileSystem::*, System::IO::*};
 
+mod identity;
+pub use identity::{DiagnosticAction, IdentityDiagnostic};
+
 const QUERY: u32 = (0x12 << 16) | (3 << 14) | (0x900 << 2);
 const STAGE: u32 = QUERY + 4;
 const HEADER_BYTES: usize = 24;
@@ -85,6 +88,11 @@ fn request(session: u64, size: usize) -> Vec<u8> {
 
 fn exchange(handle: &Handle, code: u32, input: &[u8]) -> io::Result<SessionStatus> {
     let mut output = [0u8; STATUS_BYTES];
+    exchange_bytes(handle, code, input, &mut output)?;
+    decode_status(&output)
+}
+
+fn exchange_bytes(handle: &Handle, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<()> {
     let mut size = 0;
     let result = unsafe {
         DeviceIoControl(
@@ -93,7 +101,7 @@ fn exchange(handle: &Handle, code: u32, input: &[u8]) -> io::Result<SessionStatu
             input.as_ptr().cast(),
             input.len() as u32,
             output.as_mut_ptr().cast(),
-            STATUS_BYTES as u32,
+            output.len() as u32,
             &mut size,
             ptr::null_mut(),
         )
@@ -101,10 +109,10 @@ fn exchange(handle: &Handle, code: u32, input: &[u8]) -> io::Result<SessionStatu
     if result == 0 {
         return Err(io::Error::last_os_error());
     }
-    if size as usize != STATUS_BYTES {
+    if size as usize != output.len() {
         return Err(invalid());
     }
-    decode_status(&output)
+    Ok(())
 }
 
 fn invalid() -> io::Error {
