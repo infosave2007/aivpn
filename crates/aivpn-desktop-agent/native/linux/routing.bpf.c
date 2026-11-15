@@ -478,16 +478,13 @@ __noinline void fill_origin(struct ap_origin *origin __arg_nonnull,
     origin->resolved = source->path_flags == AP_PATH_COMPLETE;
     __u32 *file_application =
         source->file_cookie ? bpf_map_lookup_elem(&file_bindings, &source->file_cookie) : 0;
-    if (file_application) {
-        origin->application = *file_application;
-        origin->resolved = 1;
-        return;
-    }
+    __u32 confirmed_application = file_application ? *file_application : 0;
     struct application_key key = {source->path, source->filesystem_device};
     __u32 *application =
         (source->path_flags & AP_PATH_PHYSICAL) ? bpf_map_lookup_elem(&applications, &key) : 0;
-    /* Каждый marker проверяется по правилам владельца, включая область сети. */
-    if (application) {
+    /* Доверие inode не отменяет подмену другого выбранного имени.
+       Тот же подтвержденный inode сохраняет доверие через hardlink. */
+    if (application && *application != confirmed_application) {
         origin->application = *application;
         if (ap_origin_matches(policy, context, origin, depth)) {
             origin->resolved = 0;
@@ -499,13 +496,18 @@ __noinline void fill_origin(struct ap_origin *origin __arg_nonnull,
         key.path = source->logical_path;
         key.filesystem_device = AP_LOGICAL_SCOPE;
         application = bpf_map_lookup_elem(&applications, &key);
-        if (application) {
+        if (application && *application != confirmed_application) {
             origin->application = *application;
-            if (ap_origin_matches(policy, context, origin, depth))
+            if (ap_origin_matches(policy, context, origin, depth)) {
                 origin->resolved = 0;
+                origin->application = 0;
+                return;
+            }
         }
     }
-    origin->application = 0;
+    origin->application = confirmed_application;
+    if (confirmed_application)
+        origin->resolved = 1;
 }
 
 __noinline void copy_process_state(struct process_state *target __arg_nonnull,
