@@ -44,6 +44,7 @@ pub(super) struct PinTransaction {
     name: CString,
     files: Vec<CString>,
     committed: bool,
+    journal: Option<super::installation::Journal>,
 }
 
 impl PinnedKernel {
@@ -108,6 +109,7 @@ impl PinTransaction {
             name,
             files: Vec::new(),
             committed: false,
+            journal: None,
         };
         for group in GROUPS {
             create_directory(&pins.directory, group)?;
@@ -130,13 +132,22 @@ impl PinTransaction {
     }
 
     fn pin_relative(&mut self, relative: CString, descriptor: c_int) -> io::Result<()> {
+        if let Some(journal) = &mut self.journal {
+            journal.claim(&relative, descriptor)?;
+        }
         let path = CString::new(format!(
             "/proc/thread-self/fd/{}/{}",
             self.directory.as_raw_fd(),
             relative.to_str().unwrap()
         ))
         .unwrap();
-        super::image::result(unsafe { bpf_obj_pin(descriptor, path.as_ptr()) })?;
+        if let Err(error) = super::image::result(unsafe { bpf_obj_pin(descriptor, path.as_ptr()) })
+        {
+            if let Some(journal) = &mut self.journal {
+                journal.poison();
+            }
+            return Err(error);
+        }
         // Успешно созданные имена принадлежат только этой транзакции.
         self.files.push(relative);
         if unsafe {
@@ -148,21 +159,38 @@ impl PinTransaction {
             )
         } < 0
         {
+            if let Some(journal) = &mut self.journal {
+                journal.poison();
+            }
             return Err(io::Error::last_os_error());
         }
         Ok(())
     }
 
-    fn pin_metadata(&mut self, namespace: [u8; 16], mode: BindingMode) -> io::Result<()> {
+    pub(super) fn pin_metadata(
+        &mut self,
+        namespace: [u8; 16],
+        mode: BindingMode,
+    ) -> io::Result<()> {
         let mut entries = BTreeMap::new();
         for name in &self.files {
+            if !name.to_bytes().contains(&b'/') {
+                continue;
+            }
             let descriptor = super::objects::open_pin(&self.directory, name)?;
             entries.insert(name.clone(), super::objects::ObjectInfo::read(&descriptor)?);
         }
         let inventory = super::objects::inventory_digest(&entries)?;
         self.pin_frozen_array(c"inventory", &inventory)?;
         let mut metadata = [0u8; 64];
-        metadata[..4].copy_from_slice(&4u32.to_ne_bytes());
+        metadata[..4].copy_from_slice(
+            &(if mode == BindingMode::Snapshot {
+                5u32
+            } else {
+                4u32
+            })
+            .to_ne_bytes(),
+        );
         metadata[4..8].copy_from_slice(&mode.code().to_ne_bytes());
         metadata[8..24].copy_from_slice(&namespace);
         metadata[24..56].copy_from_slice(&Sha256::digest(mode.image()));
@@ -170,7 +198,19 @@ impl PinTransaction {
         self.pin_frozen_array(c"metadata", &metadata)
     }
 
-    fn pin_frozen_array(&mut self, name: &CStr, value: &[u8]) -> io::Result<()> {
+    pub(super) fn pin_frozen_array(&mut self, name: &CStr, value: &[u8]) -> io::Result<()> {
+        if self.journal.is_some() && self.files.iter().any(|old| old == name) {
+            let fd = super::objects::open_pin(&self.directory, name)?;
+            let actual = match value.len() {
+                32 => super::objects::read_array::<32>(&fd)?.to_vec(),
+                64 => super::objects::read_array::<64>(&fd)?.to_vec(),
+                _ => return Err(super::invalid_object()),
+            };
+            if actual != value {
+                return Err(super::invalid_object());
+            }
+            return Ok(());
+        }
         let descriptor =
             unsafe { bpf_map_create(2, name.as_ptr(), 4, value.len() as u32, 1, std::ptr::null()) };
         if descriptor < 0 {
@@ -188,6 +228,54 @@ impl PinTransaction {
         })?;
         super::image::result(unsafe { bpf_map_freeze(descriptor.as_raw_fd()) })?;
         self.pin_relative(name.to_owned(), descriptor.as_raw_fd())
+    }
+}
+
+impl PinTransaction {
+    pub(super) fn create_initializing(
+        namespace: [u8; 16],
+        journal: super::installation::Journal,
+    ) -> io::Result<Self> {
+        let mut pins = Self::create(namespace)?;
+        pins.journal = Some(journal);
+        // Durable reservation предшествует create; спорные ресурсы не удаляются Drop.
+        pins.committed = true;
+        Ok(pins)
+    }
+    pub(super) fn open_initializing(
+        namespace: [u8; 16],
+        journal: super::installation::Journal,
+    ) -> io::Result<Self> {
+        let base = open_base()?;
+        let name = CString::new(
+            namespace
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let directory = open_directory_at(&base, &name)?;
+        let files = journal
+            .claim_names()
+            .map(|name| CString::new(name.as_str()).map_err(|_| super::invalid_object()))
+            .collect::<io::Result<_>>()?;
+        Ok(Self {
+            base,
+            directory,
+            name,
+            files,
+            committed: true,
+            journal: Some(journal),
+        })
+    }
+    pub(super) fn directory(&self) -> &File {
+        &self.directory
+    }
+    pub(super) fn journal(&self) -> io::Result<&super::installation::Journal> {
+        self.journal.as_ref().ok_or_else(super::invalid_object)
+    }
+    pub(super) fn journal_mut(&mut self) -> io::Result<&mut super::installation::Journal> {
+        self.journal.as_mut().ok_or_else(super::invalid_object)
     }
 }
 

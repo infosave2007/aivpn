@@ -1,7 +1,10 @@
 //! Один владелец записи. Готовность сетевого пути и транзакции Control проверяются отдельно.
 
 use super::image::result;
-use super::{BindingMode, PinnedKernel, RecoveredKernel};
+use super::{
+    BindingMode, CorePhaseProof, FinalAttachmentReceipt, InitializingKernel, PinnedKernel,
+    RecoveredKernel,
+};
 use crate::bindings::BindingPlan;
 use crate::slots::{KernelSlotStore, KernelState};
 use crate::state::StateDirectory;
@@ -31,10 +34,41 @@ unsafe extern "C" {
 /// Каталог нумерации принадлежит только этому namespace и удерживает блокировку
 /// единственного писателя. Backend использует один фиксированный каталог службы.
 pub struct KernelWriter {
-    kernel: RecoveredKernel,
+    kernel: KernelResources,
     slots: KernelSlotStore<StateDirectory>,
     owner_pid: u32,
     verified_store: Option<verified::Registry>,
+}
+
+enum KernelResources {
+    Legacy(RecoveredKernel),
+    Snapshot(InitializingKernel),
+}
+impl KernelResources {
+    fn mode(&self) -> BindingMode {
+        match self {
+            Self::Legacy(kernel) => kernel.mode,
+            Self::Snapshot(_) => BindingMode::Snapshot,
+        }
+    }
+    fn map(&self, name: &std::ffi::CStr) -> io::Result<&std::os::fd::OwnedFd> {
+        match self {
+            Self::Legacy(kernel) => kernel.map(name),
+            Self::Snapshot(kernel) => kernel.map(name),
+        }
+    }
+    fn program(&self, name: &std::ffi::CStr) -> io::Result<&std::os::fd::OwnedFd> {
+        match self {
+            Self::Legacy(kernel) => kernel.program(name),
+            Self::Snapshot(kernel) => kernel.program(name),
+        }
+    }
+    fn identity_digest(&self) -> io::Result<[u8; 32]> {
+        match self {
+            Self::Legacy(kernel) => kernel.identity_digest(),
+            Self::Snapshot(kernel) => Ok(kernel.core_proof().digest()),
+        }
+    }
 }
 
 impl KernelWriter {
@@ -44,7 +78,16 @@ impl KernelWriter {
 
     /// Создает отдельный экземпляр Snapshot без активного корня и без readiness.
     pub fn install_new_snapshot(namespace: [u8; 16], store: StateDirectory) -> io::Result<Self> {
-        Self::install_mode(namespace, store, BindingMode::Snapshot)
+        super::hooks::require_system_namespaces()?;
+        let journal = store.child(c"installation")?;
+        let slots = KernelSlotStore::open(store, namespace, KernelState::Fresh)?;
+        let kernel = InitializingKernel::create(namespace, journal)?;
+        Ok(Self {
+            kernel: KernelResources::Snapshot(kernel),
+            slots,
+            owner_pid: std::process::id(),
+            verified_store: None,
+        })
     }
 
     fn install_mode(
@@ -68,7 +111,33 @@ impl KernelWriter {
 
     /// Проверяет прежний экземпляр Snapshot, не публикуя политики.
     pub fn open_existing_snapshot(namespace: [u8; 16], store: StateDirectory) -> io::Result<Self> {
-        Self::open_mode(namespace, store, BindingMode::Snapshot)
+        super::hooks::require_system_namespaces()?;
+        let journal = store.child(c"installation")?;
+        let slots = KernelSlotStore::open(store, namespace, KernelState::Existing)?;
+        let kernel = InitializingKernel::open(namespace, journal)?;
+        Ok(Self {
+            kernel: KernelResources::Snapshot(kernel),
+            slots,
+            owner_pid: std::process::id(),
+            verified_store: None,
+        })
+    }
+
+    pub fn core_phase_proof(&self) -> io::Result<CorePhaseProof> {
+        self.check_owner()?;
+        match &self.kernel {
+            KernelResources::Snapshot(kernel) => Ok(kernel.core_proof()),
+            _ => Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+
+    /// Требует настоящий frozen root. Receipt сообщает только проверенные attachments.
+    pub fn complete_snapshot_installation(&mut self) -> io::Result<FinalAttachmentReceipt> {
+        self.check_owner()?;
+        match &mut self.kernel {
+            KernelResources::Snapshot(kernel) => kernel.complete(),
+            _ => Err(io::ErrorKind::InvalidInput.into()),
+        }
     }
 
     fn open_mode(
@@ -87,7 +156,7 @@ impl KernelWriter {
         mode: BindingMode,
     ) -> io::Result<Self> {
         Ok(Self {
-            kernel: RecoveredKernel::open_mode(namespace, mode)?,
+            kernel: KernelResources::Legacy(RecoveredKernel::open_mode(namespace, mode)?),
             slots,
             owner_pid: std::process::id(),
             verified_store: None,
@@ -149,6 +218,9 @@ impl KernelWriter {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         self.slots.ensure_available()?;
+        if let KernelResources::Snapshot(kernel) = &self.kernel {
+            kernel.available()?;
+        }
         if let Some(registry) = &self.verified_store {
             registry.available()?;
         }
@@ -171,5 +243,10 @@ fn unsupported_owner() -> io::Error {
     )
 }
 
-mod snapshot;
+pub(super) mod snapshot;
 pub use snapshot::FrozenBindingSnapshot;
+mod runtime;
+pub(crate) use runtime::{ProfilePath, PROFILE_MARK_MASK};
+
+mod maintenance;
+pub(crate) use maintenance::CacheSweep;

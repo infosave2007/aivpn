@@ -38,7 +38,7 @@ impl IncomingControl {
         })
     }
 
-    pub fn execute<S: ControlStore, B: RoutingBackend>(
+    pub fn execute<S: ControlStore, B: RoutingBackend<S>>(
         self,
         control: &mut Control<S, B>,
     ) -> OutgoingControl {

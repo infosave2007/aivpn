@@ -11,4 +11,14 @@ mod worker;
 pub use worker::restrict_packet_worker;
 
 #[cfg(feature = "linux-kernel")]
+mod backend;
+#[cfg(feature = "linux-kernel")]
 pub mod kernel;
+#[cfg(feature = "linux-kernel")]
+pub use backend::LinuxRoutingBackend;
+#[cfg(feature = "linux-kernel")]
+mod coordinator;
+#[cfg(feature = "linux-kernel")]
+pub use coordinator::{LinuxCoordinator, WorkerConfiguration, WorkerProgress};
+#[cfg(feature = "linux-kernel")]
+mod transport;

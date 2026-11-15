@@ -136,6 +136,7 @@ name = "aivpn-client"
 version = "1.2.0"
 dependencies = [
  "aivpn-common",
+ "aivpn-desktop-agent",
  "async-trait",
  "base64",
  "blake3",

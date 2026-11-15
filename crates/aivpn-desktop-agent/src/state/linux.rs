@@ -25,6 +25,25 @@ pub struct StateDirectory {
 }
 
 impl StateDirectory {
+    #[cfg(feature = "linux-kernel")]
+    pub(crate) fn child(&self, name: &CStr) -> io::Result<Self> {
+        self.check_process()?;
+        if name.to_bytes().is_empty() || !name.to_bytes().iter().all(u8::is_ascii_alphanumeric) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if unsafe { libc::mkdirat(self.directory.as_raw_fd(), name.as_ptr(), 0o700) } < 0
+            && io::Error::last_os_error().kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(io::Error::last_os_error());
+        }
+        self.directory.sync_all()?;
+        Self::open(Path::new(&format!(
+            "/proc/thread-self/fd/{}/{}",
+            self.directory.as_raw_fd(),
+            name.to_str().unwrap()
+        )))
+    }
+
     pub fn open(path: &Path) -> io::Result<Self> {
         let directory = OpenOptions::new()
             .read(true)
@@ -54,6 +73,26 @@ impl StateDirectory {
         self.open_record(file.names().0)?
             .map(read_snapshot)
             .transpose()
+    }
+
+    /// Подтверждает тот же файл под удерживаемой блокировкой и durable barrier.
+    /// Capability не может появиться из MemoryStore или переданного номера serial.
+    #[cfg(feature = "linux-kernel")]
+    pub(crate) fn confirm_loaded(&self, file: StateFile, expected: &[u8]) -> io::Result<()> {
+        self.check_process()?;
+        let input = self
+            .open_record(file.names().0)?
+            .ok_or_else(|| failure(Failure::Snapshot))?;
+        let bytes = read_snapshot(input.try_clone()?)?;
+        if bytes != expected {
+            return Err(failure(Failure::Snapshot));
+        }
+        input.sync_all()?;
+        self.directory.sync_all()?;
+        if self.load(file)?.as_deref() != Some(expected) {
+            return Err(failure(Failure::Snapshot));
+        }
+        Ok(())
     }
 
     /// Успешный возврат подтверждает fsync файла и каталога.

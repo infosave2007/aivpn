@@ -273,6 +273,24 @@ pub fn run() {
         StateDirectory::open(Path::new(&format!("{ROOT}/slots"))).unwrap(),
     )
     .unwrap();
+    let initial_core = writer.core_phase_proof().unwrap().digest();
+    if std::env::var_os("VERTICAL_CAPTURE_CHECK").is_some() {
+        println!(
+            "SNAPSHOT_CAPTURE_READY {}",
+            serde_json::json!({"links":6,"network_links":0,"core":initial_core})
+        );
+        io::stdout().flush().unwrap();
+        let mut command = String::new();
+        io::stdin().read_line(&mut command).unwrap();
+        assert_eq!(command.trim(), "capture-go");
+        drop(writer);
+        writer = KernelWriter::open_existing_snapshot(
+            NS,
+            StateDirectory::open(Path::new(&format!("{ROOT}/slots"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(writer.core_phase_proof().unwrap().digest(), initial_core);
+    }
     writer
         .open_verified_bindings(
             StateDirectory::open(Path::new(&format!("{ROOT}/bindings"))).unwrap(),
@@ -351,7 +369,25 @@ pub fn run() {
     let installed = corrupt.as_ref().map_or(fd, AsRawFd::as_raw_fd);
     let root = map("binding_root");
     let zero = 0u32;
-    if variant != "missing-root" {
+    assert_eq!(
+        unsafe {
+            bpf_map_update_elem(
+                root.as_raw_fd(),
+                (&zero as *const u32).cast(),
+                (&fd as *const i32).cast(),
+                0,
+            )
+        },
+        0
+    );
+    let attachment = writer.complete_snapshot_installation().unwrap();
+    assert_eq!(attachment.core_digest(), initial_core);
+    if variant == "missing-root" {
+        assert_eq!(
+            unsafe { bpf_map_delete_elem(root.as_raw_fd(), (&zero as *const u32).cast()) },
+            0
+        );
+    } else if corrupt.is_some() {
         assert_eq!(
             unsafe {
                 bpf_map_update_elem(
@@ -383,6 +419,7 @@ pub fn run() {
         "SNAPSHOT_READY {}",
         serde_json::json!({"profile":profile_slot,"pins":PINS,"bindings":[],"records":frozen.record_count(),
         "manifest_digest":frozen.manifest_digest(),"bundle_digest":frozen.bundle_digest(),
+        "core_before":initial_core,"core_after":attachment.core_digest(),"final_inventory":attachment.inventory_digest(),
         "binding_tag":u64::from_ne_bytes(value[8..16].try_into().unwrap()),
         "fixture_model":match variant.as_str() {"modeled-history"=>"MODELED_HISTORY","modeled-owner-precedence"=>"MODELED_OWNER_PRECEDENCE",_=>"REAL_REGISTRY"},
         "aliases":manifest.aliases().iter().map(|a|serde_json::json!({"path":a.path(),"selector":a.selector().get(),"group":a.group().get(),"keys":a.negative_keys(),"owner":a.owner()})).collect::<Vec<_>>(),

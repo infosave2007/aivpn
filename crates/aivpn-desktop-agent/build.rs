@@ -19,6 +19,7 @@ fn build_path_hash() {
         .file("native/linux/path_hash.c")
         .file("native/linux/snapshot.c")
         .file("native/linux/retention.c")
+        .file("native/linux/installation.c")
         .warnings_into_errors(true)
         .compile("aivpn_path_hash");
 }

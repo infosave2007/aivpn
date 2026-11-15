@@ -79,6 +79,7 @@ struct profile {
     AP_U32 mark, ready4, ready6, interface_index;
     AP_U64 generation;
     AP_U8 ipv4[4], ipv6[16];
+    AP_U32 mark_mask;
     AP_U64 network_namespace, device_identity;
 };
 struct flow_key {

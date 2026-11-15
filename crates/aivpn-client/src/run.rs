@@ -37,25 +37,11 @@ use tracing::{error, info, warn};
 /// mask is kept, so a weak/noisy hint never displaces the default choice.
 const HINT_BIAS_MIN_SCORE: f32 = 0.5;
 
-/// Initial reconnect backoff, also the value a healthy session resets to.
-const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
-/// Upper bound on the reconnect backoff.
-const MAX_BACKOFF: Duration = Duration::from_secs(60);
-/// A session that stayed connected at least this long is considered healthy;
-/// its reconnect backoff resets to `INITIAL_BACKOFF` instead of continuing to
-/// grow. The threshold comfortably exceeds normal handshake time so that only
-/// genuinely established sessions (well past connect) trigger a reset.
-const HEALTHY_CONNECTION_THRESHOLD: Duration = Duration::from_secs(30);
-
-async fn wait_reconnect_backoff(backoff: Duration, shutdown: &AtomicBool) {
-    let deadline = tokio::time::Instant::now() + backoff;
-    while !shutdown.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep_until(
-            deadline.min(tokio::time::Instant::now() + Duration::from_millis(100)),
-        )
-        .await;
-    }
-}
+#[cfg(test)]
+use aivpn_client::reconnect::HEALTHY_CONNECTION_THRESHOLD;
+use aivpn_client::reconnect::{
+    should_reset_backoff, wait_reconnect_backoff, INITIAL_BACKOFF, MAX_BACKOFF,
+};
 
 /// AIVPN Client - Censorship-resistant VPN client
 fn parse_preset_mask(value: &str) -> std::result::Result<String, String> {
@@ -362,6 +348,7 @@ pub enum RecordAction {
 }
 
 // Global shutdown flag
+#[cfg(feature = "cli-runtime")]
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -646,7 +633,9 @@ pub async fn run(
 
     // Setup Ctrl+C handler in a separate task
     let shutdown = Arc::new(AtomicBool::new(false));
+    #[cfg(feature = "cli-runtime")]
     let shutdown_clone = shutdown.clone();
+    #[cfg(feature = "cli-runtime")]
     tokio::spawn(async move {
         match tokio::signal::ctrl_c().await {
             Ok(()) => {}
@@ -659,7 +648,7 @@ pub async fn run(
 
     // Handle SIGTERM (sent by systemd, docker stop, kill) so the tunnel routes
     // and kill-switch firewall rules are cleaned up on graceful service stop.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "cli-runtime"))]
     {
         let shutdown_sigterm = shutdown.clone();
         tokio::spawn(async move {
@@ -1974,11 +1963,6 @@ fn parse_connection_key(conn_key: &str) -> Result<serde_json::Value, String> {
         .decode(payload)
         .map_err(|e| format!("Invalid connection key base64: {}", e))?;
     serde_json::from_slice(&json_bytes).map_err(|e| format!("Malformed connection key JSON: {}", e))
-}
-
-/// Whether a session with the given uptime should reset the reconnect backoff.
-fn should_reset_backoff(uptime: Duration) -> bool {
-    uptime >= HEALTHY_CONNECTION_THRESHOLD
 }
 
 fn fallback_network_config(tun_addr: &str) -> ClientNetworkConfig {

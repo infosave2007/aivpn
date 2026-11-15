@@ -18,7 +18,7 @@ impl Record {
         let mut record = Self([0; 128]);
         record.0[..4].copy_from_slice(b"APR1");
         record.0[4..20].copy_from_slice(&writer.slots.namespace());
-        record.0[20..52].copy_from_slice(&Sha256::digest(writer.kernel.mode.image()));
+        record.0[20..52].copy_from_slice(&Sha256::digest(writer.kernel.mode().image()));
         for (index, value) in [
             id(writer.kernel.map(c"path_key")?)?,
             ids[1],

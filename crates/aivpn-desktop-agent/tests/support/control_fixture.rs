@@ -32,11 +32,19 @@ impl ControlStore for Memory {
 
 pub(crate) struct Backend;
 
-impl RoutingBackend for Backend {
+impl<S: aivpn_desktop_agent::control::ControlStore> RoutingBackend<S> for Backend {
+    fn installed_state(&self) -> aivpn_desktop_agent::control::InstalledState {
+        aivpn_desktop_agent::control::InstalledState::Active
+    }
     fn supported(&self) -> bool {
         true
     }
-    fn install(&mut self, _desired: &ControlState, _live: &ProfileCatalog) -> io::Result<()> {
+    fn install(
+        &mut self,
+        _store: &S,
+        _desired: &ControlState,
+        _live: &ProfileCatalog,
+    ) -> io::Result<()> {
         Ok(())
     }
     fn block(&mut self) -> io::Result<()> {

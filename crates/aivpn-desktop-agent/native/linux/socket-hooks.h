@@ -47,6 +47,7 @@ int BPF_PROG(route_clone, struct sock *sock, const struct request_sock *request)
 SEC("fentry/sk_destruct") int BPF_PROG(route_free, struct sock *sock) {
     (void)ctx;
     __u64 cookie = BPF_CORE_READ(sock, __sk_common.skc_cookie.counter);
+    bpf_map_delete_elem(&transport_sockets, &cookie);
     bpf_map_delete_elem(&routing_subjects, &cookie);
     bpf_map_delete_elem(&routing_companions, &cookie);
     ss_mark_closed(sock);
@@ -519,7 +520,22 @@ static __always_inline void route_address_key(struct bpf_sock_addr *address, str
         }
     }
 }
+static __noinline int transport_address_guard4(struct bpf_sock_addr *address) {
+    __u32 peer[4] = {address->user_ip4, 0, 0, 0};
+    return transport_choice(bpf_get_socket_cookie(address), bpf_get_netns_cookie(address),
+                            4, address->protocol,
+                            __builtin_bswap16((__u16)address->user_port), (const void *)peer, 1);
+}
+static __noinline int transport_address_guard6(struct bpf_sock_addr *address) {
+    __u32 peer[4] = {address->user_ip6[0], address->user_ip6[1],
+                     address->user_ip6[2], address->user_ip6[3]};
+    return transport_choice(bpf_get_socket_cookie(address), bpf_get_netns_cookie(address),
+                            6, address->protocol,
+                            __builtin_bswap16((__u16)address->user_port), (const void *)peer, 1);
+}
 static __always_inline int route_address(struct bpf_sock_addr *address, int family, int restart) {
+    int transport = family == 2 ? transport_address_guard4(address) : transport_address_guard6(address);
+    if (transport >= 0) return transport == 1;
     struct mptcp_sock *owner = restart ? bpf_skc_to_mptcp_sock(address->sk) : 0;
     if (owner) {
         struct ss_state *parent = bpf_sk_storage_get(&socket_states, owner, 0, 0);
@@ -632,6 +648,12 @@ int BPF_PROG(route_before_send, struct socket *socket, struct msghdr___ar *messa
             __builtin_memcpy(bytes, &ipv4, 4);
             work->key.family = 4;
         }
+    }
+    int transport = transport_choice(work->key.cookie, transport_socket_netns(sock), work->key.family,
+                                     work->key.protocol, work->key.port, work->key.destination, 1);
+    if (transport >= 0) {
+        __sync_lock_test_and_set(&work->busy, 0);
+        return transport ? 0 : -13;
     }
     if (BPF_CORE_READ(sock, sk_protocol) == 262) {
         /* Логический MPTCP socket не является отправителем TCP-пакета. */

@@ -15,11 +15,19 @@ impl ControlStore for Store {
     }
 }
 struct Backend;
-impl RoutingBackend for Backend {
+impl<S: crate::control::ControlStore> RoutingBackend<S> for Backend {
+    fn installed_state(&self) -> crate::control::InstalledState {
+        crate::control::InstalledState::Active
+    }
     fn supported(&self) -> bool {
         true
     }
-    fn install(&mut self, _: &crate::control::ControlState, _: &ProfileCatalog) -> io::Result<()> {
+    fn install(
+        &mut self,
+        _store: &S,
+        _: &crate::control::ControlState,
+        _: &ProfileCatalog,
+    ) -> io::Result<()> {
         Ok(())
     }
     fn block(&mut self) -> io::Result<()> {

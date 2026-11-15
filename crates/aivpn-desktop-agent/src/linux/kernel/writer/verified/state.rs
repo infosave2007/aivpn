@@ -7,7 +7,7 @@ pub(super) const TRANSACTION_LIMIT: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Instance {
-    namespace: [u8; 16],
+    pub(super) namespace: [u8; 16],
     boot: [u8; 32],
     image: [u8; 32],
     inventory: [u8; 32],
@@ -20,7 +20,7 @@ impl Instance {
         Ok(Self {
             namespace: writer.slots.namespace(),
             boot: boot_digest()?,
-            image: Sha256::digest(writer.kernel.mode.image()).into(),
+            image: Sha256::digest(writer.kernel.mode().image()).into(),
             inventory: writer.kernel.identity_digest()?,
             path_map: ObjectInfo::read(writer.kernel.map(c"path_key")?)?.words[1],
             inode_map: ObjectInfo::read(writer.kernel.map(c"inode_tokens")?)?.words[1],
@@ -92,12 +92,14 @@ pub(super) struct Manifest {
     pub groups: Vec<Group>,
     pub transactions: Vec<Transaction>,
     pub history: Vec<History>,
+    pub publication: super::publication::Publication,
 }
 pub(in crate::linux::kernel::writer) struct Registry {
     store: StateDirectory,
     pub(super) state: Manifest,
-    poisoned: bool,
+    pub(super) poisoned: bool,
     recovered: bool,
+    pub(super) publication_checked: bool,
 }
 impl Registry {
     pub(super) fn memberships(&self, tx: &Transaction) -> Vec<VerifiedMembership> {
@@ -138,7 +140,7 @@ impl Registry {
             store,
             state: Manifest {
                 kind: "linux-verified-bindings".into(),
-                version: 2,
+                version: 3,
                 instance: instance.clone(),
                 next: 1,
                 serial: 0,
@@ -146,9 +148,11 @@ impl Registry {
                 groups: Vec::new(),
                 transactions: Vec::new(),
                 history: Vec::new(),
+                publication: super::publication::Publication::default(),
             },
             poisoned: false,
             recovered: false,
+            publication_checked: false,
         };
         match bytes {
             Some(bytes) => {
@@ -264,11 +268,18 @@ impl Registry {
         validate_header(state)?;
         validate_groups(&state.groups)?;
         validate_transactions(state)?;
-        validate_history(state)
+        validate_history(state)?;
+        state.publication.validate(state)
     }
     pub(super) fn recover(&mut self, writer: &mut KernelWriter) -> io::Result<BindingRecovery> {
         self.recovered = false;
         self.restore_current(writer)?;
+        if self.state.publication.unused() {
+            self.publication_checked = true;
+        }
+        if !self.publication_checked {
+            return Err(io::Error::other("Сначала восстановите durable публикацию"));
+        }
         self.check_inventory(writer)?;
         self.check_slots(writer)?;
         self.recover_transactions(writer)?;
@@ -407,6 +418,11 @@ impl Registry {
     ) -> io::Result<()> {
         self.available()?;
         self.require_issued(token)?;
+        if self.state.publication.references(token.number) {
+            return Err(io::Error::other(
+                "Подготовка удерживается опубликованным снимком",
+            ));
+        }
         if !self
             .state
             .transactions
@@ -470,8 +486,8 @@ fn valid_owner(owner: u64) -> io::Result<()> {
     }
     Ok(())
 }
-fn validate_header(state: &Manifest) -> io::Result<()> {
-    if state.kind != "linux-verified-bindings" || state.version != 2 || state.next == 0 {
+pub(super) fn validate_header(state: &Manifest) -> io::Result<()> {
+    if state.kind != "linux-verified-bindings" || state.version != 3 || state.next == 0 {
         return Err(invalid());
     }
     if state.groups.len() > GROUP_LIMIT
@@ -482,7 +498,7 @@ fn validate_header(state: &Manifest) -> io::Result<()> {
     }
     Ok(())
 }
-fn validate_transactions(state: &Manifest) -> io::Result<()> {
+pub(super) fn validate_transactions(state: &Manifest) -> io::Result<()> {
     let mut ids = BTreeSet::new();
     let mut edges = state.history.len();
     for tx in &state.transactions {
@@ -504,7 +520,7 @@ fn valid_transaction_id(tx: &Transaction, state: &Manifest) -> io::Result<()> {
     }
     Ok(())
 }
-fn validate_history(state: &Manifest) -> io::Result<()> {
+pub(super) fn validate_history(state: &Manifest) -> io::Result<()> {
     let mut history = BTreeSet::new();
     for edge in &state.history {
         if edge.accepted_serial == 0 || edge.accepted_serial > state.serial || edge.selector == 0 {
@@ -522,7 +538,7 @@ fn validate_history(state: &Manifest) -> io::Result<()> {
     }
     Ok(())
 }
-fn validate_groups(groups: &[Group]) -> io::Result<()> {
+pub(super) fn validate_groups(groups: &[Group]) -> io::Result<()> {
     let mut slots = BTreeSet::new();
     let mut cookies = BTreeSet::new();
     let mut links = BTreeSet::new();

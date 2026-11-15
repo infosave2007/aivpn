@@ -13,6 +13,7 @@
 #include "binding-snapshot.h"
 #endif
 #include "kernel-policy/evaluate.h"
+#include "transport-state.h"
 
 struct sk_buff___ct {
     unsigned long _nfct;
@@ -170,6 +171,20 @@ struct {
     __type(key, __u32);
     __type(value, __u32);
 } profile_zones SEC(".maps");
+/* Нулевой mask сохраняет прежний ABI fixtures; новый путь резервирует старшие 16 bits. */
+static __always_inline int profile_mark_matches(const struct profile *profile, __u32 mark) {
+    __u32 mask = profile->mark_mask ? profile->mark_mask : ~0U;
+    return (mark & mask) == profile->mark;
+}
+static __always_inline __u32 *owned_mark_profile(struct mark_key *key) {
+    __u32 *slot = bpf_map_lookup_elem(&mark_profiles, key);
+    if (slot) return slot;
+    struct mark_key masked = {.network_namespace = key->network_namespace, .mark = key->mark & 0xffff0000U};
+    slot = bpf_map_lookup_elem(&mark_profiles, &masked);
+    const struct profile *profile = slot ? bpf_map_lookup_elem(&profiles, slot) : 0;
+    return profile && profile->mark_mask == 0xffff0000U ? slot : 0;
+}
+
 extern int bpf_path_d_path(struct path *, char *, size_t) __ksym;
 extern struct task_struct *bpf_task_acquire(struct task_struct *) __ksym;
 extern void bpf_task_release(struct task_struct *) __ksym;
@@ -1054,7 +1069,7 @@ static __noinline int validate_output(struct __sk_buff *packet, __u64 action,
     if (action == 0) {
         struct mark_key key = {.network_namespace = bpf_get_netns_cookie(packet),
                                .mark = packet->mark};
-        if (bpf_map_lookup_elem(&mark_profiles, &key))
+        if (owned_mark_profile(&key))
             return 0;
 #ifdef AP_BINDING_SNAPSHOT
         (void)admission;
@@ -1068,7 +1083,7 @@ static __noinline int validate_output(struct __sk_buff *packet, __u64 action,
     __u32 slot = (__u32)(action - 2);
     struct profile *profile = bpf_map_lookup_elem(&profiles, &slot);
     if (!profile || bpf_get_netns_cookie(packet) != profile->network_namespace ||
-        packet->ifindex != profile->interface_index || packet->mark != profile->mark)
+        packet->ifindex != profile->interface_index || !profile_mark_matches(profile, packet->mark))
         return 0;
     __u8 first, source[16];
     if (bpf_skb_load_bytes_relative(packet, 0, &first, 1, BPF_HDR_START_NET))
@@ -1092,6 +1107,13 @@ static __noinline int validate_output(struct __sk_buff *packet, __u64 action,
 #else
     return observe_connection(packet, action, admission);
 #endif
+}
+
+static __noinline int transport_packet(struct __sk_buff *packet) {
+    struct flow_key key = {};
+    if (packet_key(packet, &key, 0, 0)) return -1;
+    return transport_choice(key.cookie, bpf_get_netns_cookie(packet), key.family,
+                            key.protocol, key.port, key.destination, 0);
 }
 #ifndef AP_BINDING_SNAPSHOT
 static __noinline int finish_output_admission(const struct admission_work *work, __u64 action,
@@ -1195,6 +1217,8 @@ static __noinline int reject_output_without_work(struct __sk_buff *packet) {
 #endif
 SEC("cgroup_skb/egress")
 int guard_output(struct __sk_buff *packet) {
+    int transport = transport_packet(packet);
+    if (transport >= 0) return transport == 1;
     struct admission_work *work = admission_begin();
     if (!work) {
 #ifdef AP_BINDING_SNAPSHOT
@@ -1244,6 +1268,9 @@ struct {
 static __always_inline __u64 early_packet_decision(struct __sk_buff *packet, struct early_work *work) {
     if (packet_key(packet, &work->key, 0, &work->tuple))
         return 0;
+    int transport = transport_choice(work->key.cookie, bpf_get_netns_cookie(packet), work->key.family,
+                                     work->key.protocol, work->key.port, work->key.destination, 0);
+    if (transport >= 0) return transport ? 0 : 1;
     struct bpf_sock *socket = packet->sk;
     struct sk_buff___ct *internal = bpf_cast_to_kern_ctx(packet);
     struct sock *kernel_socket = BPF_CORE_READ(internal, sk);
@@ -1291,7 +1318,7 @@ static __noinline __u64 early_packet_route(struct __sk_buff *packet) {
 }
 SEC("socket") int match_block(struct __sk_buff *packet) { return early_packet_route(packet) == 1; }
 SEC("socket") int match_vpn(struct __sk_buff *packet) { return early_packet_route(packet) >= 2; }
-const volatile __u32 selected_profile = 0;
+const volatile __u32 selected_profile SEC(".rodata.profile") = 0;
 SEC("socket") int match_profile(struct __sk_buff *packet) {
     return early_packet_route(packet) == (__u64)selected_profile + 2;
 }
@@ -1670,14 +1697,14 @@ static __noinline int reject_marked_output(struct bpf_nf_ctx *context, __u32 slo
 SEC("netfilter") int guard_marked_output(struct bpf_nf_ctx *context) {
     struct mark_key key = {.network_namespace = BPF_CORE_READ(context->state, net, net_cookie),
                            .mark = BPF_CORE_READ(context->skb, mark)};
-    __u32 *slot = bpf_map_lookup_elem(&mark_profiles, &key);
+    __u32 *slot = owned_mark_profile(&key);
     if (!slot)
         return 1;
     struct tcp_tuple packet = {0};
     int parsed = netfilter_tcp_tuple(context, &packet);
     struct profile *profile = bpf_map_lookup_elem(&profiles, slot);
     /* Незавершенный перевод служебной метки отклоняется до подтверждения conntrack. */
-    if (!profile || key.mark != profile->mark || !profile->device_identity ||
+    if (!profile || !profile_mark_matches(profile, key.mark) || !profile->device_identity ||
         profile->device_identity != device_identity(context->state->out) ||
         profile->interface_index != (__u32)BPF_CORE_READ(context->state, out, ifindex))
         return reject_marked_output(context, *slot, &packet);
@@ -1701,9 +1728,26 @@ SEC("netfilter") int guard_marked_output(struct bpf_nf_ctx *context) {
 #ifdef AP_BINDING_SNAPSHOT
 #include "snapshot-output.h"
 #endif
+static __noinline int transport_final_output(struct bpf_nf_ctx *context, const struct tcp_tuple *tuple) {
+    struct sock *transport_socket = BPF_CORE_READ((struct sk_buff___ct *)context->skb, sk);
+    if (transport_socket) {
+        __u64 cookie = BPF_CORE_READ(transport_socket, __sk_common.skc_cookie.counter);
+        int transport = transport_choice(cookie, tuple->netns, tuple->family, tuple->protocol,
+                                          tuple->destination_port, tuple->destination, 0);
+        if (transport >= 0) {
+            const struct transport_registration *registration = bpf_map_lookup_elem(&transport_sockets, &cookie);
+            struct mark_key mark = {.network_namespace = tuple->netns, .mark = BPF_CORE_READ(context->skb, mark)};
+            return transport && registration && registration->device == device_identity(context->state->out) &&
+                   !owned_mark_profile(&mark) && !owned_interface_profile(tuple->netns, context->state->out);
+        }
+    }
+    return -1;
+}
 SEC("netfilter") int guard_final_output(struct bpf_nf_ctx *context) {
     struct tcp_tuple tuple = {0};
     int parsed = netfilter_tcp_tuple(context, &tuple);
+    int transport = parsed >= 0 ? transport_final_output(context, &tuple) : -1;
+    if (transport >= 0) return transport;
 #ifdef AP_BINDING_SNAPSHOT
     if (parsed >= 0 && (tuple.protocol == 6 || tuple.protocol == 17)) {
         int allowed = snapshot_final_output(context, &tuple);
@@ -1728,7 +1772,7 @@ SEC("netfilter") int guard_final_output(struct bpf_nf_ctx *context) {
     struct profile *profile = bpf_map_lookup_elem(&profiles, &saved->decision.profile);
     if (!profile || profile->network_namespace != tuple.netns ||
         profile->interface_index != (__u32)BPF_CORE_READ(context->state, out, ifindex) ||
-        profile->mark != BPF_CORE_READ(context->skb, mark) || !profile->device_identity ||
+        !profile_mark_matches(profile, BPF_CORE_READ(context->skb, mark)) || !profile->device_identity ||
         profile->device_identity != device_identity(context->state->out))
         return 0;
     if (tuple.family == 4) {

@@ -63,12 +63,20 @@ struct Backend {
     platform: Platform,
 }
 
-impl RoutingBackend for Backend {
+impl<S: aivpn_desktop_agent::control::ControlStore> RoutingBackend<S> for Backend {
+    fn installed_state(&self) -> aivpn_desktop_agent::control::InstalledState {
+        aivpn_desktop_agent::control::InstalledState::Active
+    }
     fn supported(&self) -> bool {
         self.supported
     }
 
-    fn install(&mut self, desired: &ControlState, live: &ProfileCatalog) -> io::Result<()> {
+    fn install(
+        &mut self,
+        _store: &S,
+        desired: &ControlState,
+        live: &ProfileCatalog,
+    ) -> io::Result<()> {
         let profiles = live
             .runtime_profiles(&administrator_for(self.platform))
             .unwrap();
@@ -208,9 +216,10 @@ fn assignment_is_journaled_before_readiness_and_exact_retry_does_not_flap() {
         [
             "install_offline",
             "pending",
-            "install_ready",
+            "install_offline",
             "committed",
-            "clear"
+            "clear",
+            "install_ready"
         ]
     );
     let profile = service.state().profiles().session_profile(&lease).unwrap();

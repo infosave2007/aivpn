@@ -1,5 +1,7 @@
 mod runtime;
 mod snapshot;
+#[cfg(all(target_os = "linux", feature = "linux-kernel"))]
+pub(crate) use snapshot::DurableLinuxTarget;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/support/control_state.rs"]
@@ -19,14 +21,34 @@ pub trait ControlStore {
     fn clear_pending(&mut self) -> io::Result<()>;
 }
 
-pub trait RoutingBackend {
+/// Только успешная установка сообщает проверенный уровень защиты.
+#[derive(Clone, Copy)]
+pub enum InstalledState {
+    Guarded,
+    Active,
+}
+impl From<InstalledState> for BackendState {
+    fn from(value: InstalledState) -> Self {
+        match value {
+            InstalledState::Guarded => Self::Guarded,
+            InstalledState::Active => Self::Active,
+        }
+    }
+}
+
+pub trait RoutingBackend<S: ControlStore> {
     fn supported(&self) -> bool;
+    fn installed_state(&self) -> InstalledState;
 
     /// Повторное применение должно сохранять решения старых потоков. После запуска
     /// профили не готовы, пока служба заново не проверит их интерфейсы и защиту.
     /// В desired находятся будущие права и политики, в live_profiles - текущие сеансы.
-    fn install(&mut self, desired: &ControlState, live_profiles: &ProfileCatalog)
-        -> io::Result<()>;
+    fn install(
+        &mut self,
+        store: &S,
+        desired: &ControlState,
+        live_profiles: &ProfileCatalog,
+    ) -> io::Result<()>;
 
     /// Закрывает готовность всех защищенных путей, сохраняя независимые SYSTEM-потоки.
     fn block(&mut self) -> io::Result<()>;
@@ -214,7 +236,7 @@ pub struct Control<S, B> {
     backend_state: BackendState,
 }
 
-impl<S: ControlStore, B: RoutingBackend> Control<S, B> {
+impl<S: ControlStore, B: RoutingBackend<S>> Control<S, B> {
     pub fn open(
         platform: Platform,
         namespace: [u8; 16],
@@ -249,6 +271,10 @@ impl<S: ControlStore, B: RoutingBackend> Control<S, B> {
     pub fn backend_state(&self) -> BackendState {
         self.backend_state
     }
+    #[cfg(all(target_os = "linux", feature = "linux-kernel"))]
+    pub(crate) fn backend_and_state(&mut self) -> (&ControlState, &mut B) {
+        (&self.state, &mut self.backend)
+    }
 
     fn requires_protection(&self, pending: bool) -> bool {
         pending
@@ -260,7 +286,7 @@ impl<S: ControlStore, B: RoutingBackend> Control<S, B> {
     fn recover(&mut self, pending: bool) {
         let result = self
             .backend
-            .install(&self.state, &self.state.profiles)
+            .install(&self.store, &self.state, &self.state.profiles)
             .and_then(|()| {
                 if pending {
                     let bytes = self.state.encode()?;
@@ -270,7 +296,7 @@ impl<S: ControlStore, B: RoutingBackend> Control<S, B> {
                 Ok(())
             });
         if result.is_ok() {
-            self.backend_state = BackendState::Active;
+            self.backend_state = self.backend.installed_state().into();
         } else {
             self.fail_closed();
         }
@@ -320,7 +346,7 @@ impl<S: ControlStore, B: RoutingBackend> Control<S, B> {
             BackendState::Recovering | BackendState::ProtectionUnverified => {
                 Err(ErrorCode::RecoveryRequired)
             }
-            BackendState::Active => Ok(()),
+            BackendState::Guarded | BackendState::Active => Ok(()),
         }
     }
 
@@ -400,7 +426,7 @@ impl<S: ControlStore, B: RoutingBackend> Control<S, B> {
     fn install_staged(&mut self, candidate: &ControlState, bytes: &[u8]) -> Result<(), ErrorCode> {
         if self
             .backend
-            .install(candidate, &self.state.profiles)
+            .install(&self.store, candidate, &self.state.profiles)
             .is_err()
         {
             self.fail_closed();
@@ -415,6 +441,7 @@ impl<S: ControlStore, B: RoutingBackend> Control<S, B> {
             self.fail_closed();
             return Err(ErrorCode::Storage);
         }
+        self.backend_state = self.backend.installed_state().into();
         Ok(())
     }
 

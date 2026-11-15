@@ -22,11 +22,19 @@ struct ObservedBackend {
     authority: Authority,
 }
 
-impl RoutingBackend for ObservedBackend {
+impl<S: crate::control::ControlStore> RoutingBackend<S> for ObservedBackend {
+    fn installed_state(&self) -> crate::control::InstalledState {
+        crate::control::InstalledState::Active
+    }
     fn supported(&self) -> bool {
         true
     }
-    fn install(&mut self, _desired: &ControlState, profiles: &ProfileCatalog) -> io::Result<()> {
+    fn install(
+        &mut self,
+        _store: &S,
+        _desired: &ControlState,
+        profiles: &ProfileCatalog,
+    ) -> io::Result<()> {
         self.live.borrow_mut().push(
             profiles
                 .list(&self.authority)

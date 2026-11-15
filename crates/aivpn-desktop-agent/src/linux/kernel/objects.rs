@@ -22,7 +22,7 @@ pub(super) struct ObjectInfo {
 }
 
 impl ObjectInfo {
-    pub fn read(fd: &OwnedFd) -> io::Result<Self> {
+    pub fn read(fd: &impl AsRawFd) -> io::Result<Self> {
         let mut info = Self { words: [0; 128] };
         let mut size = std::mem::size_of::<Self>() as u32;
         result(unsafe {
@@ -44,7 +44,7 @@ impl ObjectInfo {
         ]
     }
 
-    fn fingerprint(&self, name: &CStr) -> io::Result<Vec<u32>> {
+    pub(super) fn fingerprint(&self, name: &CStr) -> io::Result<Vec<u32>> {
         let group = name
             .to_bytes()
             .split(|byte| *byte == b'/')

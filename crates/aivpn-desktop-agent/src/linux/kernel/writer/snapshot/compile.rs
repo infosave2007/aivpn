@@ -18,6 +18,12 @@ type Rules = BTreeMap<(u64, u32), Vec<usize>>;
 
 impl Bundle {
     pub fn compile(manifest: &SealedBindingManifest) -> io::Result<Self> {
+        Self::compile_epoch(manifest, manifest.transaction().get())
+    }
+    pub(in crate::linux::kernel::writer) fn compile_epoch(
+        manifest: &SealedBindingManifest,
+        epoch: u64,
+    ) -> io::Result<Self> {
         input_limits(manifest)?;
         let mut records = Records::new();
         let rules = policies(&mut records, manifest)?;
@@ -25,7 +31,7 @@ impl Bundle {
         let edges = memberships(&mut records, manifest, &rules, &groups)?;
         aliases(&mut records, manifest, &rules, &edges)?;
         let manifest_digest = manifest_digest(manifest)?;
-        metadata(&mut records, manifest, manifest_digest)?;
+        metadata(&mut records, manifest, manifest_digest, epoch)?;
         record_limits(&records)?;
         let bundle_digest = bundle_digest(&records);
         Ok(Self {
@@ -164,15 +170,15 @@ fn metadata(
     records: &mut Records,
     manifest: &SealedBindingManifest,
     digest: [u8; 32],
+    epoch: u64,
 ) -> io::Result<()> {
     let txn = manifest.transaction().get();
-    if txn == 0 || manifest.desired_serial() == 0 {
+    if txn == 0 || epoch == 0 || manifest.desired_serial() == 0 {
         return Err(invalid());
     }
     let mut meta = [0; 64];
     meta[..4].copy_from_slice(&1u32.to_ne_bytes());
-    // В S1a epoch равен номеру подготовки. Это не durable activation epoch.
-    for (offset, number) in [(8, txn), (16, manifest.desired_serial()), (24, txn)] {
+    for (offset, number) in [(8, epoch), (16, manifest.desired_serial()), (24, txn)] {
         meta[offset..offset + 8].copy_from_slice(&number.to_ne_bytes());
     }
     meta[32..].copy_from_slice(&manifest.desired_digest());

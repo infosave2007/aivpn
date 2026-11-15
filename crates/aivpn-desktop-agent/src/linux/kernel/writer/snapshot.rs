@@ -3,8 +3,8 @@ use super::{KernelWriter, LinuxBindingRequest, SealedBindingManifest, VerifiedBi
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 pub(super) mod compile;
-mod schema;
-mod storage;
+pub(in crate::linux::kernel::writer) mod schema;
+pub(in crate::linux::kernel::writer) mod storage;
 
 /// Полностью прочитанный и frozen bundle. FD не подтверждает видимость в root.
 /// Удержание bindings и retentions до снятия всех readers остается обязанностью владельца.
@@ -57,7 +57,7 @@ impl KernelWriter {
         set: &VerifiedBindingSet,
     ) -> io::Result<SealedBindingManifest> {
         self.check_owner()?;
-        if self.kernel.mode != super::super::BindingMode::Snapshot {
+        if self.kernel.mode() != super::super::BindingMode::Snapshot {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let sealed = self.seal_for_publication(set, request.desired_digest())?;
@@ -70,4 +70,22 @@ fn invalid() -> io::Error {
         io::ErrorKind::InvalidData,
         "Некорректный снимок привязок Linux",
     )
+}
+
+pub(in crate::linux::kernel) fn verify_active_root(root: &OwnedFd) -> io::Result<()> {
+    let fd = storage::active(root)?;
+    let records = storage::read_records(&fd)?;
+    let meta = records
+        .get(&schema::key(schema::META, 0, [0; 3]))
+        .ok_or_else(invalid)?;
+    let identity = records
+        .get(&schema::key(schema::IDENTITY, 0, [0; 3]))
+        .ok_or_else(invalid)?;
+    if u32::from_ne_bytes(meta[..4].try_into().unwrap()) != 1
+        || u64::from_ne_bytes(meta[8..16].try_into().unwrap()) == 0
+        || identity[..32] == [0; 32]
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }

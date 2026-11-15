@@ -19,6 +19,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 mod cookie;
+mod publication;
 mod stage;
 mod state;
 pub(super) use state::Registry;

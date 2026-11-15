@@ -279,7 +279,7 @@ impl Drop for Link {
     }
 }
 
-fn system_cgroup() -> io::Result<File> {
+pub(super) fn system_cgroup() -> io::Result<File> {
     require_system_namespaces()?;
     let directory = OpenOptions::new()
         .read(true)

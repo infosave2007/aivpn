@@ -22,11 +22,14 @@ use std::{
 };
 use windows_sys::Win32::{Foundation::*, Security::*, Storage::FileSystem::*};
 struct Backend(bool);
-impl RoutingBackend for Backend {
+impl<S: aivpn_desktop_agent::control::ControlStore> RoutingBackend<S> for Backend {
+    fn installed_state(&self) -> aivpn_desktop_agent::control::InstalledState {
+        aivpn_desktop_agent::control::InstalledState::Active
+    }
     fn supported(&self) -> bool {
         self.0
     }
-    fn install(&mut self, _: &ControlState, _: &ProfileCatalog) -> io::Result<()> {
+    fn install(&mut self, _store: &S, _: &ControlState, _: &ProfileCatalog) -> io::Result<()> {
         fixture::no_thread_token();
         Ok(())
     }

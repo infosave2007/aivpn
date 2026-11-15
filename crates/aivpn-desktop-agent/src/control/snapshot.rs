@@ -156,3 +156,59 @@ fn invalid(_error: impl std::fmt::Display) -> io::Error {
         "Повреждено состояние службы маршрутизации",
     )
 }
+
+/// Доступна только внутри службы и заимствует конкретную блокировку Control.
+#[cfg(all(target_os = "linux", feature = "linux-kernel"))]
+pub(crate) struct DurableLinuxTarget<'a> {
+    store: &'a crate::state::StateDirectory,
+    state: &'a ControlState,
+    file: StateFile,
+    bytes: Vec<u8>,
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-kernel"))]
+impl ControlState {
+    pub(crate) fn durable_linux_target<'a>(
+        &'a self,
+        store: &'a crate::state::StateDirectory,
+    ) -> io::Result<DurableLinuxTarget<'a>> {
+        if self.platform != Platform::Linux || self.serial == 0 {
+            return Err(invalid("durable target"));
+        }
+        let (loaded, pending) = load(Platform::Linux, self.profiles.namespace(), store)?;
+        if loaded.profiles.namespace() != self.profiles.namespace()
+            || loaded.encode()? != self.encode()?
+        {
+            return Err(invalid("durable target mismatch"));
+        }
+        let file = if pending {
+            StateFile::Pending
+        } else {
+            StateFile::Committed
+        };
+        let bytes = store.load(file)?.ok_or_else(|| invalid("missing target"))?;
+        store.confirm_loaded(file, &bytes)?;
+        Ok(DurableLinuxTarget {
+            store,
+            state: self,
+            file,
+            bytes,
+        })
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-kernel"))]
+impl DurableLinuxTarget<'_> {
+    pub(crate) fn state(&self) -> &ControlState {
+        self.state
+    }
+
+    pub(crate) fn confirm(&self) -> io::Result<()> {
+        self.store.confirm_loaded(self.file, &self.bytes)?;
+        let (loaded, _) = load(Platform::Linux, self.state.profiles.namespace(), self.store)?;
+        if loaded.encode()? != self.state.encode()? {
+            return Err(invalid("changed target"));
+        }
+        Ok(())
+    }
+}

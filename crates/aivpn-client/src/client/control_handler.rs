@@ -495,16 +495,6 @@ impl super::AivpnClient {
                     return Ok(());
                 }
 
-                if let Some(network_config) = network_config {
-                    if let Some(ka) = network_config.keepalive_secs.filter(|&s| s > 0) {
-                        // NAT-safe cap (A4, Satellite exempt) + propagation to
-                        // the already-running upload task via the shared atomic
-                        // (previously the override never reached it).
-                        self.set_keepalive_interval(Duration::from_secs(ka as u64));
-                    }
-                    self.apply_server_network_override(network_config).await?;
-                }
-
                 // The server resends ServerHello whenever it sees a
                 // non-ratcheted Keepalive while it still believes the client
                 // hasn't switched (its own reliability measure for a lost
@@ -591,6 +581,16 @@ impl super::AivpnClient {
                     // still decodes them.
                     #[cfg(target_os = "linux")]
                     self.kernel_install_session();
+                }
+
+                if let Some(network_config) = network_config {
+                    if let Some(ka) = network_config.keepalive_secs.filter(|&s| s > 0) {
+                        // NAT-safe cap (A4, Satellite exempt) + propagation to
+                        // the already-running upload task via the shared atomic
+                        // (previously the override never reached it).
+                        self.set_keepalive_interval(Duration::from_secs(ka as u64));
+                    }
+                    self.apply_server_network_override(network_config).await?;
                 }
 
                 // Initial-пакеты не меняют состояние сервера. Возможности

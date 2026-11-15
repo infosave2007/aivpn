@@ -1,6 +1,17 @@
 #pragma once
+static __noinline int transport_input(struct __sk_buff *packet) {
+    struct flow_key key = {};
+    if (packet_key(packet, &key, 1, 0)) return -1;
+    int choice = transport_choice(key.cookie, bpf_get_netns_cookie(packet), key.family,
+                                   key.protocol, key.port, key.destination, 0);
+    if (choice < 0) return choice;
+    const struct transport_registration *registration = bpf_map_lookup_elem(&transport_sockets, &key.cookie);
+    return choice && registration && registration->device == device_identity(packet_device(packet));
+}
 SEC("cgroup_skb/ingress")
 int record_incoming_datagram(struct __sk_buff *packet) {
+    int transport = transport_input(packet);
+    if (transport >= 0) return transport;
     const struct net_device *device = packet_device(packet);
     __u32 slot = owned_interface_profile(bpf_get_netns_cookie(packet), device);
     struct flow_key key = {};

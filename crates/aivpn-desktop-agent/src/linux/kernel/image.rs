@@ -58,6 +58,8 @@ unsafe extern "C" {
     fn bpf_program__name(program: *const BpfProgram) -> *const c_char;
     fn bpf_program__fd(program: *const BpfProgram) -> c_int;
     fn bpf_program__type(program: *const BpfProgram) -> c_uint;
+    fn bpf_map__reuse_fd(map: *mut BpfMap, fd: c_int) -> c_int;
+    fn bpf_map__set_initial_value(map: *mut BpfMap, data: *const c_void, size: usize) -> c_int;
 }
 
 /// Незагруженный встроенный образ. Объектом владеет один писатель.
@@ -156,6 +158,8 @@ const SCHEMA: &[MapSchema] = &[
 
 // Полный creator состоит из двух согласованных частей, каждая помещается в local storage.
 const CAPTURE_SCHEMA: &[(&CStr, [u32; 5])] = &[
+    (c"transport_sockets", [1, 8, 72, 256, 0]),
+    (c"transport_leases", [1, 4, 16, 256, 0]),
     (c"processes", [29, 4, 5952, 0, 1]),
     (c"process_companions", [29, 4, 5136, 0, 1]),
     (c"socket_states", [24, 4, 5968, 0, 513]),
@@ -176,6 +180,47 @@ const ADMISSION_SCHEMA: &[(&CStr, [u32; 5])] = &[
 ];
 
 impl KernelImage {
+    pub(super) fn load_profile_match(
+        self,
+        slot: u32,
+        mut map_fd: impl FnMut(&CStr) -> io::Result<c_int>,
+    ) -> io::Result<LoadedKernel> {
+        if slot == 0 {
+            return Err(invalid_schema());
+        }
+        let mut program = std::ptr::null_mut();
+        loop {
+            program = unsafe { bpf_object__next_program(self.object.as_ptr(), program) };
+            if program.is_null() {
+                break;
+            }
+            let name = unsafe { CStr::from_ptr(bpf_program__name(program)) };
+            result(unsafe { bpf_program__set_autoload(program, name == c"match_profile") })?;
+        }
+        let mut map = std::ptr::null_mut();
+        loop {
+            map = unsafe { bpf_object__next_map(self.object.as_ptr(), map) };
+            if map.is_null() {
+                break;
+            }
+            let name = unsafe { CStr::from_ptr(bpf_map__name(map)) };
+            if unsafe { bpf_map__is_internal(map) } {
+                if name.to_bytes().ends_with(b".rodata.profile") {
+                    if unsafe { bpf_map__value_size(map) } != 4 {
+                        return Err(invalid_schema());
+                    }
+                    result(unsafe {
+                        bpf_map__set_initial_value(map, (&slot as *const u32).cast(), 4)
+                    })?;
+                }
+            } else {
+                result(unsafe { bpf_map__reuse_fd(map, map_fd(name)?) })?;
+            }
+        }
+        result(unsafe { bpf_object__load(self.object.as_ptr()) })?;
+        // Core maps уже инициализированы. Повторная запись path_key недопустима.
+        Ok(LoadedKernel { image: self })
+    }
     pub(super) fn expected_inventory(&self) -> io::Result<ExpectedInventory> {
         Ok(ExpectedInventory {
             maps: self.expected_maps()?,
@@ -358,6 +403,15 @@ impl Drop for KernelImage {
 }
 
 impl LoadedKernel {
+    pub(super) fn duplicate_program(&self, name: &CStr) -> io::Result<std::os::fd::OwnedFd> {
+        use std::os::fd::BorrowedFd;
+        let program = self.program(name)?;
+        let fd = unsafe { bpf_program__fd(program.as_ptr()) };
+        if fd < 0 {
+            return Err(invalid_schema());
+        }
+        unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()
+    }
     pub(super) fn uses_snapshot(&self) -> bool {
         self.image.snapshot
     }

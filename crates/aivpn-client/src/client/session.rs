@@ -470,7 +470,7 @@ impl super::AivpnClient {
     /// Run the client main loop
     pub async fn run(&mut self, shutdown: Arc<AtomicBool>) -> Result<()> {
         let _dns_session = self.dns_proxy_gate.as_ref().map(|gate| gate.session());
-        let admin_binding = if self.config.control_only {
+        let admin_binding = if self.config.control_only || self.tunnel.is_managed() {
             None
         } else {
             let binding = crate::record_cmd::bind_admin(self.admin_listen).await.map_err(|e| {
@@ -656,7 +656,7 @@ impl super::AivpnClient {
         // like the live-updated `ip:` field above.
         let stats_bootstrap_fallback = self.config.is_bootstrap_fallback;
         let stats_paths = crate::record_cmd::local_status_paths(self.admin_listen, "traffic.stats");
-        let stats_task = if self.config.control_only {
+        let stats_task = if self.config.control_only || self.tunnel.is_managed() {
             // Headless control-only mode: no stats file — there is no GUI or
             // CLI observing this in-process pool-peer dialer.
             tokio::spawn(std::future::pending::<()>())

@@ -254,3 +254,35 @@ fn require_names(directory: &File, expected: &BTreeSet<Vec<u8>>) -> io::Result<(
     }
     Ok(())
 }
+
+pub(super) fn require_claim_names<'a>(
+    directory: &File,
+    claims: impl Iterator<Item = &'a String>,
+) -> io::Result<()> {
+    let mut groups: BTreeMap<&str, BTreeSet<Vec<u8>>> = ["maps", "programs", "links"]
+        .into_iter()
+        .map(|group| (group, BTreeSet::new()))
+        .collect();
+    let mut root = names(["maps", "programs", "links"]);
+    for name in claims {
+        if let Some((group, entry)) = name.split_once('/') {
+            if entry.contains('/') {
+                return Err(invalid_object());
+            }
+            groups
+                .get_mut(group)
+                .ok_or_else(invalid_object)?
+                .insert(entry.as_bytes().to_vec());
+        } else {
+            root.insert(name.as_bytes().to_vec());
+        }
+    }
+    require_names(directory, &root)?;
+    for (group, expected) in groups {
+        require_names(
+            &open_directory_at(directory, &CString::new(group).unwrap())?,
+            &expected,
+        )?;
+    }
+    Ok(())
+}

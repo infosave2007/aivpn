@@ -119,12 +119,16 @@ class Capture:
 
     @staticmethod
     def decode(data, meta):
-        if len(data) < 54:
+        if len(data) < 14:
             return None
         if data[12:14] == b'\x08\x00':
+            if len(data) < 34 or data[14] >> 4 != 4 or data[14] & 15 < 5:
+                return None
             family, protocol, start = socket.AF_INET, data[23], 14 + (data[14] & 15) * 4
             source, destination = data[26:30], data[30:34]
         elif data[12:14] == b'\x86\xdd':
+            if len(data) < 54 or data[14] >> 4 != 6:
+                return None
             family, protocol, start = socket.AF_INET6, data[20], 54
             source, destination = data[22:38], data[38:54]
         else:
@@ -136,7 +140,7 @@ class Capture:
                 start=next_start
             if protocol==58 and len(data)>=start+8:
                 return {'interface':meta[0],'packet_type':meta[2],'source':socket.inet_ntop(family,source),'destination':socket.inet_ntop(family,destination),'source_port':0,'destination_port':0,'protocol':58,'tcp_flags':None,'icmp_type':data[start],'bytes':len(data)}
-        if protocol not in [6, 17] or len(data) < start + 8:
+        if protocol not in [6, 17] or len(data) < start + (20 if protocol == 6 else 8):
             return None
         sport, dport = struct.unpack_from('!HH', data, start)
         if 9999 not in [sport, dport]:

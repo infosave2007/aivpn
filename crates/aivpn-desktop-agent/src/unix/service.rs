@@ -85,7 +85,7 @@ impl ControlServer {
         ))
     }
 
-    pub fn run<S: ControlStore, B: RoutingBackend>(
+    pub fn run<S: ControlStore, B: RoutingBackend<S>>(
         self,
         control: &mut Control<S, B>,
     ) -> io::Result<()> {
@@ -288,7 +288,7 @@ fn reply_buffer(stream: &UnixStream) -> io::Result<()> {
     }
 }
 
-fn write_state<S: ControlStore, B: RoutingBackend>(
+fn write_state<S: ControlStore, B: RoutingBackend<S>>(
     control: &mut Control<S, B>,
     receiver: &Receiver<Pending>,
     stop: &ControlStop,

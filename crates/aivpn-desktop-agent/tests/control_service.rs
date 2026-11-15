@@ -231,11 +231,19 @@ fn repeated_requests_release_admission_slots_and_malformed_input_does_not_mutate
 }
 
 struct Panicking(u32);
-impl RoutingBackend for Panicking {
+impl<S: aivpn_desktop_agent::control::ControlStore> RoutingBackend<S> for Panicking {
+    fn installed_state(&self) -> aivpn_desktop_agent::control::InstalledState {
+        aivpn_desktop_agent::control::InstalledState::Active
+    }
     fn supported(&self) -> bool {
         true
     }
-    fn install(&mut self, _state: &ControlState, _profiles: &ProfileCatalog) -> io::Result<()> {
+    fn install(
+        &mut self,
+        _store: &S,
+        _state: &ControlState,
+        _profiles: &ProfileCatalog,
+    ) -> io::Result<()> {
         self.0 += 1;
         if self.0 == 2 {
             panic!("test backend failure");

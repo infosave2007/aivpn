@@ -482,12 +482,16 @@ struct Backend {
     supported: bool,
 }
 
-impl RoutingBackend for Backend {
+impl<S: aivpn_desktop_agent::control::ControlStore> RoutingBackend<S> for Backend {
+    fn installed_state(&self) -> aivpn_desktop_agent::control::InstalledState {
+        aivpn_desktop_agent::control::InstalledState::Active
+    }
     fn supported(&self) -> bool {
         self.supported
     }
     fn install(
         &mut self,
+        _store: &S,
         desired: &ControlState,
         _live_profiles: &ProfileCatalog,
     ) -> io::Result<()> {

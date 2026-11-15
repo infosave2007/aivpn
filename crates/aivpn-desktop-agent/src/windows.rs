@@ -34,7 +34,7 @@ pub struct ControlServer<S, B> {
     admin: Handle,
     control: Control<S, B>,
 }
-impl<B: RoutingBackend> ControlServer<StateDirectory, B> {
+impl<B: RoutingBackend<StateDirectory>> ControlServer<StateDirectory, B> {
     pub fn open(name: &str, directory: &Path, namespace: [u8; 16], backend: B) -> io::Result<Self> {
         Self::bind(name, || {
             Control::open(
@@ -46,7 +46,7 @@ impl<B: RoutingBackend> ControlServer<StateDirectory, B> {
         })
     }
 }
-impl<S: ControlStore, B: RoutingBackend> ControlServer<S, B> {
+impl<S: ControlStore, B: RoutingBackend<S>> ControlServer<S, B> {
     /// Фабрика исполняется только в проверенном контексте службы, после захвата обоих имен.
     pub fn bind(
         name: &str,
@@ -77,7 +77,7 @@ impl<S: ControlStore, B: RoutingBackend> ControlServer<S, B> {
     }
 }
 
-fn serve<S: ControlStore, B: RoutingBackend>(
+fn serve<S: ControlStore, B: RoutingBackend<S>>(
     ordinary: &Handle,
     admin: &Handle,
     control: &mut Control<S, B>,
@@ -123,7 +123,7 @@ fn select_endpoint(public: bool, admin: bool, previous_admin: bool) -> Option<bo
     }
 }
 
-fn exchange<'a, S: ControlStore, B: RoutingBackend>(
+fn exchange<'a, S: ControlStore, B: RoutingBackend<S>>(
     pipe: &'a Handle,
     accepted: Operation<'a>,
     control: &mut Control<S, B>,
@@ -136,7 +136,7 @@ fn exchange<'a, S: ControlStore, B: RoutingBackend>(
     accept(pipe)
 }
 
-fn request_response<S: ControlStore, B: RoutingBackend>(
+fn request_response<S: ControlStore, B: RoutingBackend<S>>(
     pipe: &Handle,
     control: &mut Control<S, B>,
     stop: &AtomicBool,

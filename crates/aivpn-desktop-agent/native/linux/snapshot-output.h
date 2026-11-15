@@ -48,11 +48,11 @@ static __always_inline int snapshot_output_path(struct bpf_nf_ctx *context,
     struct mark_key mark = {.network_namespace = tuple->netns,
                             .mark = BPF_CORE_READ(context->skb, mark)};
     if (!action)
-        return !bpf_map_lookup_elem(&mark_profiles, &mark) && snapshot_system_source(context, tuple, record);
+        return !owned_mark_profile(&mark) && snapshot_system_source(context, tuple, record);
     if (action < 2)
         return 0;
     struct profile *profile = bpf_map_lookup_elem(&profiles, &route->decision.profile);
-    if (!profile || profile->network_namespace != tuple->netns || profile->mark != mark.mark ||
+    if (!profile || profile->network_namespace != tuple->netns || !profile_mark_matches(profile, mark.mark) ||
         profile->interface_index != (__u32)BPF_CORE_READ(context->state, out, ifindex) ||
         !profile->device_identity || profile->device_identity != device_identity(context->state->out))
         return 0;
@@ -240,6 +240,8 @@ int BPF_PROG(prepare_packet_dispatch, struct sk_buff *packet, const struct nf_ho
     work->key.protocol = work->tuple.protocol;
     work->key.port = work->tuple.destination_port;
     __builtin_memcpy(work->key.destination, work->tuple.destination, 16);
+    if (transport_choice(work->key.cookie, work->tuple.netns, work->key.family,
+                         work->key.protocol, work->key.port, work->key.destination, 0) >= 0) goto done;
     if (saved && (saved->cookie != work->key.cookie ||
         (saved->kind != SS_CLASSIFIED && saved->kind != SS_PRESERVED && saved->kind != SS_EMPTY))) goto done;
     int found = ar_read(&work->key, &work->cached);

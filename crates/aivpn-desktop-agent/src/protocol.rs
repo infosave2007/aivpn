@@ -57,6 +57,7 @@ pub enum BackendState {
     Unavailable,
     Recovering,
     ProtectionUnverified,
+    Guarded,
     Active,
 }
 

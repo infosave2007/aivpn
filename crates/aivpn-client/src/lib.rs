@@ -27,7 +27,10 @@ pub mod kill_switch;
 pub mod mask_catalog;
 pub mod mask_feedback_log;
 pub mod net_change;
+mod packet_endpoint;
 pub mod proxy;
+#[cfg(target_os = "linux")]
+pub use packet_endpoint::managed::{ConfirmedAssignment, ManagedEndpoint};
 pub mod record_cmd;
 pub mod run;
 pub mod secure_write;
@@ -55,3 +58,5 @@ pub use tunnel::Tunnel;
 
 #[cfg(target_os = "linux")]
 mod transport_routes;
+
+pub mod reconnect;

@@ -25,7 +25,6 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info, warn};
@@ -48,6 +47,7 @@ use aivpn_common::upload_pipeline::{self, PacketEncryptor, UploadConfig};
 
 use crate::bootstrap_cache;
 use crate::mask_feedback_log::{MaskFeedbackLog, RegionalHintsStore};
+use crate::packet_endpoint::PacketEndpoint;
 use crate::tunnel::{Tunnel, TunnelConfig};
 #[cfg(target_os = "linux")]
 use aivpn_common::kernel_accel::{
@@ -355,7 +355,7 @@ struct UploadCryptoState {
 pub struct AivpnClient {
     config: ClientConfig,
     state: ClientState,
-    tunnel: Tunnel,
+    tunnel: PacketEndpoint,
     /// The session's datagram carrier. Today always a `UdpTransport` wrapping
     /// the connected `UdpSocket` created in `connect()`; behind the trait so a
     /// non-UDP transport can be swapped in without touching the protocol.
@@ -633,8 +633,37 @@ impl AivpnClient {
 
     /// Create new client
     pub fn new(config: ClientConfig) -> Result<Self> {
+        let tunnel = PacketEndpoint::Legacy(Tunnel::new(config.tun_config.clone()));
+        Self::with_endpoint(config, tunnel)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn new_managed(
+        config: ClientConfig,
+        endpoint: crate::ManagedEndpoint,
+        guard: aivpn_common::transport::SharedGuard,
+    ) -> Result<Self> {
+        if config.proxy_listen.is_some()
+            || config.control_only
+            || config.transport.is_some()
+            || config.tun_config.full_tunnel
+            || config.tun_config.kill_switch
+            || !config.tun_config.include_routes.is_empty()
+            || !config.tun_config.exclude_routes.is_empty()
+            || config.server_addr.parse::<SocketAddr>().is_err()
+            || config.server_signing_key.is_none()
+        {
+            return Err(Error::InvalidPacket(
+                "Некорректный профиль управляемого работника",
+            ));
+        }
+        let mut client = Self::with_endpoint(config, PacketEndpoint::Managed(endpoint))?;
+        client.socket_guard = guard;
+        Ok(client)
+    }
+
+    fn with_endpoint(config: ClientConfig, tunnel: PacketEndpoint) -> Result<Self> {
         let keypair = KeyPair::generate();
-        let tunnel = Tunnel::new(config.tun_config.clone());
         let recv_mdh_len = packet_mdh_len_for_mask(&config.initial_mask);
         let bytes_sent = Arc::new(AtomicU64::new(0));
         let bytes_received = Arc::new(AtomicU64::new(0));
@@ -860,8 +889,10 @@ impl AivpnClient {
         // server cannot stall the reconnect loop indefinitely.
         if let Some(cfg) = self.config.transport.clone() {
             if self.config.proxy_listen.is_none() && !self.config.control_only {
-                self.tunnel.create().await?;
-                self.tunnel.set_transport_guard(self.socket_guard.clone())?;
+                if let Some(tunnel) = self.tunnel.legacy_mut() {
+                    tunnel.create().await?;
+                    tunnel.set_transport_guard(self.socket_guard.clone())?;
+                }
             }
             let (host, port) = self
                 .config
@@ -893,18 +924,22 @@ impl AivpnClient {
         let port = port
             .parse()
             .map_err(|_| Error::InvalidPacket("Некорректный порт сервера"))?;
-        let addresses = tokio::time::timeout(
-            Duration::from_secs(10),
-            self.socket_guard
-                .resolve(host.trim_matches(['[', ']']), port),
-        )
-        .await
-        .map_err(|_| {
-            Error::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("DNS lookup timed out for {}", self.config.server_addr),
-            ))
-        })??;
+        let addresses = if let Ok(numeric) = self.config.server_addr.parse::<SocketAddr>() {
+            vec![numeric]
+        } else {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                self.socket_guard
+                    .resolve(host.trim_matches(['[', ']']), port),
+            )
+            .await
+            .map_err(|_| {
+                Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("DNS lookup timed out for {}", self.config.server_addr),
+                ))
+            })??
+        };
         let server_addr = aivpn_common::dns_candidates::select(&self.config.server_addr, addresses)
             .ok_or_else(|| {
                 Error::Io(std::io::Error::new(
@@ -923,7 +958,9 @@ impl AivpnClient {
         // DNS и выбор исходного адреса UDP предшествуют маршрутам TUN:
         // подсеть VPN может совпадать с адресом физического DNS или сервера.
         if self.config.proxy_listen.is_none() && !self.config.control_only {
-            self.tunnel.create().await?;
+            if let Some(tunnel) = self.tunnel.legacy_mut() {
+                tunnel.create().await?;
+            }
         }
         self.finish_connect(server_addr).await
     }
@@ -956,7 +993,29 @@ impl AivpnClient {
             socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
                 .map_err(Error::Io)?;
 
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = socket2_sock.as_raw_fd();
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return Err(Error::Io(std::io::Error::last_os_error()));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         socket2_sock.set_nonblocking(true).map_err(Error::Io)?;
+        self.socket_guard.allow_peer(server_addr)?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            self.socket_guard.protect(socket2_sock.as_raw_fd())?;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            self.socket_guard.protect(socket2_sock.as_raw_socket())?;
+        }
         let _ = socket2_sock.set_recv_buffer_size(4 * 1024 * 1024);
         let _ = socket2_sock.set_send_buffer_size(4 * 1024 * 1024);
 
@@ -1089,7 +1148,8 @@ impl AivpnClient {
             self.kernel_epoch_key = [0u8; 32];
             self.kernel_installed_tag_offset = u16::MAX;
             self.kernel_installed_mdh_len = 0;
-            if self.config.proxy_listen.is_some()
+            if self.tunnel.is_managed()
+                || self.config.proxy_listen.is_some()
                 || self.config.control_only
                 || self
                     .transport
@@ -1115,21 +1175,25 @@ impl AivpnClient {
             debug_assert!(self.xdp_iface.is_none());
         }
 
-        if self.config.proxy_listen.is_none() && !self.config.control_only {
+        if let Some(tunnel) = self
+            .tunnel
+            .legacy_mut()
+            .filter(|_| self.config.proxy_listen.is_none() && !self.config.control_only)
+        {
             if self.config.transport.is_none() {
-                self.tunnel.set_server_ip(server_addr.ip().to_string());
+                tunnel.set_server_ip(server_addr.ip().to_string());
             }
             // Enable full tunnel only after the server UDP path is established.
             if self.config.tun_config.full_tunnel {
-                self.tunnel.enable_full_tunnel()?;
+                tunnel.enable_full_tunnel()?;
             }
             if !self.config.tun_config.include_routes.is_empty()
                 || !self.config.tun_config.exclude_routes.is_empty()
             {
-                self.tunnel.apply_split_routes()?;
+                tunnel.apply_split_routes()?;
             }
             if self.config.tun_config.kill_switch {
-                self.tunnel.activate_kill_switch()?;
+                tunnel.activate_kill_switch()?;
             }
         }
 
@@ -1178,6 +1242,7 @@ impl AivpnClient {
         // the ServerHello handler, which is real proof of server contact, so §2
         // failure attribution correctly records blocked masks.
         info!("Connected to server at {}", self.config.server_addr);
+        info!("Маска сеанса: {}", self.config.initial_mask.mask_id);
         info!("TUN device: {}", self.tunnel.name());
 
         Ok(())
@@ -1219,7 +1284,7 @@ impl AivpnClient {
         network_config: ClientNetworkConfig,
     ) -> Result<()> {
         let current_config = self.config.tun_config.client_network_config()?;
-        if current_config == network_config {
+        if current_config == network_config && !self.tunnel.is_managed() {
             return Ok(());
         }
 
@@ -1308,7 +1373,9 @@ impl AivpnClient {
                 Err(_) => warn!("Transport close timed out"),
             }
         }
-        let _ = self.tunnel.set_transport_mark(None);
+        if let Some(tunnel) = self.tunnel.legacy_mut() {
+            let _ = tunnel.set_transport_mark(None);
+        }
 
         // Detach XDP filter (Linux only, best-effort)
         #[cfg(target_os = "linux")]
@@ -1706,11 +1773,13 @@ impl AivpnClient {
 
     /// Deactivate the kill-switch on intentional exit. Do NOT call during reconnects.
     pub fn deactivate_kill_switch(&mut self) {
-        self.tunnel.deactivate_kill_switch();
+        if let Some(tunnel) = self.tunnel.legacy_mut() {
+            tunnel.deactivate_kill_switch();
+        }
     }
 
     pub fn take_kill_switch(&mut self) -> Option<crate::kill_switch::KillSwitch> {
-        self.tunnel.take_kill_switch()
+        self.tunnel.legacy_mut().and_then(Tunnel::take_kill_switch)
     }
 
     pub fn set_dns_proxy_gate(&mut self, gate: crate::dns_proxy::DnsProxyGate) {
