@@ -89,7 +89,7 @@ struct flow_key {
 
 struct cached_route {
     struct ap_decision decision;
-    AP_U64 network_generation, system_device;
+    AP_U64 network_generation, system_device, binding_epoch;
 };
 struct tcp_tuple {
     AP_U64 netns;
@@ -99,7 +99,7 @@ struct tcp_tuple {
 struct tcp_tuple_route {
     AP_U32 lock, retired;
     struct cached_route route;
-    AP_U64 cookie, expires, epoch;
+    AP_U64 cookie, expires, epoch, id;
 #ifdef __BPF__
     struct ss_lifetime __kptr *lifetime;
 #else
@@ -125,4 +125,11 @@ struct route_cache_value {
     AP_U32 lock, retired;
     struct cached_route route;
     AP_U64 cookie, epoch, id, lifetime, admission, sequence;
+#ifdef AP_BINDING_SNAPSHOT
+    AP_U64 node, logical_node, logical_lifetime;
+#else
+    AP_U64 table, node, logical_table, logical_node, logical_lifetime;
+#endif
+    struct flow_key logical_key;
+    AP_U32 kind, reserved;
 };

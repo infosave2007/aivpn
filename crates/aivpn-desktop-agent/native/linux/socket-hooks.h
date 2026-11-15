@@ -2,6 +2,10 @@
 struct request_sock {
     struct sock_common __req_common;
 } __attribute__((preserve_access_index));
+struct sk_buff;
+#ifdef AP_BINDING_SNAPSHOT
+static __noinline int request_interface_allowed(struct sk_buff *packet, struct sock *socket);
+#endif
 static __noinline void route_accept(struct sock *sock, const struct request_sock *request);
 
 struct ar_work {
@@ -9,6 +13,8 @@ struct ar_work {
     struct flow_key key, owner_key;
     struct ss_request request;
     struct ar_record resolved;
+    struct ar_record logical;
+    __u64 logical_cookie;
     struct tcp_tuple tuple;
     struct ar_resolution_work resolution;
     struct cc_snapshot cached;
@@ -75,16 +81,26 @@ static __always_inline struct ar_work *route_begin(struct ss_state *state, void 
     }
     work->resolution.incoming = 0;
     work->resolution.retry_rejected = 0;
+    work->resolution.proposal_ready = 0;
+    work->resolution.publish = 0;
+    work->logical_cookie = 0;
     work->key.cookie = state ? state->cookie : 0;
     return work;
 }
 static __always_inline int route_evaluate(struct ss_state *state, struct ar_work *work,
                                           int restart) {
     int result = restart ? ss_restart_tcp(state) : 0;
+#ifdef AP_BINDING_SNAPSHOT
+    work->resolution.publish = 1;
+#endif
     if (!result)
         result = ar_resolve(state, &work->key, &work->request, &work->resolved, &work->resolution);
+#ifdef AP_BINDING_SNAPSHOT
+    work->resolution.publish = 0;
+#else
     if (!result)
         result = ar_publish(state, &work->key, &work->resolved, &work->resolution.companion);
+#endif
     return result;
 }
 static __always_inline int route_finish(struct ss_state *state, struct ar_work *work, int restart) {
@@ -93,7 +109,99 @@ static __always_inline int route_finish(struct ss_state *state, struct ar_work *
     __sync_lock_test_and_set(&work->busy, 0);
     return action;
 }
-/* У clone адрес ребенка еще не заполнен: подтвержденный peer берется из request. */
+/* Адрес ребенка до clone берется только из настоящего request. */
+static __always_inline int request_key(const struct request_sock *request, struct flow_key *key) {
+    unsigned family = BPF_CORE_READ(request, __req_common.skc_family);
+    key->protocol = 6;
+    key->port = __builtin_bswap16(BPF_CORE_READ(request, __req_common.skc_dport));
+    if (family == 2) {
+        key->family = 4;
+        __u32 address = BPF_CORE_READ(request, __req_common.skc_daddr);
+        __builtin_memcpy(key->destination, &address, 4);
+    } else if (family == 10) {
+        key->family = 6;
+        BPF_CORE_READ_INTO(&key->destination, request, __req_common.skc_v6_daddr);
+        __u8 *bytes = key->destination;
+        __u32 *words = (void *)bytes;
+        if (!words[0] && !words[1] && !bytes[8] && !bytes[9] && bytes[10] == 255 &&
+            bytes[11] == 255) {
+            __u32 address = words[3];
+            __builtin_memset(bytes, 0, 16);
+            __builtin_memcpy(bytes, &address, 4);
+            key->family = 4;
+        }
+    } else
+        return -1;
+    return 0;
+}
+
+#ifdef AP_BINDING_SNAPSHOT
+struct request_route {
+    struct cached_route route;
+    struct flow_key key;
+    __u64 epoch, id, creator;
+    struct ss_lifetime __kptr *lifetime;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __uint(max_entries, AR_CACHE_LIMIT);
+    __type(key, __u64);
+    __type(value, struct request_route);
+} request_routes SEC(".maps");
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __uint(max_entries, AR_CACHE_LIMIT);
+    __type(key, struct flow_key);
+    __type(value, __u64);
+} request_peers SEC(".maps");
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} request_ids SEC(".maps");
+
+static __always_inline int request_live(const struct request_route *proof) {
+    bpf_rcu_read_lock();
+    struct ss_lifetime *token = proof->lifetime;
+    int valid = token && token->alive && token->cookie == proof->key.cookie &&
+                token->epoch == proof->epoch && proof->id && proof->id <= SS_ID_LIMIT;
+    bpf_rcu_read_unlock();
+    return valid;
+}
+
+static __always_inline int request_peer_admitted(const struct flow_key *key) {
+    __u64 *address = bpf_map_lookup_elem(&request_peers, key);
+    const struct request_route *proof = address ? bpf_map_lookup_elem(&request_routes, address) : 0;
+    return proof && request_live(proof) && proof->key.cookie == key->cookie;
+}
+
+static __noinline int request_inherit(struct ss_state *state, const struct request_sock *request,
+                                       struct ar_work *work) {
+    __u64 key = (unsigned long)request;
+    const struct request_route *proof = bpf_map_lookup_elem(&request_routes, &key);
+    if (!proof || !request_live(proof) || proof->creator != state->creator.snapshot_identity ||
+        proof->key.family != work->key.family || proof->key.port != work->key.port)
+        return -1;
+    for (unsigned i = 0; i < 16; i++)
+        if (proof->key.destination[i] != work->key.destination[i])
+            return -1;
+    struct ss_table *table = ss_table_acquire(state);
+    if (!table)
+        return -1;
+    work->resolved.epoch = table->epoch;
+    int failed = ss_freeze_for(state, table, &work->key, &proof->route, &work->resolved.flow);
+    bpf_obj_drop_impl(table, 0);
+    if (failed || ss_confirmation(state, &work->key, &work->resolved.flow.route,
+                                  work->resolved.epoch, (work->resolved.flow.id << 2) | 3))
+        return -1;
+    work->resolved.flow.admitted = 1;
+    return ar_publish(state, &work->key, &work->resolved, &work->resolution.companion);
+}
+#endif
+
 static __noinline void route_accept(struct sock *sock, const struct request_sock *request) {
     struct ss_state *state = ss_adopt_clone(sock);
     if (!state || !request)
@@ -101,30 +209,107 @@ static __noinline void route_accept(struct sock *sock, const struct request_sock
     struct ar_work *work = route_begin(state, sock);
     if (!work)
         return;
-    unsigned family = BPF_CORE_READ(request, __req_common.skc_family);
-    work->key.protocol = 6;
-    work->key.port = __builtin_bswap16(BPF_CORE_READ(request, __req_common.skc_dport));
-    if (family == 2) {
-        work->key.family = 4;
-        __u32 address = BPF_CORE_READ(request, __req_common.skc_daddr);
-        __builtin_memcpy(work->key.destination, &address, 4);
-    } else if (family == 10) {
-        work->key.family = 6;
-        BPF_CORE_READ_INTO(&work->key.destination, request, __req_common.skc_v6_daddr);
-        __u8 *bytes = work->key.destination;
-        __u32 *words = (void *)bytes;
-        if (!words[0] && !words[1] && !bytes[8] && !bytes[9] && bytes[10] == 255 &&
-            bytes[11] == 255) {
-            __u32 address = words[3];
-            __builtin_memset(bytes, 0, 16);
-            __builtin_memcpy(bytes, &address, 4);
-            work->key.family = 4;
+    if (!request_key(request, &work->key)) {
+#ifdef AP_BINDING_SNAPSHOT
+        if (!request_inherit(state, request, work)) {
+            __sync_lock_test_and_set(&work->busy, 0);
+            return;
         }
-    } else {
+#endif
+        route_finish(state, work, 0);
+    } else
         __sync_lock_test_and_set(&work->busy, 0);
-        return;
+}
+
+SEC("lsm/inet_conn_request")
+int BPF_PROG(route_request, struct sock *sock, struct sk_buff *packet,
+             struct request_sock *request, int ret) {
+    (void)ctx;
+#ifdef AP_BINDING_SNAPSHOT
+    if (ret)
+        return ret;
+    struct ss_state *state = ss_adopt_clone(sock);
+    if (!state || !request_interface_allowed(packet, sock))
+        return -1;
+    struct ar_work *work = route_begin(state, sock);
+    if (!work)
+        return -1;
+    int allowed = 0;
+    if (request_key(request, &work->key))
+        goto done;
+    __builtin_memset(&work->resolution.proposed, 0, sizeof(work->resolution.proposed));
+    if (ar_desired(state, &work->key, &work->resolution.proposed, &work->resolution.companion) ||
+        work->resolution.proposed.decision.action != 0)
+        goto done;
+    __u32 zero = 0;
+    __u64 *counter = bpf_map_lookup_elem(&request_ids, &zero);
+    if (!counter)
+        goto done;
+    __u64 id = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        __u64 previous = __sync_fetch_and_add(counter, 0);
+        if (previous >= SS_ID_LIMIT)
+            break;
+        if (__sync_val_compare_and_swap(counter, previous, previous + 1) == previous) {
+            id = previous + 1;
+            break;
+        }
     }
-    route_finish(state, work, 0);
+    if (!id)
+        goto done;
+    struct ss_table *table = ss_table_acquire(state);
+    if (!table)
+        goto done;
+    __u64 epoch = table->epoch;
+    bpf_obj_drop_impl(table, 0);
+    struct ss_lifetime *token = ss_lifetime_acquire(state, state->cookie, epoch);
+    if (!token)
+        goto done;
+    struct request_route value = {.key = work->key, .epoch = epoch, .id = id,
+                                   .creator = state->creator.snapshot_identity};
+    ss_copy_route(&value.route, &work->resolution.proposed);
+    __u64 address = (unsigned long)request;
+    int inserted = !bpf_map_update_elem(&request_routes, &address, &value, BPF_NOEXIST);
+    struct request_route *entry = bpf_map_lookup_elem(&request_routes, &address);
+    if (!inserted || !entry) {
+        bpf_obj_drop_impl(token, 0);
+        goto done;
+    }
+    struct ss_lifetime *old = bpf_kptr_xchg(&entry->lifetime, token);
+    if (old)
+        bpf_obj_drop_impl(old, 0);
+    if (bpf_map_update_elem(&request_peers, &work->key, &address, BPF_NOEXIST)) {
+        bpf_map_delete_elem(&request_routes, &address);
+        goto done;
+    }
+    allowed = 1;
+done:
+    __sync_lock_test_and_set(&work->busy, 0);
+    return allowed ? 0 : -1;
+#else
+    (void)sock;
+    (void)packet;
+    (void)request;
+    return ret;
+#endif
+}
+
+SEC("fentry/__reqsk_free")
+int BPF_PROG(route_request_free, struct request_sock *request) {
+    (void)ctx;
+#ifdef AP_BINDING_SNAPSHOT
+    __u64 address = (unsigned long)request;
+    const struct request_route *proof = bpf_map_lookup_elem(&request_routes, &address);
+    if (proof) {
+        __u64 *owner = bpf_map_lookup_elem(&request_peers, &proof->key);
+        if (owner && *owner == address)
+            bpf_map_delete_elem(&request_peers, &proof->key);
+    }
+    bpf_map_delete_elem(&request_routes, &address);
+#else
+    (void)request;
+#endif
+    return 0;
 }
 /* Подпоток наследует решение логического соединения до первого SYN. */
 static __noinline int route_mptcp(struct bpf_sock_addr *address, struct ss_state *parent,
@@ -141,8 +326,18 @@ static __noinline int route_mptcp(struct bpf_sock_addr *address, struct ss_state
     ss_copy_key(&work->owner_key, &parent->stream_peer);
     if (ar_resolve(parent, &work->owner_key, &work->request, &work->resolved, &work->resolution))
         return -1;
+#ifdef AP_BINDING_SNAPSHOT
+    if (ss_prepare(parent, &work->owner_key, &work->resolved.flow.route,
+                   work->resolved.epoch, work->resolved.flow.id) ||
+        ss_publish_tcp(parent, &work->owner_key, &work->resolved.flow, work->resolved.epoch))
+        return -1;
+#endif
     if (ar_result(&work->resolved.flow.route, work->key.family) == 1)
         return -1;
+    __u64 parent_id = work->resolved.flow.id;
+#ifdef AP_BINDING_SNAPSHOT
+    __u64 parent_epoch = work->resolved.epoch;
+#endif
     ss_copy_route(&work->resolution.proposed, &work->resolved.flow.route);
     struct ss_state *child =
         ss_initialize_cookie(address->sk, work->key.cookie,
@@ -151,19 +346,38 @@ static __noinline int route_mptcp(struct bpf_sock_addr *address, struct ss_state
     if (!child)
         return -1;
     child->derived_stream = 1;
+    child->logical_cookie = parent->cookie;
     if (ss_restart_tcp(child))
         return -1;
+#ifdef AP_BINDING_SNAPSHOT
+    if (ss_link_logical(child, parent))
+        return -1;
+#endif
     struct ss_table *table = ss_table_acquire(child);
     if (!table)
         return -1;
     work->resolved.epoch = table->epoch;
-    int result = ss_freeze(table, &work->key, &work->resolution.proposed, &work->resolved.flow);
+    int result = ss_freeze_for(child, table, &work->key, &work->resolution.proposed, &work->resolved.flow);
     bpf_obj_drop_impl(table, 0);
     if (result)
         return -1;
+#ifdef AP_BINDING_SNAPSHOT
+    work->request.parent_id = parent_id;
+    work->request.parent_epoch = parent_epoch;
+    work->request.parent_cookie = parent->cookie;
+    table = ss_table_acquire(child);
+    if (!table) return -1;
+    result = ar_bind(child, table, &work->key, &work->request, &work->resolved.flow);
+    bpf_obj_drop_impl(table, 0);
+    if (result) return -1;
+    work->resolved.flow.admitted = ss_logical_admitted(child, &work->resolved.flow);
+#else
+    (void)parent_id;
+#endif
     result = ar_publish(child, &work->key, &work->resolved, &work->resolution.companion);
     return result;
 }
+
 struct tcp_sock___mp {
     __u8 is_mptcp : 1;
 } __attribute__((preserve_access_index));

@@ -41,6 +41,12 @@ int record_incoming_datagram(struct __sk_buff *packet) {
     work->resolution.incoming = 1;
     /* Listener проверяет новую заявку, но не хранит поток принятого ребенка. */
     if (key.protocol == 6 && socket->state == 10) {
+#ifdef AP_BINDING_SNAPSHOT
+        if (!slot && request_peer_admitted(&work->key)) {
+            __sync_lock_test_and_set(&work->busy, 0);
+            return 1;
+        }
+#endif
         __builtin_memset(&work->resolution.proposed, 0, sizeof(work->resolution.proposed));
         int allowed = !ar_desired(state, &work->key, &work->resolution.proposed, &work->resolution.companion) &&
                       work->resolution.proposed.decision.action == 0 && !slot;
@@ -57,7 +63,11 @@ int record_incoming_datagram(struct __sk_buff *packet) {
     } else {
         __u64 action = ar_result(route, key.family);
         allowed = slot && action >= 2 && action - 2 == slot;
-        if (allowed && key.protocol == 17) {
+        if (allowed
+#ifndef AP_BINDING_SNAPSHOT
+            && key.protocol == 17
+#endif
+        ) {
             struct cc_entry *entry = bpf_map_lookup_elem(&routing_overrides, &key);
             allowed = entry && cc_read(entry, &work->cached) && work->cached.admission == 1 &&
                       work->cached.cookie == key.cookie &&
@@ -68,6 +78,10 @@ int record_incoming_datagram(struct __sk_buff *packet) {
         }
     }
 done:
+#ifdef AP_BINDING_SNAPSHOT
+    if (allowed)
+        allowed = ar_admit(&work->key, &work->resolved, &work->request);
+#endif
     if (allowed)
         connection_received(packet, &work->key, &work->resolved);
     __sync_lock_test_and_set(&work->busy, 0);

@@ -352,7 +352,7 @@ def task():
 """.replace('@PINS@',repr(matrix.metadata['pins']))
     client="""s=socket.socket(int(sys.argv[3]),int(sys.argv[4]))
 assert struct.unpack_from('=I',task(),84)[0]==3
-assert struct.unpack_from('=I',value('socket_states',5896,s.fileno()),84)[0]==0
+assert struct.unpack_from('=I',value('socket_states',5968,s.fileno()),84)[0]==0
 """+lab.CLIENT.replace('s=socket.socket(family,kind)','s=s')
     source=inspect+"""before=task();pid=os.fork()
 if not pid:

@@ -158,13 +158,21 @@ const SCHEMA: &[MapSchema] = &[
 const CAPTURE_SCHEMA: &[(&CStr, [u32; 5])] = &[
     (c"processes", [29, 4, 5952, 0, 1]),
     (c"process_companions", [29, 4, 5136, 0, 1]),
-    (c"socket_states", [24, 4, 5896, 0, 513]),
+    (c"socket_states", [24, 4, 5968, 0, 513]),
     (c"socket_companions", [24, 4, 5136, 0, 513]),
     (c"mptcp_listeners", [29, 4, 5832, 0, 1]),
     (c"mptcp_companions", [29, 4, 5136, 0, 1]),
     (c"routing_subjects", [1, 8, 5808, 65536, 1]),
     (c"routing_companions", [1, 8, 5136, 65536, 1]),
-    (c"route_work", [6, 4, 5904, 4, 0]),
+    (c"route_work", [6, 4, 6176, 4, 0]),
+];
+
+// Layout следует routing.h и включенным BPF типам; старые pins не переинициализируются.
+const ADMISSION_SCHEMA: &[(&CStr, [u32; 5])] = &[
+    (c"routing_overrides", [1, 40, 200, 65536, 1]),
+    (c"routing_system", [9, 40, 200, 65536, 0]),
+    (c"tcp_routes", [1, 64, 112, 65536, 1]),
+    (c"connection_routes", [1, 8, 160, 65536, 1]),
 ];
 
 impl KernelImage {
@@ -293,9 +301,17 @@ impl KernelImage {
     }
 
     fn validate_capture_schema(&self) -> io::Result<()> {
-        for (name, shape) in CAPTURE_SCHEMA {
+        for (name, shape) in CAPTURE_SCHEMA.iter().chain(ADMISSION_SCHEMA) {
             let map = unsafe { bpf_object__find_map_by_name(self.object.as_ptr(), name.as_ptr()) };
-            require_map_shape(map, *shape)?;
+            let mut expected = *shape;
+            if self.snapshot {
+                expected[2] = match name.to_bytes() {
+                    b"route_work" => 6240,
+                    b"routing_overrides" | b"routing_system" => 184,
+                    _ => expected[2],
+                };
+            }
+            require_map_shape(map, expected)?;
         }
         let scratch =
             unsafe { bpf_object__find_map_by_name(self.object.as_ptr(), c"scratch".as_ptr()) };
@@ -310,11 +326,24 @@ impl KernelImage {
             unsafe { bpf_object__find_map_by_name(self.object.as_ptr(), c"binding_root".as_ptr()) };
         require_map_shape(root, [12, 4, 4, 1, 0])?;
         let inner = unsafe { bpf_map__inner_map(root) };
-        require_map_shape(inner, [1, 40, 64, 270336, 129])
+        require_map_shape(inner, [1, 40, 64, 270336, 129])?;
+        for (name, shape) in [
+            (c"request_routes", [1, 8, 128, 65536, 1]),
+            (c"request_peers", [1, 40, 8, 65536, 1]),
+            (c"admission_scratch", [6, 4, 248, 4, 0]),
+            (c"early_scratch", [6, 4, 256, 1, 0]),
+        ] {
+            let map = unsafe { bpf_object__find_map_by_name(self.object.as_ptr(), name.as_ptr()) };
+            require_map_shape(map, shape)?;
+        }
+        Ok(())
     }
 
     pub fn load(self) -> io::Result<LoadedKernel> {
         super::capabilities::require_path_sequence()?;
+        if self.snapshot {
+            super::capabilities::require_snapshot_admission()?;
+        }
         result(unsafe { bpf_object__load(self.object.as_ptr()) })?;
         let programs = LoadedKernel { image: self };
         programs.initialize_path_key()?;
@@ -329,6 +358,10 @@ impl Drop for KernelImage {
 }
 
 impl LoadedKernel {
+    pub(super) fn uses_snapshot(&self) -> bool {
+        self.image.snapshot
+    }
+
     pub(super) fn pin_resources(&self, pins: &mut super::pins::PinTransaction) -> io::Result<()> {
         self.pin_maps(pins)?;
         self.pin_programs(pins)
@@ -517,7 +550,7 @@ mod tests {
 
     #[test]
     fn rejects_previous_capture_layout_before_loading() {
-        for (name, _) in CAPTURE_SCHEMA {
+        for (name, _) in CAPTURE_SCHEMA.iter().chain(ADMISSION_SCHEMA) {
             let image = KernelImage::open().unwrap();
             let map = unsafe { bpf_object__find_map_by_name(image.object.as_ptr(), name.as_ptr()) };
             let old_size = unsafe { bpf_map__value_size(map) } - 8;

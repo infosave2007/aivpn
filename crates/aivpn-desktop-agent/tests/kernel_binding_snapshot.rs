@@ -133,6 +133,30 @@ fn fixed_root_packet_matrix() {
         .unwrap();
     assert!(status.success(), "Пакетный Snapshot consumer отказал");
 }
+
+#[test]
+#[ignore = "Первый admission только в собственном no-NIC guest"]
+fn snapshot_first_admission() {
+    snapshot_fixture::require_guest();
+    for (name, source) in [
+        (
+            "binding_probe.py",
+            include_str!("support/linux_binding_probe.py"),
+        ),
+        (
+            "admission_probe.py",
+            include_str!("support/linux_admission_probe.py"),
+        ),
+    ] {
+        std::fs::write(format!("/lab/{name}"), source).unwrap();
+    }
+    let status = std::process::Command::new("python3")
+        .arg("/lab/admission_probe.py")
+        .env("AIVPN_BINDING_FIXTURE", std::env::current_exe().unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success(), "Первый пакет не прошел admission oracle");
+}
 #[test]
 #[ignore = "Дочерняя guarded fixture"]
 fn snapshot_writer_child() {

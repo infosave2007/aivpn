@@ -9,6 +9,57 @@ pub(super) fn require_path_sequence() -> io::Result<()> {
     verify_path_sequence(File::open("/proc/kallsyms")?)
 }
 
+const ADMISSION_FUNCTIONS: [&std::ffi::CStr; 4] = [
+    c"nf_hook_slow",
+    c"bpf_rbtree_root",
+    c"bpf_rbtree_left",
+    c"bpf_rbtree_right",
+];
+
+#[link(name = "bpf")]
+unsafe extern "C" {
+    fn btf__load_vmlinux_btf() -> *mut std::ffi::c_void;
+    fn btf__find_by_name_kind(
+        btf: *const std::ffi::c_void,
+        name: *const std::ffi::c_char,
+        kind: u32,
+    ) -> i32;
+    fn btf__free(btf: *mut std::ffi::c_void);
+    fn libbpf_get_error(pointer: *const std::ffi::c_void) -> std::ffi::c_long;
+}
+
+pub(super) fn require_snapshot_admission() -> io::Result<()> {
+    let btf = unsafe { btf__load_vmlinux_btf() };
+    if btf.is_null() || unsafe { libbpf_get_error(btf) } != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Недоступен BTF ядра для проверки snapshot admission",
+        ));
+    }
+    let result = verify_admission_functions(|name| unsafe {
+        btf__find_by_name_kind(btf, name.as_ptr(), 12) > 0
+    });
+    unsafe { btf__free(btf) };
+    result
+}
+
+fn verify_admission_functions(
+    mut available: impl FnMut(&std::ffi::CStr) -> bool,
+) -> io::Result<()> {
+    for name in ADMISSION_FUNCTIONS {
+        if !available(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "Ядро не предоставляет {} для snapshot admission",
+                    name.to_string_lossy()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn verify_path_sequence(source: impl Read) -> io::Result<()> {
     let mut found = false;
     let mut bytes = 0u64;
@@ -66,6 +117,16 @@ fn unavailable() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_admission_requires_every_traversal_function() {
+        verify_admission_functions(|_| true).unwrap();
+        for missing in ADMISSION_FUNCTIONS {
+            let error = verify_admission_functions(|name| name != missing).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert!(error.to_string().contains(missing.to_str().unwrap()));
+        }
+    }
 
     #[test]
     fn only_an_unambiguous_nonzero_kernel_symbol_allows_path_support() {

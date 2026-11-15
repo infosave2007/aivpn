@@ -35,6 +35,10 @@ static __always_inline int connection_current(struct ar_work *work, __u32 family
     struct ct_record *data = &snapshot->data;
     if (!snapshot->alive || data->ambiguous)
         return 0;
+#ifdef AP_BINDING_SNAPSHOT
+    if (!data->admitted)
+        return 0;
+#endif
     if (data->key.protocol != 17)
         return 1;
     __u64 now = bpf_ktime_get_ns();
@@ -47,14 +51,26 @@ static __always_inline int connection_current(struct ar_work *work, __u32 family
         return 0;
     if (found && work->cached.alive) {
         return work->cached.epoch == data->epoch && work->cached.id == data->id &&
+#ifdef AP_BINDING_SNAPSHOT
+               work->cached.admission == 1 &&
+#endif
                route_choice_equal(&work->cached.route, &data->route) &&
                work->cached.route.network_generation == data->route.network_generation &&
                ar_result(&work->cached.route, family) == ar_result(&data->route, family);
     }
+#ifdef AP_BINDING_SNAPSHOT
+    return 0;
+#else
     return !error || data->route.decision.action == 0;
+#endif
 }
+#ifdef AP_BINDING_SNAPSHOT
+__noinline int observe_connection(struct __sk_buff *packet __arg_ctx, __u64 action,
+                                   const struct admission_work *admission __arg_nonnull) {
+#else
 static __noinline int observe_connection(struct __sk_buff *packet, __u64 action,
                                          const struct admission_work *admission) {
+#endif
     /* SYN-ACK listener еще не является принятым child и не создает его flow state. */
     struct bpf_sock *listener = packet->sk;
     if (listener && listener->state == 10)
@@ -80,6 +96,18 @@ static __noinline int observe_connection(struct __sk_buff *packet, __u64 action,
     if (!work)
         return action == 0;
     int allowed = action == 0;
+#ifdef AP_BINDING_SNAPSHOT
+    if (admission->key.protocol == 6 || admission->key.protocol == 17) {
+        if (!admission->record.flow.admitted || !admission->record.flow.id) goto done;
+        ss_copy_key(&work->key, &admission->key);
+        ss_copy_route(&work->cached.route, &admission->record.flow.route);
+        work->cached.cookie = admission->key.cookie;
+        work->cached.epoch = admission->record.epoch;
+        work->cached.id = admission->record.flow.id;
+        work->cached.alive = 1;
+        work->cached.admission = 1;
+    } else {
+#endif
     if (packet_key(packet, &work->key, 0, 0) || !work->key.cookie)
         goto done;
     int found;
@@ -102,10 +130,19 @@ static __noinline int observe_connection(struct __sk_buff *packet, __u64 action,
         work->cached.id = work->resolved.flow.id;
         work->cached.alive = 1;
     }
+#ifdef AP_BINDING_SNAPSHOT
+    }
+#endif
     if (ar_result(&work->cached.route, work->key.family) != action) {
         allowed = 0;
         goto done;
     }
+#ifdef AP_BINDING_SNAPSHOT
+    if (work->cached.admission != 1) {
+        allowed = 0;
+        goto done;
+    }
+#endif
     if (!entry) {
         __builtin_memset(work->empty_connection, 0, sizeof(work->empty_connection));
         bpf_map_update_elem(&connection_routes, &connection, work->empty_connection, BPF_NOEXIST);
@@ -153,7 +190,11 @@ static __noinline int observe_connection(struct __sk_buff *packet, __u64 action,
         old->network_namespace = netns;
         old->device = device;
         old->last_seen = bpf_ktime_get_ns();
-        old->reserved = 0;
+#ifdef AP_BINDING_SNAPSHOT
+        old->admitted = 1;
+#else
+        old->admitted = 0;
+#endif
         previous = bpf_kptr_xchg(&entry->lifetime, token);
         if (previous)
             bpf_obj_drop_impl(previous, 0);

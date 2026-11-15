@@ -162,7 +162,7 @@ impl PinTransaction {
         let inventory = super::objects::inventory_digest(&entries)?;
         self.pin_frozen_array(c"inventory", &inventory)?;
         let mut metadata = [0u8; 64];
-        metadata[..4].copy_from_slice(&3u32.to_ne_bytes());
+        metadata[..4].copy_from_slice(&4u32.to_ne_bytes());
         metadata[4..8].copy_from_slice(&mode.code().to_ne_bytes());
         metadata[8..24].copy_from_slice(&namespace);
         metadata[24..56].copy_from_slice(&Sha256::digest(mode.image()));

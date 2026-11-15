@@ -1,5 +1,10 @@
 #pragma once
+#ifdef AP_BINDING_SNAPSHOT
+#include "snapshot-socket-state.h"
+#else
+#pragma once
 #include <stdbool.h>
+#include "admission-word.h"
 #define SS_CONTAINS(type, field) __attribute__((btf_decl_tag("contains:" #type ":" #field)))
 
 enum ss_kind { SS_EMPTY, SS_CLASSIFIED, SS_PRESERVED, SS_INITIALIZING, SS_UNAVAILABLE };
@@ -41,10 +46,16 @@ struct ss_lifetime {
 struct ss_record {
     struct cached_route route;
     __u64 id;
+    __u32 admitted, source_port;
+    __u8 system_source[16];
+    __u64 parent_id;
 };
 struct ss_request {
-    __u64 network_generation, system_device, now, expected_id, new_id;
+    __u64 network_generation, system_device, now, expected_id, new_id, expected_epoch;
     __u32 set_device, renew, no_touch, confirm;
+    __u8 system_source[16];
+    __u64 parent_id;
+    __u32 source_port, reserved;
 };
 struct ss_node {
     struct bpf_rb_node link;
@@ -53,9 +64,12 @@ struct ss_node {
     struct cached_route route;
     struct ss_request request;
     __u64 id, last_seen;
-    __u64 epoch;
-    /* UDP-решение закрепляется после успешного допуска. */
-    __u32 matched, retiring, confirmed;
+    __u64 epoch, publication;
+    __u8 system_source[16];
+    __u64 parent_id;
+    __u32 source_port, reserved;
+    /* Подготовка записи и допуск пакета имеют разные точки фиксации. */
+    __u32 matched, retiring, prepared, admitted;
 };
 struct ss_table {
     struct bpf_spin_lock lock;
@@ -74,6 +88,11 @@ struct ss_state {
     struct ss_node __kptr *query;
     struct flow_key stream_peer;
     __u32 stream_peer_state, derived_stream;
+    __u64 logical_cookie;
+    struct ss_table __kptr *logical_table;
+    struct ss_node __kptr *logical_node;
+    struct ss_lifetime __kptr *logical_lifetime;
+    struct flow_key logical_key;
 };
 AP_LOCAL_STORAGE_CHECK(ss_state);
 struct {
@@ -105,6 +124,14 @@ extern void bpf_obj_drop_impl(void *object, void *meta) __ksym;
 extern int bpf_rbtree_add_impl(struct bpf_rb_root *root, struct bpf_rb_node *node,
                                bool (*less)(struct bpf_rb_node *, const struct bpf_rb_node *),
                                void *meta, __u64 offset) __ksym;
+extern struct bpf_rb_node *bpf_rbtree_root(struct bpf_rb_root *root) __ksym;
+extern struct bpf_rb_node *bpf_rbtree_left(struct bpf_rb_root *root, struct bpf_rb_node *node) __ksym;
+extern struct bpf_rb_node *bpf_rbtree_right(struct bpf_rb_root *root, struct bpf_rb_node *node) __ksym;
+#ifdef AP_BINDING_SNAPSHOT
+
+static __noinline struct ss_node *ss_find_acquire(struct ss_table *table,
+                                                 const struct flow_key *key);
+#endif
 extern struct bpf_rb_node *bpf_rbtree_remove(struct bpf_rb_root *root,
                                              struct bpf_rb_node *node) __ksym;
 
@@ -118,6 +145,7 @@ static __always_inline void ss_copy_route(volatile struct cached_route *to,
     to->decision.generation = from->decision.generation;
     to->network_generation = from->network_generation;
     to->system_device = from->system_device;
+    to->binding_epoch = from->binding_epoch;
 }
 
 static __always_inline void ss_copy_key(struct flow_key *to, const struct flow_key *from) {
@@ -138,7 +166,12 @@ static __always_inline void ss_clear_request(volatile struct ss_request *request
     request->confirm = 0;
     request->now = 0;
     request->expected_id = 0;
+    request->expected_epoch = 0;
     request->new_id = 0;
+    request->parent_id = 0;
+    request->source_port = 0;
+    request->reserved = 0;
+    __builtin_memset((void *)request->system_source, 0, 16);
 }
 
 static __always_inline struct ss_node *ss_new_query(__u64 epoch) {
@@ -152,9 +185,14 @@ static __always_inline struct ss_node *ss_new_query(__u64 epoch) {
     ss_clear_request(&node->request);
     node->epoch = epoch;
     node->matched = 0;
-    *(volatile __u32 *)&node->confirmed = 0;
+    *(volatile __u32 *)&node->prepared = 0;
+    *(volatile __u32 *)&node->admitted = 0;
     *(volatile __u32 *)&node->retiring = 0;
     node->id = 0;
+    node->publication = 0;
+    node->parent_id = 0;
+    node->source_port = 0;
+    __builtin_memset(node->system_source, 0, 16);
     node->last_seen = 0;
     return node;
 }
@@ -276,6 +314,7 @@ static __always_inline struct ss_state *ss_adopt_cookie(void *sock, __u64 cookie
     state->cookie = cookie;
     state->known_creator = known;
     state->derived_stream = 0;
+    state->logical_cookie = 0;
     __sync_lock_test_and_set(&state->stream_peer_state, 0);
     if (!SS_ALLOW_ADOPT() || ss_rotate(state, 0)) {
         __sync_lock_test_and_set(&state->kind, SS_UNAVAILABLE);
@@ -345,6 +384,38 @@ static __always_inline struct ss_lifetime *ss_lifetime_acquire(struct ss_state *
     return token;
 }
 
+#ifdef AP_BINDING_SNAPSHOT
+/* Связь направлена только от подпотока к живому логическому соединению. */
+static __noinline int ss_link_logical(struct ss_state *child, struct ss_state *parent) {
+    bpf_rcu_read_lock();
+    struct ss_table *table = parent->table;
+    struct ss_node *query = 0;
+    struct ss_lifetime *token = parent->lifetime;
+    table = table ? bpf_refcount_acquire_impl(table, 0) : 0;
+    token = token ? bpf_refcount_acquire_impl(token, 0) : 0;
+    bpf_rcu_read_unlock();
+    if (table)
+        query = ss_find_acquire(table, &parent->stream_peer);
+    if (!table || !query || !token || !token->alive || token->cookie != parent->cookie ||
+        table->epoch != query->epoch || table->epoch != token->epoch ||
+        parent->stream_peer_state != 2) {
+        if (table) bpf_obj_drop_impl(table, 0);
+        if (query) bpf_obj_drop_impl(query, 0);
+        if (token) bpf_obj_drop_impl(token, 0);
+        return -1;
+    }
+    ss_copy_key(&child->logical_key, &parent->stream_peer);
+    child->logical_cookie = parent->cookie;
+    table = bpf_kptr_xchg(&child->logical_table, table);
+    query = bpf_kptr_xchg(&child->logical_node, query);
+    token = bpf_kptr_xchg(&child->logical_lifetime, token);
+    if (table) bpf_obj_drop_impl(table, 0);
+    if (query) bpf_obj_drop_impl(query, 0);
+    if (token) bpf_obj_drop_impl(token, 0);
+    return 0;
+}
+#endif
+
 static __always_inline void ss_mark_closed(void *sock) {
     struct ss_state *state = bpf_sk_storage_get(&socket_states, sock, 0, 0);
     if (!state)
@@ -356,80 +427,224 @@ static __always_inline void ss_mark_closed(void *sock) {
     bpf_rcu_read_unlock();
 }
 
+static __always_inline int ss_node_admitted(const struct ss_node *node) {
+#ifdef AP_BINDING_SNAPSHOT
+    return (sa_read((__u64 *)&node->publication) & 3) == SA_ADMITTED;
+#else
+    return node->admitted;
+#endif
+}
 static __always_inline int ss_interval_expired(const struct ss_node *node, __u64 now) {
+#ifdef AP_BINDING_SNAPSHOT
+    if ((sa_read((__u64 *)&node->publication) & 3) == SA_RETIRED) return 1;
+#endif
     return node->key.protocol != 6 &&
            (node->retiring || node->route.decision.action == 1 ||
             (now >= node->last_seen && now - node->last_seen >= SS_IDLE_NS));
 }
 
 static __always_inline int ss_expired(const struct ss_node *node, __u64 now) {
-    return !node->confirmed || ss_interval_expired(node, now);
+#ifdef AP_BINDING_SNAPSHOT
+    return !sa_stable(sa_read((__u64 *)&node->publication)) || ss_interval_expired(node, now);
+#else
+    return !node->prepared || ss_interval_expired(node, now);
+#endif
+}
+
+static __always_inline void ss_touch(struct ss_node *node, __u64 now) {
+    for (unsigned attempt = 0; attempt < 3; attempt++) {
+        __u64 old = __sync_fetch_and_add(&node->last_seen, 0);
+        if (old >= now || __sync_val_compare_and_swap(&node->last_seen, old, now) == old) break;
+    }
 }
 
 static __always_inline int route_choice_equal(const struct cached_route *left,
                                               const struct cached_route *right) {
-    return left->decision.action == right->decision.action &&
-           left->decision.profile == right->decision.profile &&
-           left->decision.rule == right->decision.rule &&
-           left->decision.depth == right->decision.depth &&
-           left->decision.unresolved == right->decision.unresolved &&
-           left->decision.generation == right->decision.generation;
+    __u64 different = left->binding_epoch ^ right->binding_epoch;
+    different |= left->decision.action ^ right->decision.action;
+    different |= left->decision.profile ^ right->decision.profile;
+    different |= left->decision.rule ^ right->decision.rule;
+    different |= left->decision.depth ^ right->decision.depth;
+    different |= left->decision.unresolved ^ right->decision.unresolved;
+    different |= left->decision.generation ^ right->decision.generation;
+    return !different;
+}
+
+#include "flow-order.h"
+
+/* Parent остается единственным admission для подпотока. */
+static __always_inline int ss_logical_admitted(struct ss_state *state, const struct ss_record *record) {
+    struct ss_node *parent = state->logical_node;
+    struct ss_lifetime *token = state->logical_lifetime;
+    if (!record->parent_id || !parent || !token || !token->alive ||
+        token->cookie != state->logical_cookie || parent->epoch != token->epoch) return 0;
+    __u64 word = sa_read(&parent->publication);
+    return word == ((record->parent_id << 2) | SA_ADMITTED) &&
+           route_choice_equal(&parent->route, &record->route) && word == sa_read(&parent->publication);
+}
+
+/* Обе операции меняют один node только под lock его table. */
+static __always_inline int ss_update_node(struct ss_node *existing, const struct ss_request *request,
+                                          const struct cached_route *proposed) {
+#ifdef AP_BINDING_SNAPSHOT
+    __u64 word = sa_read(&existing->publication);
+    if (!(word >> 2) || (word & 3) == SA_UPDATING) return 2;
+    int same = request->expected_id == (word >> 2);
+    int expired = ss_interval_expired(existing, request->now);
+    if (request->confirm == 3 && same && !expired && route_choice_equal(proposed, &existing->route)) {
+        if (!sa_admit(&existing->publication, word)) return 2;
+        word |= SA_ADMITTED;
+    }
+    if (request->confirm == 2 && same && (word & 3) == SA_PREPARED &&
+        route_choice_equal(proposed, &existing->route)) {
+        if (!sa_retire(&existing->publication, word)) return 2;
+        word = (word & ~3ULL) | SA_RETIRED;
+        expired = 1;
+    }
+    int renew = request->renew && same && expired;
+    int bind = same && (word & 3) == SA_PREPARED &&
+        ((request->set_device && (existing->route.system_device != request->system_device ||
+          existing->source_port != request->source_port || __builtin_memcmp(existing->system_source, request->system_source, 16))) ||
+         (request->network_generation && !existing->route.network_generation) ||
+         (request->parent_id && existing->parent_id != request->parent_id));
+    if (bind && !renew && existing->parent_id && existing->parent_id == request->parent_id &&
+        existing->route.system_device) return 2;
+    if (renew || bind) {
+        if ((word & 3) == SA_ADMITTED) {
+            if (!expired || !sa_retire(&existing->publication, word)) return 2;
+            word = (word & ~3ULL) | SA_RETIRED;
+        }
+        if (!request->new_id || request->new_id <= (word >> 2) ||
+            !sa_claim(&existing->publication, word)) return 2;
+        if (renew) ss_copy_route(&existing->route, proposed);
+        if (request->network_generation && !existing->route.network_generation)
+            existing->route.network_generation = request->network_generation;
+        if (request->set_device && existing->route.decision.action == 0) {
+            existing->route.system_device = request->system_device;
+            existing->source_port = request->source_port;
+            __builtin_memcpy(existing->system_source, request->system_source, 16);
+        }
+        if (request->parent_id) existing->parent_id = request->parent_id;
+        existing->id = request->new_id;
+        existing->retiring = 0;
+        ss_touch(existing, request->now);
+        if (!sa_publish(&existing->publication, word, request->new_id)) return 2;
+        expired = 0;
+    }
+    if (!expired && !request->no_touch) ss_touch(existing, request->now);
+    return expired ? 2 : 1;
+#else
+    int interval_expired = ss_interval_expired(existing, request->now);
+    if (request->confirm == 1 && !interval_expired &&
+        request->expected_id == existing->id &&
+        route_choice_equal(proposed, &existing->route))
+        *(volatile __u32 *)&existing->prepared = 1;
+    if (request->confirm == 3 && !interval_expired && !existing->retiring &&
+        request->expected_id == existing->id &&
+        route_choice_equal(proposed, &existing->route)) {
+        *(volatile __u32 *)&existing->admitted = 1;
+        *(volatile __u32 *)&existing->prepared = 1;
+    }
+    if (request->confirm == 2 && !existing->admitted && request->expected_id == existing->id &&
+        route_choice_equal(proposed, &existing->route)) {
+        *(volatile __u32 *)&existing->prepared = 0;
+        *(volatile __u32 *)&existing->retiring = 1;
+    }
+    int expired = interval_expired ||
+                  (!existing->prepared &&
+                   (request->renew || request->expected_id != existing->id));
+    if (expired && request->renew && request->expected_id == existing->id) {
+        ss_copy_route(&existing->route, proposed);
+        existing->id = request->new_id;
+        existing->last_seen = request->now;
+        existing->retiring = 0;
+#ifdef AP_BINDING_SNAPSHOT
+        *(volatile __u32 *)&existing->prepared = 0;
+#else
+        *(volatile __u32 *)&existing->prepared = existing->key.protocol != 17;
+#endif
+        *(volatile __u32 *)&existing->admitted = 0;
+        expired = 0;
+    }
+    if (!expired && !request->no_touch) {
+        if (existing->route.decision.action == 2 && request->network_generation &&
+            request->expected_id == existing->id && !existing->route.network_generation)
+            existing->route.network_generation = request->network_generation;
+        if (existing->route.decision.action == 0 && request->set_device &&
+            request->expected_id == existing->id)
+            existing->route.system_device = request->system_device;
+        if (request->now > existing->last_seen)
+            existing->last_seen = request->now;
+    }
+    return expired ? 2 : 1;
+#endif
 }
 
 static bool ss_less(struct bpf_rb_node *left, const struct bpf_rb_node *right) {
     struct ss_node *candidate = container_of(left, struct ss_node, link);
     struct ss_node *existing = container_of(right, struct ss_node, link);
-    if (candidate->key.cookie != existing->key.cookie)
-        return candidate->key.cookie < existing->key.cookie;
-    if (candidate->key.family != existing->key.family)
-        return candidate->key.family < existing->key.family;
-    if (candidate->key.protocol != existing->key.protocol)
-        return candidate->key.protocol < existing->key.protocol;
-    if (candidate->key.port != existing->key.port)
-        return candidate->key.port < existing->key.port;
-    if (candidate->key.padding != existing->key.padding)
-        return candidate->key.padding < existing->key.padding;
-    for (unsigned index = 0; index < 16; index++) {
-        if (candidate->key.destination[index] != existing->key.destination[index])
-            return candidate->key.destination[index] < existing->key.destination[index];
-    }
-    int interval_expired = ss_interval_expired(existing, candidate->request.now);
-    if (candidate->request.confirm == 1 && !interval_expired &&
-        candidate->request.expected_id == existing->id &&
-        route_choice_equal(&candidate->route, &existing->route))
-        *(volatile __u32 *)&existing->confirmed = 1;
-    if (candidate->request.confirm == 2 && candidate->request.expected_id == existing->id &&
-        route_choice_equal(&candidate->route, &existing->route)) {
-        *(volatile __u32 *)&existing->confirmed = 0;
-        *(volatile __u32 *)&existing->retiring = 1;
-    }
-    int expired = interval_expired ||
-                  (!existing->confirmed &&
-                   (candidate->request.renew || candidate->request.expected_id != existing->id));
-    if (expired && candidate->request.renew && candidate->request.expected_id == existing->id) {
-        ss_copy_route(&existing->route, &candidate->route);
-        existing->id = candidate->request.new_id;
-        existing->last_seen = candidate->request.now;
-        existing->retiring = 0;
-        *(volatile __u32 *)&existing->confirmed = existing->key.protocol != 17;
-        expired = 0;
-    }
-    if (!expired && !candidate->request.no_touch) {
-        if (existing->route.decision.action == 2 && candidate->request.network_generation &&
-            candidate->request.expected_id == existing->id && !existing->route.network_generation)
-            existing->route.network_generation = candidate->request.network_generation;
-        if (existing->route.decision.action == 0 && candidate->request.set_device &&
-            candidate->request.expected_id == existing->id)
-            existing->route.system_device = candidate->request.system_device;
-        if (candidate->request.now > existing->last_seen)
-            existing->last_seen = candidate->request.now;
-    }
+    int order = ss_key_order(&candidate->key, &existing->key);
+    if (order) return order < 0;
+#ifndef AP_BINDING_SNAPSHOT
+    int matched = ss_update_node(existing, &candidate->request, &candidate->route);
     ss_copy_route(&candidate->route, &existing->route);
     candidate->id = existing->id;
+    candidate->admitted = ss_node_admitted(existing);
+    candidate->parent_id = existing->parent_id;
+    candidate->source_port = existing->source_port;
+    __builtin_memcpy(candidate->system_source, existing->system_source, 16);
     candidate->last_seen = existing->last_seen;
-    candidate->matched = expired ? 2 : 1;
+    candidate->matched = matched;
+#endif
     return false;
 }
+
+#ifdef AP_BINDING_SNAPSHOT
+/* Вызывающий держит owned table lock. Высота при cap65536 меньше 36. */
+static __always_inline struct ss_node *ss_find_locked(struct ss_table *table,
+                                                      const struct flow_key *key) {
+    for (unsigned tree = 0; tree < 2; tree++) {
+        struct bpf_rb_root *root = tree ? &table->other_flows : &table->flows;
+        struct bpf_rb_node *link = bpf_rbtree_root(root);
+        for (unsigned depth = 0; depth < 36 && link; depth++) {
+            struct ss_node *node = container_of(link, struct ss_node, link);
+            int order = ss_key_order(key, &node->key);
+            if (!order) return node;
+            link = order < 0 ? bpf_rbtree_left(root, link) : bpf_rbtree_right(root, link);
+        }
+    }
+    return 0;
+}
+/* Чтение не получает права confirm/renew/bind, last_seen остается монотонным. */
+static __noinline int ss_read(struct ss_table *table, const struct flow_key *key,
+                               struct ss_record *out, int touch) {
+    __u64 now = SS_NOW();
+    int found = 0;
+    bpf_spin_lock(&table->lock);
+    struct ss_node *node = ss_find_locked(table, key);
+    if (node) {
+        found = ss_expired(node, now) ? 2 : 1;
+        if (found == 1 && touch) ss_touch(node, now);
+        ss_copy_route(&out->route, &node->route);
+        out->id = node->id;
+        out->admitted = ss_node_admitted(node);
+        out->parent_id = node->parent_id;
+        out->source_port = node->source_port;
+        __builtin_memcpy(out->system_source, node->system_source, 16);
+    }
+    bpf_spin_unlock(&table->lock);
+    return found;
+}
+
+static __noinline struct ss_node *ss_find_acquire(struct ss_table *table,
+                                                 const struct flow_key *key) {
+    bpf_spin_lock(&table->lock);
+    struct ss_node *node = ss_find_locked(table, key);
+    struct ss_node *owned = node ? bpf_refcount_acquire_impl(node, 0) : 0;
+    bpf_spin_unlock(&table->lock);
+    return owned;
+}
+#endif
 
 static __always_inline int ss_add(struct ss_table *table, struct ss_node *node, __u32 index) {
     if (index)
@@ -446,6 +661,7 @@ static __always_inline struct bpf_rb_node *ss_remove(struct ss_table *table, str
     return bpf_rbtree_remove(&table->flows, &node->link);
 }
 
+#ifndef AP_BINDING_SNAPSHOT
 static __always_inline struct bpf_rb_node *ss_probe(struct ss_table *table, struct ss_node *probe,
                                                     __u32 index, int *error) {
     struct ss_node *copy = bpf_refcount_acquire_impl(probe, 0);
@@ -463,6 +679,8 @@ static __always_inline struct bpf_rb_node *ss_probe(struct ss_table *table, stru
     return removed;
 }
 
+#endif
+
 static __always_inline void ss_drop_node(struct bpf_rb_node *node) {
     if (node)
         bpf_obj_drop_impl(container_of(node, struct ss_node, link), 0);
@@ -474,20 +692,22 @@ static __always_inline void ss_copy_request(volatile struct ss_request *to,
     to->system_device = from->system_device;
     to->now = from->now;
     to->expected_id = from->expected_id;
+    to->expected_epoch = from->expected_epoch;
     to->new_id = from->new_id;
     to->set_device = from->set_device;
     to->renew = from->renew;
     to->no_touch = from->no_touch;
     to->confirm = from->confirm;
+    to->parent_id = from->parent_id;
+    to->source_port = from->source_port;
+    to->reserved = 0;
+    __builtin_memcpy((void *)to->system_source, (const void *)from->system_source, 16);
 }
 
-static __noinline int ss_lookup(struct ss_state *state, struct ss_table *table,
-                                const struct flow_key *key, const struct ss_request *request,
-                                struct ss_record *out) {
-    bpf_rcu_read_lock();
-    struct ss_node *borrowed = state->query;
-    struct ss_node *probe = borrowed ? bpf_refcount_acquire_impl(borrowed, 0) : 0;
-    bpf_rcu_read_unlock();
+/* probe принадлежит вызывающему и используется только под lock своего table. */
+static __noinline int ss_lookup_held(struct ss_table *table, struct ss_node *probe,
+                                     const struct flow_key *key, const struct ss_request *request,
+                                     struct ss_record *out) {
     if (!probe)
         return -1;
     if (probe->epoch != table->epoch) {
@@ -495,7 +715,9 @@ static __noinline int ss_lookup(struct ss_state *state, struct ss_table *table,
         return -1;
     }
     __u64 now = SS_NOW();
+#ifndef AP_BINDING_SNAPSHOT
     struct bpf_rb_node *removed = 0, *other_removed = 0;
+#endif
     int error = 0, found = 0;
     bpf_spin_lock(&table->lock);
     ss_copy_key(&probe->key, key);
@@ -504,7 +726,7 @@ static __noinline int ss_lookup(struct ss_state *state, struct ss_table *table,
     probe->matched = 0;
     if (request->confirm)
         ss_copy_route(&probe->route, &out->route);
-    if (request->renew) {
+    if (request->renew || request->set_device || request->network_generation || request->parent_id) {
         if (table->next_id >= SS_ID_LIMIT)
             error = -1;
         else {
@@ -512,6 +734,19 @@ static __noinline int ss_lookup(struct ss_state *state, struct ss_table *table,
             ss_copy_route(&probe->route, &out->route);
         }
     }
+#ifdef AP_BINDING_SNAPSHOT
+    struct ss_node *node = error ? 0 : ss_find_locked(table, key);
+    if (node) {
+        found = ss_update_node(node, &probe->request, &probe->route);
+        ss_copy_route(&out->route, &node->route);
+        out->id = node->id;
+        out->admitted = ss_node_admitted(node);
+        out->parent_id = node->parent_id;
+        out->source_port = node->source_port;
+        __builtin_memcpy(out->system_source, node->system_source, 16);
+    }
+    bpf_spin_unlock(&table->lock);
+#else
     if (!error)
         removed = ss_probe(table, probe, table->active, &error);
     if (!error && !probe->matched)
@@ -520,12 +755,27 @@ static __noinline int ss_lookup(struct ss_state *state, struct ss_table *table,
         found = probe->matched;
         ss_copy_route(&out->route, &probe->route);
         out->id = probe->id;
+        out->admitted = probe->admitted;
+        out->parent_id = probe->parent_id;
+        out->source_port = probe->source_port;
+        __builtin_memcpy(out->system_source, probe->system_source, 16);
     }
     bpf_spin_unlock(&table->lock);
     ss_drop_node(removed);
     ss_drop_node(other_removed);
+#endif
     bpf_obj_drop_impl(probe, 0);
     return error ? -1 : found;
+}
+
+static __always_inline int ss_lookup(struct ss_state *state, struct ss_table *table,
+                                     const struct flow_key *key, const struct ss_request *request,
+                                     struct ss_record *out) {
+    bpf_rcu_read_lock();
+    struct ss_node *borrowed = state->query;
+    struct ss_node *probe = borrowed ? bpf_refcount_acquire_impl(borrowed, 0) : 0;
+    bpf_rcu_read_unlock();
+    return ss_lookup_held(table, probe, key, request, out);
 }
 
 static __noinline int ss_confirmation(struct ss_state *state, const struct flow_key *key,
@@ -537,12 +787,21 @@ static __noinline int ss_confirmation(struct ss_state *state, const struct flow_
     struct ss_request request = {.no_touch = 1, .confirm = tag & 3, .expected_id = id};
     struct ss_record current = {};
     ss_copy_route(&current.route, route);
-    int found = table->epoch == epoch ? ss_lookup(state, table, key, &request, &current) : -1;
+    int found = -1;
+    if (table->epoch == epoch) {
+#ifdef AP_BINDING_SNAPSHOT
+        found = (tag & 3) == 1 ? ss_read(table, key, &current, 0)
+                               : ss_lookup(state, table, key, &request, &current);
+#else
+        found = ss_lookup(state, table, key, &request, &current);
+#endif
+    }
     bpf_obj_drop_impl(table, 0);
-    return found == 1 && current.id == id && route_choice_equal(&current.route, route) ? 0 : -1;
+    return found == 1 && current.id == id && route_choice_equal(&current.route, route) &&
+           ((tag & 3) != 3 || current.admitted) ? 0 : -1;
 }
 
-static __always_inline int ss_confirm(struct ss_state *state, const struct flow_key *key,
+static __always_inline int ss_prepare(struct ss_state *state, const struct flow_key *key,
                                       const struct cached_route *route, __u64 epoch, __u64 id) {
     return ss_confirmation(state, key, route, epoch, (id << 2) | 1);
 }
@@ -559,20 +818,56 @@ static __noinline int ss_freeze(struct ss_table *table, const struct flow_key *k
     candidate->request.set_device = proposed->system_device != 0;
     candidate->request.now = SS_NOW();
     candidate->last_seen = candidate->request.now;
-    *(volatile __u32 *)&candidate->confirmed = key->protocol != 17;
+#ifndef AP_BINDING_SNAPSHOT
+    *(volatile __u32 *)&candidate->prepared = key->protocol != 17;
+#endif
     struct ss_node *held = bpf_refcount_acquire_impl(candidate, 0);
     if (!held) {
         bpf_obj_drop_impl(candidate, 0);
         return -1;
     }
+#ifdef AP_BINDING_SNAPSHOT
+    struct ss_node *unused = candidate;
+    int error = 0, found = 0;
+    /* Новый node еще не опубликован: под table lock его admission всегда PREP. */
+    unsigned admitted = 0;
+    bpf_spin_lock(&table->lock);
+    struct ss_node *existing = ss_find_locked(table, key);
+    struct ss_node *selected = existing ? existing : held;
+    if (existing) {
+        found = ss_expired(existing, candidate->request.now) ? 2 : 1;
+        if (found == 1) ss_touch(existing, candidate->request.now);
+        admitted = ss_node_admitted(existing);
+    } else if (table->next_id >= SS_ID_LIMIT || table->count >= SS_FLOW_LIMIT) {
+        error = -1;
+    } else {
+        candidate->id = ++table->next_id;
+        candidate->publication = candidate->id << 2;
+        error = ss_add(table, candidate, table->active);
+        unused = 0;
+        if (!error) table->count++;
+    }
+    ss_copy_route(&out->route, &selected->route);
+    out->id = selected->id;
+    out->admitted = admitted;
+    out->parent_id = selected->parent_id;
+    out->source_port = selected->source_port;
+    __builtin_memcpy(out->system_source, selected->system_source, 16);
+    bpf_spin_unlock(&table->lock);
+    if (unused) bpf_obj_drop_impl(unused, 0);
+    bpf_obj_drop_impl(held, 0);
+    return error ? -1 : found == 2 ? 2 : 0;
+#else
     struct bpf_rb_node *removed = 0, *other_removed = 0;
     struct ss_node *unused = 0;
     int error = 0, found = 0;
     bpf_spin_lock(&table->lock);
     if (table->next_id >= SS_ID_LIMIT)
         error = -1;
-    else
+    else {
         candidate->id = ++table->next_id;
+        candidate->publication = candidate->id << 2;
+    }
     if (!error)
         other_removed = ss_probe(table, candidate, !table->active, &error);
     if (!error && !candidate->matched) {
@@ -591,6 +886,10 @@ static __noinline int ss_freeze(struct ss_table *table, const struct flow_key *k
     found = held->matched;
     ss_copy_route(&out->route, &held->route);
     out->id = held->id;
+    out->admitted = held->matched ? held->admitted : ss_node_admitted(held);
+    out->parent_id = held->parent_id;
+    out->source_port = held->source_port;
+    __builtin_memcpy(out->system_source, held->system_source, 16);
     bpf_spin_unlock(&table->lock);
     ss_drop_node(removed);
     ss_drop_node(other_removed);
@@ -598,6 +897,7 @@ static __noinline int ss_freeze(struct ss_table *table, const struct flow_key *k
         bpf_obj_drop_impl(unused, 0);
     bpf_obj_drop_impl(held, 0);
     return error ? -1 : found == 2 ? 2 : 0;
+#endif
 }
 
 extern struct bpf_rb_node *bpf_rbtree_first(struct bpf_rb_root *root) __ksym;
@@ -638,8 +938,14 @@ static __noinline void ss_collect(struct ss_state *state, struct ss_table *table
                         if (held) {
                             id = held->id;
                             expired = ss_expired(held, now);
-                            if (expired)
+                            if (expired) {
+#ifdef AP_BINDING_SNAPSHOT
+                                __u64 word = sa_read(&held->publication);
+                                expired = (word & 3) == SA_RETIRED || sa_retire(&held->publication, word);
+#else
                                 held->retiring = 1;
+#endif
+                            }
                         }
                     } else if (table->count)
                         table->count--;
@@ -669,3 +975,14 @@ static __noinline void ss_collect(struct ss_state *state, struct ss_table *table
         }
     __sync_lock_test_and_set(&table->gc_busy, 0);
 }
+
+#endif
+
+#ifndef AP_BINDING_SNAPSHOT
+static __always_inline int ss_freeze_for(struct ss_state *state, struct ss_table *table,
+                                          const struct flow_key *key, const struct cached_route *route,
+                                          struct ss_record *out) {
+    (void)state;
+    return ss_freeze(table, key, route, out);
+}
+#endif

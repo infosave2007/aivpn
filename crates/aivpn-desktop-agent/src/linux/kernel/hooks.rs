@@ -72,6 +72,7 @@ const LSM: &[&CStr] = &[
     c"prepare_connect",
     c"record_udp_reuse",
     c"route_clone",
+    c"route_request",
     c"route_mptcp_prepare_listener",
     c"route_mptcp_epoch",
     c"route_before_send",
@@ -79,6 +80,7 @@ const LSM: &[&CStr] = &[
 const TRACING: &[&CStr] = &[
     c"observe_owner",
     c"route_free",
+    c"route_request_free",
     c"forget_connection",
     c"route_mptcp_listen",
     c"route_mptcp_listen_done",
@@ -126,6 +128,16 @@ impl LoadedKernel {
         ] {
             attach_programs(&self, names, kind, &cgroup, &mut links, &mut pins)?;
         }
+        if self.uses_snapshot() {
+            attach_programs(
+                &self,
+                &[c"prepare_packet_dispatch"],
+                HookKind::Tracing,
+                &cgroup,
+                &mut links,
+                &mut pins,
+            )?;
+        }
         attach_network_guards(&self, &mut links, &mut pins)?;
         Ok(UnpublishedKernel {
             links,
@@ -137,7 +149,7 @@ impl LoadedKernel {
 fn verify_hook_coverage(programs: &LoadedKernel) -> io::Result<()> {
     let names = programs.root_program_names()?;
     let actual: BTreeSet<&CStr> = names.iter().map(|name| name.as_c_str()).collect();
-    let expected: BTreeSet<&CStr> = LSM
+    let mut expected: BTreeSet<&CStr> = LSM
         .iter()
         .chain(TRACING)
         .chain(CGROUP)
@@ -149,6 +161,9 @@ fn verify_hook_coverage(programs: &LoadedKernel) -> io::Result<()> {
             c"guard_final_output",
         ])
         .collect();
+    if programs.uses_snapshot() {
+        expected.extend([c"prepare_packet_dispatch", c"ensure_local_dispatch"]);
+    }
     if actual != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -187,12 +202,17 @@ fn attach_network_guards(
     links: &mut Links,
     pins: &mut Option<&mut super::pins::PinTransaction>,
 ) -> io::Result<()> {
-    for (name, hook, priority) in [
+    let mut guards = vec![
         (c"guard_profile_input", 0, -150),
         (c"guard_profile_forward", 2, -150),
         (c"guard_marked_output", 4, i32::MAX - 2),
         (c"guard_final_output", 4, i32::MAX - 1),
-    ] {
+    ];
+    if programs.uses_snapshot() {
+        // NF_IP_PRI_FILTER=0; anchor только гарантирует вызов dispatcher.
+        guards.push((c"ensure_local_dispatch", 3, 0));
+    }
+    for (name, hook, priority) in guards {
         let program = programs.program(name)?;
         for family in [libc::AF_INET, libc::AF_INET6] {
             let options = NetfilterOptions {

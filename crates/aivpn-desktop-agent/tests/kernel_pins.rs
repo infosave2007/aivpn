@@ -962,7 +962,7 @@ fn persisted_guards_survive_owner_drop_and_duplicate_installation() {
         },
         0
     );
-    assert_eq!(&metadata[..4], &3u32.to_ne_bytes());
+    assert_eq!(&metadata[..4], &4u32.to_ne_bytes());
     assert_eq!(&metadata[8..24], &namespace);
     assert_eq!(&metadata[24..56], &Sha256::digest(embedded_programs())[..]);
     assert!(

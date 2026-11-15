@@ -3,7 +3,7 @@ struct ct_record {
     struct cached_route route;
     struct flow_key key;
     __u64 epoch, id, network_namespace, device, last_seen;
-    __u32 ambiguous, reserved;
+    __u32 ambiguous, admitted;
 };
 struct ct_entry {
     __u32 lock, retired;

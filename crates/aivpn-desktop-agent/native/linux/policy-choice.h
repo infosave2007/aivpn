@@ -129,6 +129,9 @@ __noinline int choose_snapshot_policy(const struct process_state *state __arg_no
     struct ap_policy_view view = {0};
     int selected = bs_begin(&view, state->self.source.uid);
     if (selected < 0) return -1;
+    const struct bs_value *meta = bs_lookup(view.binding, BS_META, 0, 0, 0, 0);
+    if (!meta) return -1;
+    out->binding_epoch = meta->words[1];
     if (!selected) { out->decision.rule = AP_NO_RULE; return 0; }
 #else
 static __noinline int choose_flow_policy(const struct process_state *state,

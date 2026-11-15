@@ -87,6 +87,18 @@ fn rules(path: &str, action: Action, inherit: bool, outside: bool) -> Vec<RuleDo
         .collect()
 }
 fn selected_rules(profile: &str, variant: &str) -> Vec<RuleDocument> {
+    if variant.starts_with("admission-") {
+        let action = if variant == "admission-matrix" {
+            admission_action(&std::env::var("ADMISSION_BEFORE").unwrap(), profile)
+        } else if variant == "admission-system-block" {
+            Action::Block {}
+        } else {
+            Action::Vpn {
+                profile: profile.into(),
+            }
+        };
+        return rules(A, action, true, false);
+    }
     if variant.starts_with("exec-") {
         let source = fs::read_to_string("/lab/exec-policy.json").unwrap();
         let value: serde_json::Value =
@@ -176,6 +188,17 @@ fn selected_rules(profile: &str, variant: &str) -> Vec<RuleDocument> {
         }
     }
     selected
+}
+
+fn admission_action(name: &str, profile: &str) -> Action {
+    match name {
+        "SYSTEM" => Action::System {},
+        "VPN" => Action::Vpn {
+            profile: profile.into(),
+        },
+        "BLOCK" => Action::Block {},
+        _ => panic!("Неизвестный маршрут fixture"),
+    }
 }
 fn registry(authority: &Authority, profile: &str, variant: &str) -> PolicyRegistry {
     let mut registry = PolicyRegistry::new(Platform::Linux);
@@ -272,15 +295,15 @@ pub fn run() {
         )
         .unwrap();
     catalog.set_global_dns(&profile, &authority).unwrap();
-    let registry = registry(&authority, &profile, &variant);
-    let request = writer
+    let mut registry = registry(&authority, &profile, &variant);
+    let mut request = writer
         .selected_executables(&registry, &catalog, &authority, 1)
         .unwrap();
     let paths: BTreeSet<_> = registry
         .policies()
         .flat_map(|p| p.document().rules.iter())
         .filter_map(|r| match &r.application {
-            Selector::Executable { path } => Some(path.as_str()),
+            Selector::Executable { path } => Some(path.clone()),
             _ => None,
         })
         .collect();
@@ -360,21 +383,93 @@ pub fn run() {
         "SNAPSHOT_READY {}",
         serde_json::json!({"profile":profile_slot,"pins":PINS,"bindings":[],"records":frozen.record_count(),
         "manifest_digest":frozen.manifest_digest(),"bundle_digest":frozen.bundle_digest(),
+        "binding_tag":u64::from_ne_bytes(value[8..16].try_into().unwrap()),
         "fixture_model":match variant.as_str() {"modeled-history"=>"MODELED_HISTORY","modeled-owner-precedence"=>"MODELED_OWNER_PRECEDENCE",_=>"REAL_REGISTRY"},
         "aliases":manifest.aliases().iter().map(|a|serde_json::json!({"path":a.path(),"selector":a.selector().get(),"group":a.group().get(),"keys":a.negative_keys(),"owner":a.owner()})).collect::<Vec<_>>(),
         "embedded_sha256":format!("{:x}",Sha256::digest(embedded_snapshot_programs()))})
     );
     io::stdout().flush().unwrap();
-    assert_eq!(
-        io::stdin().lock().lines().next().unwrap().unwrap(),
-        "cleanup"
-    );
+    let mut refreshed = Vec::new();
+    for command in io::stdin().lock().lines() {
+        match command.unwrap().as_str() {
+            "cleanup" => break,
+            command
+                if variant.starts_with("admission-")
+                    && refreshed.is_empty()
+                    && (command == "refresh" || command.starts_with("policy:")) =>
+            {
+                if let Some(action) = command.strip_prefix("policy:") {
+                    let mut document = registry
+                        .policies()
+                        .find(|p| p.document().owner == Owner::LinuxUser { uid: 1000 })
+                        .unwrap()
+                        .document()
+                        .clone();
+                    let previous = document.generation;
+                    document.generation += 1;
+                    for rule in &mut document.rules {
+                        rule.action = admission_action(action, &profile);
+                    }
+                    let change = registry
+                        .prepare(document, &authority, Some(previous))
+                        .unwrap();
+                    registry.commit(change).unwrap();
+                    request = writer
+                        .selected_executables(&registry, &catalog, &authority, 2)
+                        .unwrap();
+                }
+                let files = paths
+                    .iter()
+                    .map(|path| {
+                        mounts
+                            .locate(ExecutableFile::open(Path::new(path)).unwrap())
+                            .unwrap()
+                    })
+                    .collect();
+                let held = unsafe { writer.stage_verified_bindings(&request, files) }.unwrap();
+                let next = writer.prepare_binding_snapshot(&request, &held).unwrap();
+                let next_fd = next.as_fd().as_raw_fd();
+                assert_eq!(
+                    unsafe {
+                        bpf_map_update_elem(
+                            root.as_raw_fd(),
+                            (&zero as *const u32).cast(),
+                            (&next_fd as *const i32).cast(),
+                            0,
+                        )
+                    },
+                    0
+                );
+                let mut meta = [0u64; 8];
+                assert_eq!(
+                    unsafe {
+                        bpf_map_lookup_elem(next_fd, key.as_ptr().cast(), meta.as_mut_ptr().cast())
+                    },
+                    0
+                );
+                let generation = registry
+                    .policies()
+                    .find(|p| p.document().owner == Owner::LinuxUser { uid: 1000 })
+                    .unwrap()
+                    .document()
+                    .generation;
+                println!(
+                    "SNAPSHOT_SWAPPED {}",
+                    serde_json::json!({"binding_tag":meta[1], "document_generation":generation,"bundle_digest":next.bundle_digest()})
+                );
+                io::stdout().flush().unwrap();
+                refreshed.push((held, next));
+            }
+            other => panic!("Неизвестная команда fixture: {other}"),
+        }
+    }
     drop(root);
     drop(writer);
     fs::remove_dir_all(PINS).unwrap();
     drop(frozen);
     drop(corrupt);
     fs::remove_dir_all(RETENTIONS).unwrap();
+    drop(refreshed);
     drop(staged);
     fs::remove_dir_all(ROOT).unwrap();
     println!("SNAPSHOT_CLEANED");

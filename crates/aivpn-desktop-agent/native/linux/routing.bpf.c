@@ -786,7 +786,7 @@ SEC("socket") int reap_tcp_routes(struct __sk_buff *packet) {
 }
 struct tcp_route_snapshot {
     struct cached_route route;
-    __u64 cookie, epoch, expires, sequence;
+    __u64 cookie, epoch, expires, sequence, id;
     __u32 alive, reserved;
 };
 /* Живые читатели не конкурируют с ACK за CAS записи исходящего пакета. */
@@ -799,6 +799,7 @@ static __noinline int tcp_route_read(struct tcp_tuple_route *entry, __u64 now,
         ss_copy_route(&out->route, &entry->route);
         out->cookie = entry->cookie;
         out->epoch = entry->epoch;
+        out->id = entry->id;
         out->expires = entry->expires;
         bpf_rcu_read_lock();
         struct ss_lifetime *token = entry->lifetime;
@@ -818,7 +819,8 @@ static __noinline int tcp_route_unchanged(struct tcp_tuple_route *entry, struct 
                                           const struct ar_record *record, __u64 now) {
     struct tcp_route_snapshot saved = {};
     return tcp_route_read(entry, now, &saved) && saved.alive && saved.cookie == state->cookie &&
-           saved.epoch == record->epoch && route_choice_equal(&saved.route, &record->flow.route) &&
+           saved.epoch == record->epoch && saved.id == record->flow.id &&
+           route_choice_equal(&saved.route, &record->flow.route) &&
            saved.route.network_generation == record->flow.route.network_generation &&
            saved.route.system_device == record->flow.route.system_device &&
            saved.expires > now + TCP_TUPLE_LIFETIME_NS - 1000000000ULL;
@@ -826,6 +828,10 @@ static __noinline int tcp_route_unchanged(struct tcp_tuple_route *entry, struct 
 /* Запись удерживает только ссылку на время жизни, а не личность или граф сокета. */
 static __noinline int remember_tcp_tuple(const struct tcp_tuple *tuple, struct ss_state *state,
                                          const struct ar_record *record) {
+#ifdef AP_BINDING_SNAPSHOT
+    if (!record->flow.admitted)
+        return -1;
+#endif
     const struct cached_route *cached = &record->flow.route;
     __u64 cookie = state->cookie, epoch = record->epoch, now = bpf_ktime_get_ns();
     struct tcp_tuple_route *old = bpf_map_lookup_elem(&tcp_routes, tuple);
@@ -855,7 +861,7 @@ static __noinline int remember_tcp_tuple(const struct tcp_tuple *tuple, struct s
         bpf_obj_drop_impl(token, 0);
         goto reject;
     }
-    if (!old->lifetime || old->cookie != cookie || old->epoch != epoch ||
+    if (!old->lifetime || old->cookie != cookie || old->epoch != epoch || old->id != record->flow.id ||
         !route_choice_equal(&old->route, cached) ||
         old->route.network_generation != cached->network_generation ||
         old->route.system_device != cached->system_device ||
@@ -863,6 +869,7 @@ static __noinline int remember_tcp_tuple(const struct tcp_tuple *tuple, struct s
         ss_copy_route(&old->route, cached);
         old->cookie = cookie;
         old->epoch = epoch;
+        old->id = record->flow.id;
         old->expires = now + TCP_TUPLE_LIFETIME_NS;
         struct ss_lifetime *previous = bpf_kptr_xchg(&old->lifetime, token);
         if (previous)
@@ -958,6 +965,10 @@ struct admission_work {
     __u32 busy, reserved;
     struct flow_key key;
     __u64 tag, epoch;
+#ifdef AP_BINDING_SNAPSHOT
+    struct ar_record record;
+    struct tcp_tuple tuple;
+#endif
 };
 #include "packet-output-state.h"
 
@@ -985,12 +996,18 @@ static __always_inline __u64 device_identity(const struct net_device *device) {
     return BPF_CORE_READ(device, dev.kobj.sd, id);
 }
 struct nf_hook_state {
+    __u8 hook, pf;
+    struct sock *sk;
     struct net *net;
     const struct net_device *out;
     const struct net_device *in;
 } __attribute__((preserve_access_index));
 struct sk_buff {
+    __u8 *head;
+    __u32 tail;
+    __u16 network_header;
     __u32 mark;
+    int skb_iif;
     struct net_device *dev;
     unsigned long _nfct;
 } __attribute__((preserve_access_index));
@@ -1010,6 +1027,22 @@ static __always_inline __u32 owned_interface_profile(__u64 network_namespace,
                ? *slot
                : 0;
 }
+#ifdef AP_BINDING_SNAPSHOT
+struct sock_common___request {
+    struct possible_net_t skc_net;
+} __attribute__((preserve_access_index));
+struct sock___request {
+    struct sock_common___request __sk_common;
+} __attribute__((preserve_access_index));
+static __noinline int request_interface_allowed(struct sk_buff *packet, struct sock *socket) {
+    /* TCP очищает skb->dev перед inet_conn_request; входной индекс остается в skb_iif. */
+    struct interface_key key = {
+        .network_namespace = BPF_CORE_READ((struct sock___request *)socket, __sk_common.skc_net.net, net_cookie),
+        .interface_index = (__u32)BPF_CORE_READ(packet, skb_iif),
+    };
+    return key.interface_index && !bpf_map_lookup_elem(&interface_profiles, &key);
+}
+#endif
 SEC("socket") int match_owned_input(struct __sk_buff *packet) {
     const struct net_device *device = packet_device(packet);
     return owned_interface_profile(BPF_CORE_READ(device, nd_net.net, net_cookie), device) != 0;
@@ -1023,7 +1056,12 @@ static __noinline int validate_output(struct __sk_buff *packet, __u64 action,
                                .mark = packet->mark};
         if (bpf_map_lookup_elem(&mark_profiles, &key))
             return 0;
+#ifdef AP_BINDING_SNAPSHOT
+        (void)admission;
+        return 1;
+#else
         return observe_connection(packet, action, admission);
+#endif
     }
     if (action < 2)
         return 0;
@@ -1049,8 +1087,13 @@ static __noinline int validate_output(struct __sk_buff *packet, __u64 action,
                 return 0;
     } else
         return 0;
+#ifdef AP_BINDING_SNAPSHOT
+    return 1;
+#else
     return observe_connection(packet, action, admission);
+#endif
 }
+#ifndef AP_BINDING_SNAPSHOT
 static __noinline int finish_output_admission(const struct admission_work *work, __u64 action,
                                               int allowed) {
     if (action == 0)
@@ -1064,6 +1107,35 @@ static __noinline int finish_output_admission(const struct admission_work *work,
         return 0;
     return cc_packet_admission(entry, work->tag, allowed);
 }
+#else
+static __noinline int finish_output_admission(struct __sk_buff *packet,
+                                               struct admission_work *work, int allowed) {
+    if (!work->key.protocol) return allowed;
+    if (!allowed) return 0;
+    struct bpf_sock *socket = packet->sk;
+    struct ss_state *state = socket ? bpf_sk_storage_get(&socket_states, socket, 0, 0) : 0;
+    if (!state) return 0;
+    struct ar_work *scratch = route_slot(0);
+    if (!scratch) scratch = route_slot(1);
+    if (!scratch) scratch = route_slot(2);
+    if (!scratch) scratch = route_slot(3);
+    if (!scratch) return 0;
+    int result = 0;
+    struct cc_snapshot *current = &scratch->cached;
+    if (ar_read(&work->key, current) != 1 || current->admission != 1 ||
+        current->epoch != work->record.epoch || current->id != work->record.flow.id ||
+        !route_choice_equal(&current->route, &work->record.flow.route)) goto done;
+    work->record.flow.admitted = 1;
+    if (work->key.protocol == 6) {
+        if (remember_tcp_tuple(&work->tuple, state, &work->record) ||
+            remember_socket_tuple(packet, state, &work->record)) goto done;
+    }
+    result = 1;
+done:
+    __sync_lock_test_and_set(&scratch->busy, 0);
+    return result;
+}
+#endif
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __uint(max_entries, 4);
@@ -1089,6 +1161,10 @@ static __noinline void capture_output_admission(struct __sk_buff *packet,
     __builtin_memset(&work->key, 0, sizeof(work->key));
     work->tag = 0;
     work->epoch = 0;
+#ifdef AP_BINDING_SNAPSHOT
+    (void)packet;
+
+#else
     if (packet_key(packet, &work->key, 0, 0) || work->key.protocol != 17) {
         work->key.protocol = 0;
         return;
@@ -1104,7 +1180,9 @@ static __noinline void capture_output_admission(struct __sk_buff *packet,
     if ((after >> 2) == (tag >> 2) && (after & 3) != 3 && entry->cookie == work->key.cookie &&
         entry->id == (tag >> 2))
         work->tag = tag;
+#endif
 }
+#ifndef AP_BINDING_SNAPSHOT
 static __noinline int reject_output_without_work(struct __sk_buff *packet) {
     struct flow_key key = {};
     if (packet_key(packet, &key, 0, 0) || key.protocol != 17)
@@ -1114,21 +1192,38 @@ static __noinline int reject_output_without_work(struct __sk_buff *packet) {
         cc_packet_admission(entry, __sync_fetch_and_add(&entry->admission, 0), 0);
     return 0;
 }
+#endif
 SEC("cgroup_skb/egress")
 int guard_output(struct __sk_buff *packet) {
     struct admission_work *work = admission_begin();
     if (!work) {
+#ifdef AP_BINDING_SNAPSHOT
+        return 0;
+#else
         __u64 action = packet_route(packet, 0);
         return action == 0 ? validate_output(packet, action, 0)
                            : reject_output_without_work(packet);
+#endif
     }
     capture_output_admission(packet, work);
     __u64 action = packet_route(packet, work);
     int allowed = validate_output(packet, action, work);
+#ifdef AP_BINDING_SNAPSHOT
+    allowed = finish_output_admission(packet, work, allowed);
+    if (allowed)
+        allowed = observe_connection(packet, action, work);
+#else
     if (work->key.protocol == 17)
         allowed = finish_output_admission(work, action, allowed);
+#endif
     __sync_lock_test_and_set(&work->busy, 0);
+#ifdef AP_BINDING_SNAPSHOT
+    /* Global helper не переносит доказанный диапазон результата в вызывающий hook. */
+    asm volatile("" : "+r"(allowed));
+    return allowed == 1;
+#else
     return allowed;
+#endif
 }
 struct early_work {
     struct flow_key key;
@@ -1163,7 +1258,11 @@ static __always_inline __u64 early_packet_decision(struct __sk_buff *packet, str
     int found = ar_read(&work->key, &work->snapshot);
     if (found < 0)
         return 1;
-    if (found && work->key.protocol == 17 && work->snapshot.admission == 0) {
+    if (found && work->snapshot.admission == 0 && work->key.protocol == 17
+#ifdef AP_BINDING_SNAPSHOT
+        && 0
+#endif
+    ) {
         const struct process_state *subject = bpf_map_lookup_elem(&routing_subjects, &work->key.cookie);
         if (!subject)
             return 1;
@@ -1488,31 +1587,17 @@ static __noinline int approved_icmp(struct bpf_nf_ctx *context, __u32 slot, unsi
     }
     return approved_connection_input(context, slot, family, 1);
 }
-SEC("netfilter") int guard_profile_input(struct bpf_nf_ctx *context) {
-    __u32 input_profile =
-        owned_interface_profile(BPF_CORE_READ(context->state, net, net_cookie), context->state->in);
-    int owned = input_profile != 0;
-    struct tcp_tuple packet = {0}, reverse = {0};
-    int parsed = netfilter_tcp_tuple(context, &packet);
-    if (parsed) {
-        if (!owned)
-            return 1;
-        if (parsed < 0)
-            return 0;
-        if (packet.protocol == 17)
-            return approved_connection_input(context, input_profile, packet.family, 0);
-        if (packet.protocol == 1 || packet.protocol == 58)
-            return approved_icmp(context, input_profile, packet.family);
-        return 0;
-    }
-    reverse.netns = packet.netns;
-    reverse.family = packet.family;
-    reverse.protocol = packet.protocol;
-    reverse.zone = packet.zone;
-    reverse.source_port = packet.destination_port;
-    reverse.destination_port = packet.source_port;
-    __builtin_memcpy(reverse.source, packet.destination, 16);
-    __builtin_memcpy(reverse.destination, packet.source, 16);
+static __noinline int guard_tcp_input(struct bpf_nf_ctx *context,
+                                       const struct tcp_tuple *packet, int owned) {
+    struct tcp_tuple reverse = {};
+    reverse.netns = packet->netns;
+    reverse.family = packet->family;
+    reverse.protocol = packet->protocol;
+    reverse.zone = packet->zone;
+    reverse.source_port = packet->destination_port;
+    reverse.destination_port = packet->source_port;
+    __builtin_memcpy(reverse.source, packet->destination, 16);
+    __builtin_memcpy(reverse.destination, packet->source, 16);
     struct tcp_tuple_route *entry = bpf_map_lookup_elem(&tcp_routes, &reverse);
     if (!entry)
         return !owned;
@@ -1531,6 +1616,26 @@ SEC("netfilter") int guard_profile_input(struct bpf_nf_ctx *context) {
            profile->device_identity &&
            profile->device_identity == device_identity(context->state->in);
 }
+SEC("netfilter") int guard_profile_input(struct bpf_nf_ctx *context) {
+    __u32 input_profile =
+        owned_interface_profile(BPF_CORE_READ(context->state, net, net_cookie), context->state->in);
+    int owned = input_profile != 0;
+    struct tcp_tuple packet = {};
+    int parsed = netfilter_tcp_tuple(context, &packet);
+    if (parsed) {
+        if (!owned)
+            return 1;
+        if (parsed < 0)
+            return 0;
+        if (packet.protocol == 17)
+            return approved_connection_input(context, input_profile, packet.family, 0);
+        if (packet.protocol == 1 || packet.protocol == 58)
+            return approved_icmp(context, input_profile, packet.family);
+        return 0;
+    }
+    return guard_tcp_input(context, &packet, owned);
+}
+
 SEC("netfilter") int guard_profile_forward(struct bpf_nf_ctx *context) {
     return owned_interface_profile(BPF_CORE_READ(context->state, net, net_cookie),
                                    context->state->in)
@@ -1593,9 +1698,20 @@ SEC("netfilter") int guard_marked_output(struct bpf_nf_ctx *context) {
     }
     return 1;
 }
+#ifdef AP_BINDING_SNAPSHOT
+#include "snapshot-output.h"
+#endif
 SEC("netfilter") int guard_final_output(struct bpf_nf_ctx *context) {
     struct tcp_tuple tuple = {0};
-    if (netfilter_tcp_tuple(context, &tuple))
+    int parsed = netfilter_tcp_tuple(context, &tuple);
+#ifdef AP_BINDING_SNAPSHOT
+    if (parsed >= 0 && (tuple.protocol == 6 || tuple.protocol == 17)) {
+        int allowed = snapshot_final_output(context, &tuple);
+        if (allowed >= 0)
+            return allowed;
+    }
+#endif
+    if (parsed)
         return 1;
     struct tcp_tuple_route *entry = bpf_map_lookup_elem(&tcp_routes, &tuple);
     if (!entry)

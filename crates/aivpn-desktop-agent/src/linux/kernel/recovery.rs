@@ -116,7 +116,7 @@ fn completed_pin(directory: &File, name: &CStr) -> io::Result<OwnedFd> {
 fn verify_metadata(fd: &OwnedFd, namespace: [u8; 16], mode: super::BindingMode) -> io::Result<()> {
     let metadata = read_array::<64>(fd)?;
     let mut expected = [0u8; 64];
-    expected[..4].copy_from_slice(&3u32.to_ne_bytes());
+    expected[..4].copy_from_slice(&4u32.to_ne_bytes());
     expected[4..8].copy_from_slice(&mode.code().to_ne_bytes());
     expected[8..24].copy_from_slice(&namespace);
     expected[24..56].copy_from_slice(&Sha256::digest(mode.image()));
