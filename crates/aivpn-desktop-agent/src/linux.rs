@@ -8,6 +8,7 @@ mod filesystem;
 pub use filesystem::{LocatedExecutable, MountSnapshot};
 
 mod worker;
+pub mod worker_protocol;
 pub use worker::restrict_packet_worker;
 
 #[cfg(feature = "linux-kernel")]

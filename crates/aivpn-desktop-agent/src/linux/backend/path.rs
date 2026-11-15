@@ -5,21 +5,11 @@ use serde_json::Value;
 use std::{
     fs,
     io::{Read, Write},
-    net::Ipv4Addr,
     os::fd::OwnedFd,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct NetworkAssignment {
-    pub client_ip: Ipv4Addr,
-    pub server_vpn_ip: Ipv4Addr,
-    pub prefix_len: u8,
-    pub mtu: u16,
-    pub mdh_len: u16,
-}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[derive(Clone)]
@@ -57,7 +47,7 @@ pub(super) struct DataPath {
     tunnel: Option<OwnedTunnel>,
     matcher: Option<OwnedFd>,
     tcx: Option<OwnedFd>,
-    network: Option<NetworkAssignment>,
+    network: Option<InterfaceAssignment>,
     poisoned: bool,
 }
 
@@ -211,7 +201,7 @@ impl DataPath {
             .as_ref()
             .ok_or_else(|| io::ErrorKind::NotConnected.into())
     }
-    pub(super) fn stage_network(&mut self, network: NetworkAssignment) -> io::Result<()> {
+    pub(super) fn stage_network(&mut self, network: InterfaceAssignment) -> io::Result<()> {
         if network.prefix_len > 32
             || !(576..=9000).contains(&network.mtu)
             || network.client_ip.is_unspecified()
@@ -635,7 +625,7 @@ impl DataPath {
         }
         Ok(())
     }
-    fn verify_assignment(&self, network: NetworkAssignment) -> io::Result<()> {
+    fn verify_assignment(&self, network: InterfaceAssignment) -> io::Result<()> {
         let tunnel = self.tunnel()?;
         tunnel.verify()?;
         let links = json("ip", &["-j", "addr", "show", "dev", tunnel.name()])?;

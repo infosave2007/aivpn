@@ -1,5 +1,5 @@
 //! Только служба создает сеанс и связывает приватный канал с собственным Child.
-use super::{backend::NetworkAssignment, LinuxRoutingBackend};
+use super::{worker_protocol::WorkerEvent, LinuxRoutingBackend};
 use crate::{
     control::Control,
     protocol::{BackendState, Request, Response},
@@ -7,7 +7,6 @@ use crate::{
     unix::LocalStream,
 };
 use aivpn_desktop_policy::{Authority, ProfileAssignment, ProfileLease};
-use serde::Deserialize;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
@@ -68,34 +67,6 @@ pub enum WorkerProgress {
     Assigned { generation: u64 },
     Disconnected,
     Exited,
-}
-#[derive(Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
-enum WorkerEvent {
-    Transport {
-        generation: u64,
-        peer: SocketAddr,
-    },
-    Assignment {
-        generation: u64,
-        network: NetworkAssignment,
-    },
-    Reconnecting {
-        generation: u64,
-    },
-    Disconnected {
-        generation: u64,
-    },
-}
-impl WorkerEvent {
-    fn generation(&self) -> u64 {
-        match self {
-            Self::Transport { generation, .. }
-            | Self::Assignment { generation, .. }
-            | Self::Reconnecting { generation }
-            | Self::Disconnected { generation } => *generation,
-        }
-    }
 }
 
 struct WorkerHome(PathBuf);

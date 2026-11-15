@@ -8,7 +8,10 @@ use aivpn_common::{
     network_config::ClientNetworkConfig,
     transport::SocketGuard,
 };
-use aivpn_desktop_agent::{linux::restrict_packet_worker, unix::LocalStream};
+use aivpn_desktop_agent::{
+    linux::{restrict_packet_worker, worker_protocol::InterfaceAssignment},
+    unix::LocalStream,
+};
 use base64::Engine;
 use std::{
     io,
@@ -107,8 +110,15 @@ impl SocketGuard for ServiceChannel {
 
 impl ConfirmedAssignment for ServiceChannel {
     fn confirmed_assignment(&self, config: &ClientNetworkConfig) -> Result<()> {
+        let assignment = InterfaceAssignment {
+            client_ip: config.client_ip,
+            server_vpn_ip: config.server_vpn_ip,
+            prefix_len: config.prefix_len,
+            mtu: config.mtu,
+            mdh_len: config.mdh_len,
+        };
         self.call(
-            serde_json::json!({"event":"assignment","network":config}),
+            serde_json::json!({"event":"assignment","network":assignment}),
             None,
         )
     }
@@ -267,4 +277,79 @@ pub fn run() -> Result<()> {
     let _ = observer.join();
     let _ = channel.call(serde_json::json!({"event":"disconnected"}), None);
     result
+}
+
+#[cfg(test)]
+mod assignment_tests {
+    use super::*;
+    use aivpn_common::network_config::VpnNetworkConfig;
+    use aivpn_desktop_agent::linux::worker_protocol::WorkerEvent;
+
+    fn round_trip(keepalive: Option<u8>) {
+        let network = VpnNetworkConfig {
+            server_vpn_ip: "10.77.0.1".parse().unwrap(),
+            prefix_len: 24,
+            mtu: 1280,
+            ..Default::default()
+        };
+        let mut config = network.client_config("10.77.0.2".parse().unwrap()).unwrap();
+        config.keepalive_secs = keepalive;
+        config.validate().unwrap();
+        let original = config.clone();
+        let (worker, service) = UnixStream::pair().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut service = LocalStream::new(service);
+            let frame = service.receive(Some(Duration::from_secs(5))).unwrap();
+            assert!(frame.descriptors.is_empty());
+            let event = serde_json::from_slice::<WorkerEvent>(&frame.payload);
+            let value: serde_json::Value = serde_json::from_slice(&frame.payload).unwrap();
+            let mut unknown_event = value.clone();
+            unknown_event["not_allowed"] = true.into();
+            assert!(serde_json::from_value::<WorkerEvent>(unknown_event).is_err());
+            let mut unknown_assignment = value;
+            unknown_assignment["network"]["not_allowed"] = true.into();
+            assert!(serde_json::from_value::<WorkerEvent>(unknown_assignment).is_err());
+            service
+                .send(if event.is_ok() { b"ACK" } else { b"REJECT" }, &[])
+                .unwrap();
+            event.map_err(|error| error.to_string())
+        });
+        let channel = ServiceChannel {
+            stream: Arc::new(Mutex::new(LocalStream::new(worker))),
+            generation: 7,
+            peer: "192.0.2.1:443".parse().unwrap(),
+        };
+        let result = channel.confirmed_assignment(&config);
+        let event = reader.join().unwrap();
+        assert!(
+            event.is_ok(),
+            "Служба отклонила настоящий assignment: {:?}",
+            event.err()
+        );
+        let WorkerEvent::Assignment {
+            generation,
+            network,
+        } = event.unwrap()
+        else {
+            panic!("Чужое событие");
+        };
+        assert!(result.is_ok());
+        assert_eq!(generation, 7);
+        assert_eq!(network.client_ip, config.client_ip);
+        assert_eq!(network.server_vpn_ip, config.server_vpn_ip);
+        assert_eq!(network.prefix_len, config.prefix_len);
+        assert_eq!(network.mtu, config.mtu);
+        assert_eq!(network.mdh_len, config.mdh_len);
+        assert_eq!(config, original);
+    }
+
+    #[test]
+    fn assignment_without_keepalive_crosses_service_codec() {
+        round_trip(None);
+    }
+
+    #[test]
+    fn assignment_with_keepalive_crosses_service_codec() {
+        round_trip(Some(10));
+    }
 }

@@ -1,5 +1,6 @@
 //! Конкретный writer Linux. Полный DNS gate здесь не заявляется.
 pub(super) mod path;
+use super::worker_protocol::InterfaceAssignment;
 use super::{
     kernel::{KernelWriter, ProfilePath},
     ExecutableFile, MountSnapshot, OwnedTunnel,
@@ -9,7 +10,6 @@ use crate::{
     state::{StateDirectory, StateFile},
 };
 use aivpn_desktop_policy::{Authority, Owner, ProfileCatalog, Selector};
-pub(crate) use path::NetworkAssignment;
 use std::{collections::BTreeSet, io, path::Path};
 
 pub struct LinuxRoutingBackend {
@@ -107,7 +107,7 @@ impl LinuxRoutingBackend {
         self.transport = None;
         Ok(())
     }
-    pub(crate) fn confirm_assignment(&mut self, network: NetworkAssignment) -> io::Result<()> {
+    pub(crate) fn confirm_assignment(&mut self, network: InterfaceAssignment) -> io::Result<()> {
         self.writer.block_profiles()?;
         self.path.stage_network(network)
     }
