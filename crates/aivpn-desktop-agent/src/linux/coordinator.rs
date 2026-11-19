@@ -167,7 +167,10 @@ impl LinuxCoordinator {
                         .map_err(|_| ErrorCode::InvalidRequest)?;
                     self.start_profile(profile, authority, config)
                         .map(|_| Reply::Done {})
-                        .map_err(runtime_error)
+                        .map_err(|error| {
+                            eprintln!("Не удалось запустить VPN-профиль: {error}");
+                            runtime_error(error)
+                        })
                 }),
             ControlCommand::StopProfile { profile } => self
                 .control

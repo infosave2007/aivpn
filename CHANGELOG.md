@@ -4,10 +4,17 @@
 
 ### Added
 
+- **Unified desktop image** - Linux CLI/GUI and Windows embed the ordinary client, application routing controls, service and restricted worker. Built-in setup and app-routing install commands replace separate helper packages. Standard desktop builds explicitly enable the optional app-routing feature; plain Cargo builds leave it disabled.
+
 - **Explicit split controls** - Linux CLI/GUI, Windows, Android, iOS and macOS can disable split tunneling without deleting saved applications, networks or domain exceptions. Disabled application policies use their selected DNS VPN profile for all traffic and remain fail-closed. Older saved configurations retain their behavior. OpenWrt and MikroTik launchers pass the explicit client setting.
 - **iOS 15 compatibility** - compatible navigation, form and share controls, preserved plist/entitlement files, shared Keychain access and a numeric NetworkExtension remote address. Build 11 fixes are integrated with the current tunnel resource cleanup.
 
 ### Fixed
+
+- **Linux system utilities** - privileged network roles locate trusted utilities in both bin and sbin and preserve multicall command names.
+
+- **Unified client installation** - Linux updates detect an existing routing service after elevation and retain registrations. Windows preserves executable read permissions, quotes service commands correctly and restores the previous image, receipt and service after a failed update, including migration from separate helpers. Ordinary Linux clients no longer require a separate libbpf runtime package.
+- **Local server routes** - full-tunnel Linux connections choose the actual route to a server on a directly connected network instead of assuming the default gateway.
 
 - **Windows disconnect right after connecting** - interface-change notifications raised by the client's own Wintun adapter no longer trigger a reconnect. Notifications from other interfaces, unattributed ones and an overflowed queue still reconnect (#96, #98).
 
@@ -64,6 +71,10 @@
 - **Android network handover** - DNS and protected sockets use the same physical network for each connection attempt. Network changes also interrupt an unfinished handshake; capability callbacks and registration checks prevent missed switches and stale events. The VPN reports its actual underlying network to Android.
 
 ### Security
+
+- **Privileged desktop boundaries** - the cached Linux helper controls only its own TUN, routes and assigned socket mark; it cannot clear another user's firewall or interpret arbitrary command batches. Windows restricts initial DLL loading to the system directory and rejects linked log files before truncation. An interrupted GUI lets its elevated client clean up while retaining the kill switch. Updated rustix to 1.1.6 for its extended-attribute memory safety fix.
+
+- **Desktop privileges** - Linux GUI no longer needs file capabilities: a constrained process of the same image transfers TUN over an authenticated local channel and handles network operations. Windows GUI stays unelevated; UAC raises a separate process with SID, PID and image verification. Installation migration verifies hashes, preserves policies and refuses a silent protection downgrade by a build without app-routing.
 
 - **Dependency fixes** - `quinn-proto` 0.11.19 and `quinn-udp` 0.5.16 (RUSTSEC-2026-0523, RUSTSEC-2026-0524, RUSTSEC-2026-0538); `russh` 0.65.2 (RUSTSEC-2026-0492, RUSTSEC-2026-0495). The SSH install wizard keeps trust-on-first-use pinning; a certified host key is pinned by the key it certifies.
 

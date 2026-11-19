@@ -6,6 +6,8 @@
 //! SECURITY NOTE: The device public key (X25519) must NEVER be shown in the UI.
 //! Exposing it would allow correlation attacks linking the user's device to VPN sessions.
 
+#[cfg(windows)]
+use aivpn_client::classic_windows::ClientProcess as Child;
 use base64::Engine as _;
 use std::path::PathBuf;
 #[cfg(not(windows))]
@@ -38,6 +40,9 @@ mod connection_status_tests {
             c.arg("5");
             c
         };
+        #[cfg(windows)]
+        return Child::spawn(&mut command, false).unwrap();
+        #[cfg(not(windows))]
         command.spawn().unwrap()
     }
 
@@ -172,9 +177,6 @@ pub struct VpnManager {
     managed_profile: Option<String>,
     #[cfg(windows)]
     managed_administration: Option<aivpn_desktop_agent::client::SessionTarget>,
-    #[cfg(windows)]
-    child: Option<aivpn_client::classic_windows::ClientProcess>,
-    #[cfg(not(windows))]
     child: Option<Child>,
     status_rx: Option<std::sync::mpsc::Receiver<String>>,
     terminal_status_error: bool,
@@ -724,11 +726,10 @@ impl VpnManager {
                         }
                     });
                 }
-                // Assign the client to the kill-on-close Job Object so it dies with the
-                // GUI even on an abnormal exit that skips Drop. Best-effort — on failure
-                // the child still runs, just without the crash-cleanup guarantee.
+                // Повышенный процесс завершает сеть через канал владельца. Job нужен
+                // только обычному дочернему процессу, иначе он прервет эту очистку.
                 #[cfg(windows)]
-                if let Some(job) = self.job_handle {
+                if let Some(job) = self.job_handle.filter(|_| !child.is_elevated_child()) {
                     use std::os::windows::io::AsRawHandle;
                     use winapi::um::jobapi2::AssignProcessToJobObject;
                     let h = child.as_raw_handle();
@@ -898,10 +899,20 @@ impl VpnManager {
         }
 
         if let Some(ref mut child) = self.child {
-            let _ = child.kill();
-            if child.wait().is_ok_and(|status| status.success()) {
-                self.kill_switch_active = false;
-                let _ = std::fs::remove_file(Self::kill_switch_marker_path());
+            if let Err(error) = child.kill() {
+                self.last_error = Some(format!("Не подтверждена остановка клиента: {error}"));
+                return;
+            }
+            match child.wait() {
+                Ok(status) if status.success() => {
+                    self.kill_switch_active = false;
+                    let _ = std::fs::remove_file(Self::kill_switch_marker_path());
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    self.last_error = Some(format!("Не подтверждена остановка клиента: {error}"));
+                    return;
+                }
             }
         }
         self.child = None;

@@ -36,6 +36,11 @@ fn capabilities_report_the_compiled_routing_support() {
         cfg!(feature = "desktop-service")
     );
     assert_eq!(value["app_routing"]["readiness_checked"], false);
+    assert_eq!(value["platform"], std::env::consts::OS);
+    assert_eq!(
+        value["app_routing"]["readiness_command"],
+        serde_json::json!(["app-routing", "status"])
+    );
 }
 
 #[test]
@@ -104,4 +109,41 @@ fn network_helper_does_not_reinterpret_a_second_role() {
         .unwrap();
     assert_eq!(result.status.code(), Some(64), "{:?}", result);
     assert!(result.stdout.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cached_helper_role_rejects_the_legacy_stdin_batch() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aivpn-client"))
+        .arg("__network-helper")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"ip link set dev eth0 mtu 9000\n");
+    let result = child.wait_with_output().unwrap();
+    assert_eq!(result.status.code(), Some(64), "{:?}", result);
+    assert!(result.stdout.is_empty());
+}
+
+#[cfg(all(feature = "desktop-service", target_os = "linux"))]
+#[test]
+fn ordinary_client_does_not_require_a_libbpf_runtime_package() {
+    let output = Command::new("readelf")
+        .args(["--dynamic", env!("CARGO_BIN_EXE_aivpn-client")])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let dependencies = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !dependencies.contains("Shared library: [libbpf.so"),
+        "{dependencies}"
+    );
 }

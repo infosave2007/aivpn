@@ -4,10 +4,10 @@ from pathlib import Path
 import vertical_probe as v
 import lifecycle_probe as l
 
-CTL='/usr/bin/aivpn-app-control'
+CTL=['/usr/libexec/aivpn/aivpn','app-routing']
 
 def cli(arguments,uid=1000,success=True):
-    result=subprocess.run([CTL,*arguments],user=uid,group=uid,extra_groups=[],capture_output=True,text=True,timeout=15,env=os.environ|{'HOME':('/home/cli-fixture' if uid==1000 else '/home/cli-fixture-'+str(uid))})
+    result=subprocess.run([*CTL,*arguments],user=uid,group=uid,extra_groups=[],capture_output=True,text=True,timeout=15,env=os.environ|{'HOME':('/home/cli-fixture' if uid==1000 else '/home/cli-fixture-'+str(uid))})
     if success:
         assert result.returncode==0,{'operation':arguments[0],'code':result.returncode,'error':result.stderr[-1200:]}
         return json.loads(result.stdout)
@@ -42,7 +42,7 @@ def main():
         listener.bind(str(runtime/'control.sock'));os.chmod(runtime/'control.sock',0o666);listener.listen(32)
         fd=listener.fileno()
         stream=Path('/run/routing-service.log').open('wb')
-        launch="import os,sys; fd=int(sys.argv[1]); os.dup2(fd,3,inheritable=True); os.close(fd) if fd!=3 else None; os.environ.update(LISTEN_PID=str(os.getpid()),LISTEN_FDS='1'); os.execve('/usr/bin/aivpn-routing-service',['aivpn-routing-service','--dns-provider','file','--dns-upstream','198.18.0.53:53'],os.environ)"
+        launch="import os,sys; fd=int(sys.argv[1]); os.dup2(fd,3,inheritable=True); os.close(fd) if fd!=3 else None; os.environ.update(LISTEN_PID=str(os.getpid()),LISTEN_FDS='1'); os.execve('/usr/libexec/aivpn/aivpn',['aivpn','__routing-service','--dns-provider','file','--dns-upstream','198.18.0.53:53'],os.environ)"
         service=subprocess.Popen(['/usr/bin/python3','-c',launch,str(fd)],pass_fds=(fd,),stdout=stream,stderr=subprocess.STDOUT)
         deadline=time.monotonic()+25
         while True:

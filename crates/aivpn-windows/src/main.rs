@@ -39,18 +39,17 @@ fn main() -> std::process::ExitCode {
     if let Some(code) = aivpn_client::entry::dispatch(aivpn_client::entry::DefaultMode::Gui) {
         return code;
     }
-    run_gui();
-    std::process::ExitCode::SUCCESS
+    run_gui()
 }
 
 #[cfg(windows)]
-fn run_gui() {
+fn run_gui() -> std::process::ExitCode {
     use eframe::egui;
     use localization::AppSettings;
 
     if claim_single_instance_mutex() {
         focus_existing_instance();
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
 
     let settings = AppSettings::load();
@@ -95,7 +94,9 @@ fn run_gui() {
         if let Some(p) = startup_log {
             let _ = std::fs::write(p, format!("startup error: {e}\n"));
         }
+        return std::process::ExitCode::FAILURE;
     }
+    std::process::ExitCode::SUCCESS
 }
 
 // ── Tray handles ───────────────────────────────────────────────────────────

@@ -62,7 +62,7 @@ pub fn run(
         profile,
         authority,
         WorkerConfiguration::open(connection)?.with_local_identity()?,
-        &root.join("aivpn-packet-worker.exe"),
+        &root.join("aivpn.exe"),
         &root.join(if recovery {
             format!("worker-recovery-{run}.log")
         } else {
@@ -139,7 +139,7 @@ pub fn run(
                 stage = 2; seen.clear();
             } else if stage == 3 {
                 coordinator.start_profile(profile,authority,WorkerConfiguration::open(connection)?.with_local_identity()?,
-                    &root.join("aivpn-packet-worker.exe"),&root.join(format!("worker-recovery-{run}.log")))?;
+                    &root.join("aivpn.exe"),&root.join(format!("worker-recovery-{run}.log")))?;
                 stage = 4; seen.clear();
             } else if stage == 5 && fresh.iter().all(|probe| probe.result == Some(0)) {
                 signal(root,99)?;

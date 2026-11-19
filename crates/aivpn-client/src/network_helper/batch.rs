@@ -1,60 +1,12 @@
-//! aivpn-ip-helper — minimal privileged network helper for aivpn-linux.
-//!
-//! Installed by aivpn-linux's one-time setup to a root-owned system path
-//! (`/usr/local/libexec/aivpn/aivpn-ip-helper`) and registered with polkit
-//! via a sibling `.policy` action (`com.aivpn.client.configure-network`,
-//! `allow_active=auth_admin_keep`) so a single `pkexec <this-path>`
-//! authorization is cached for the polkit session instead of re-prompting
-//! on every VPN reconnect. See `crates/aivpn-linux/src/app.rs` for the
-//! installer and `crates/aivpn-client/src/tunnel.rs` for the caller.
-//!
-//! SECURITY MODEL: this binary runs as root. It does NOT execute a shell
-//! and does NOT accept arbitrary commands. It reads a small, strictly
-//! whitelisted command grammar from stdin (see `parse_line` below), one
-//! command per line, and for every line that validates, execs the
-//! corresponding `ip <argv...>` directly via `std::process::Command`
-//! (never `sh -c`), so there is no shell metacharacter interpretation
-//! layer anywhere in this process.
-//!
-//! Wire protocol (stdin, UTF-8, one command per line, `\n`-terminated):
-//!
-//! ```text
-//! <name>\t<verb>\t<field>\t<field>...
-//! ```
-//!
-//! `name` is an opaque caller-chosen label (echoed back in the output, see
-//! below), restricted to `[A-Za-z0-9_]{1,32}`. `verb` selects one of a
-//! fixed, exhaustive set of `ip` command shapes (see `Verb`); the
-//! remaining tab-separated fields are verb-specific and are validated
-//! field-by-field (IPv4 dotted-quad / CIDR / interface-name char classes —
-//! see the `is_valid_*` functions) before ANY command in the batch is
-//! executed.
-//!
-//! Validation is ALL-OR-NOTHING across the whole batch: if any line fails
-//! to parse or validate, NO command is executed at all, and the process
-//! exits non-zero with no stdout. This means a well-formed line earlier in
-//! the batch can never be used to "smuggle" an adjacent malformed one into
-//! partial execution — the entire input is fully validated before the
-//! first `ip` invocation happens.
-//!
-//! On success, prints one `<name>:<exit_code>` line per executed command,
-//! in input order, to stdout — the caller (`parse_helper_statuses` in
-//! `crates/aivpn-client/src/tunnel.rs`) parses these the same way the
-//! `pkexec sh -c "..."` fallback path parses its own
-//! `__AIVPN_STATUS:<name>:<code>` markers.
-
-use std::io::{Read, Write};
-use std::process::{Command, ExitCode};
+//! Закрытая грамматика сетевого сеанса. Весь пакет проверяется до исполнения.
+//! Формат строки: имя, глагол и поля, разделенные табуляцией.
+//! Права на объекты и журнал маршрутов проверяет owned.rs.
 
 /// Hard cap on the number of commands accepted in a single batch. This
 /// codebase never needs more than a handful per connect/reconnect; a low
 /// cap bounds the work an authorized caller could make root do in one
 /// shot, and guards against unbounded memory/CPU use.
 const MAX_COMMANDS: usize = 64;
-
-/// Hard cap on total stdin size, checked before any UTF-8/line processing.
-/// Bounds memory use for a process that runs as root.
-const MAX_STDIN_BYTES: usize = 64 * 1024;
 
 /// The fixed, exhaustive set of `ip` command shapes this helper will ever
 /// execute. Every shape corresponds 1:1 to an `ip` invocation this
@@ -206,13 +158,13 @@ fn is_valid_name(s: &str) -> bool {
 /// One 0-255 decimal octet: digits only, no leading zeros (other than the
 /// literal single-character "0").
 fn is_valid_octet(s: &str) -> bool {
-    if s.is_empty() || s.len() > 3 || !s.bytes().all(|b| b.is_ascii_digit()) {
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
     if s.len() > 1 && s.starts_with('0') {
         return false;
     }
-    s.parse::<u16>().map(|v| v <= 255).unwrap_or(false)
+    s.parse::<u8>().is_ok()
 }
 
 /// Plain IPv4 dotted-quad, no prefix length.
@@ -636,66 +588,6 @@ pub(super) fn parse_batch(input: &str) -> Result<Vec<ParsedCommand>, String> {
         .collect()
 }
 
-pub fn run(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
-    if arguments.into_iter().next().is_some() {
-        eprintln!("aivpn-ip-helper: takes no arguments, reads commands from stdin");
-        return ExitCode::from(64); // EX_USAGE
-    }
-
-    let mut raw = Vec::new();
-    let stdin = std::io::stdin();
-    let mut handle = stdin.lock().take(MAX_STDIN_BYTES as u64 + 1);
-    if let Err(e) = handle.read_to_end(&mut raw) {
-        eprintln!("aivpn-ip-helper: failed to read stdin: {e}");
-        return ExitCode::from(1);
-    }
-    if raw.len() > MAX_STDIN_BYTES {
-        eprintln!("aivpn-ip-helper: input exceeds {MAX_STDIN_BYTES} bytes");
-        return ExitCode::from(65); // EX_DATAERR
-    }
-
-    let input = match String::from_utf8(raw) {
-        Ok(s) => s,
-        Err(_) => {
-            eprintln!("aivpn-ip-helper: stdin is not valid UTF-8");
-            return ExitCode::from(65);
-        }
-    };
-
-    let commands = match parse_batch(&input) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("aivpn-ip-helper: rejecting batch: {e}");
-            return ExitCode::from(65);
-        }
-    };
-
-    let mut all_ok = true;
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    for cmd in &commands {
-        let status = Command::new("ip").args(&cmd.argv).status();
-        let code = match status {
-            Ok(s) => s.code().unwrap_or(-1),
-            Err(e) => {
-                eprintln!("aivpn-ip-helper: failed to exec ip {:?}: {e}", cmd.argv);
-                -1
-            }
-        };
-        if code != 0 {
-            all_ok = false;
-        }
-        let _ = writeln!(out, "{}:{}", cmd.name, code);
-        let _ = out.flush();
-    }
-
-    if all_ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -851,6 +743,13 @@ mod tests {
     }
 
     // ── field validators ────────────────────────────────────────────
+
+    #[test]
+    fn protocol_label_accepts_exact_boundary() {
+        assert!(parse_line(&format!("{}\tlink_mtu\ttun0\t1280", "a".repeat(32)), 1).is_ok());
+        assert!(parse_line(&format!("{}\tlink_mtu\ttun0\t1280", "a".repeat(33)), 1).is_err());
+        assert!(parse_line("addr\taddr_replace\t+1.2.3.4/24\ttun0", 1).is_err());
+    }
 
     #[test]
     fn octet_valid() {

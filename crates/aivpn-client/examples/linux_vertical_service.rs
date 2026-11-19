@@ -24,7 +24,7 @@ fn main() -> std::io::Result<()> {
         fs::read_to_string("/lab/.app-routing-guest")?,
         "aivpn-offline-routing-lab\n"
     );
-    let executable = "/usr/libexec/aivpn-packet-worker";
+    let executable = "/usr/libexec/aivpn/aivpn";
     let metadata = fs::metadata(executable)?;
     assert_eq!(metadata.uid(), 0);
     assert_eq!(metadata.mode() & 0o022, 0);
@@ -46,6 +46,7 @@ fn main() -> std::io::Result<()> {
     let (parent, child_channel) = UnixStream::pair()?;
     let control_fd = child_channel.as_raw_fd();
     let mut command = Command::new(executable);
+    command.arg("__packet-worker");
     command
         .env_clear()
         .env("HOME", home)

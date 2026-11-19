@@ -1,5 +1,8 @@
 //! Ресурсы Linux-службы. Имена и дескрипторы интерфейсов создает сама служба.
 
+mod command;
+pub use command::system_network_command;
+
 mod tunnel;
 pub use tunnel::{InterfaceIdentity, OwnedTunnel};
 mod executable;

@@ -119,6 +119,23 @@ mod tests {
     #[test]
     #[cfg(not(feature = "production-secure"))]
     fn automatic_first_mask_matches_the_shared_client_bootstrap_contract() {
+        // Другие сессии в тестовом процессе запоминают успешную маску. Первая
+        // попытка проверяется в новом процессе без этого намеренного кеша.
+        const FRESH: &str = "AIVPN_TEST_FRESH_BOOTSTRAP";
+        if std::env::var_os(FRESH).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "managed_worker_config::tests::automatic_first_mask_matches_the_shared_client_bootstrap_contract", "--nocapture"])
+                .env(FRESH, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let mut profile = profile();
         profile.as_object_mut().unwrap().remove("bd");
         for seed in 0..=255u8 {

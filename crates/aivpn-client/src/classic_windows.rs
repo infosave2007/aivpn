@@ -212,6 +212,9 @@ impl AsRawHandle for ClientProcess {
     }
 }
 impl ClientProcess {
+    pub fn is_elevated_child(&self) -> bool {
+        matches!(self.inner, Process::Elevated(_))
+    }
     pub fn spawn(command: &mut Command, elevate: bool) -> io::Result<Self> {
         if !elevate || is_elevated() {
             let mut child = command.spawn()?;
@@ -224,8 +227,9 @@ impl ClientProcess {
                 stdout,
             });
         }
+        let image = crate::installer::ensure_basic_windows()?;
         Self::elevate(
-            Path::new(command.get_program()),
+            &image,
             Input::Connect {
                 profile: Profile::capture(command)?,
             },
@@ -330,8 +334,15 @@ impl ClientProcess {
         if let Process::Plain(c) = &mut self.inner {
             return c.wait();
         }
-        if unsafe { WaitForSingleObject(self.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
-            return Err(io::Error::last_os_error());
+        match unsafe { WaitForSingleObject(self.as_raw_handle(), 10_000) } {
+            WAIT_OBJECT_0 => {}
+            WAIT_TIMEOUT => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Остановка повышенного клиента не подтверждена",
+                ))
+            }
+            _ => return Err(io::Error::last_os_error()),
         }
         self.try_wait()?.ok_or_else(invalid)
     }
@@ -423,6 +434,10 @@ pub fn run(arguments: Vec<OsString>) -> io::Result<ExitCode> {
     if arguments.len() != 2 || !is_elevated() {
         return Err(invalid());
     }
+    // До runtime и потоков исключаем пользовательские пути системных команд.
+    for (key, value) in crate::installer::windows_environment()? {
+        std::env::set_var(key, value);
+    }
     let parent = arguments[0]
         .to_str()
         .and_then(|v| v.parse().ok())
@@ -450,6 +465,8 @@ pub fn run(arguments: Vec<OsString>) -> io::Result<ExitCode> {
             }
             std::env::set_var("RUST_LOG", "info");
             let shutdown = Arc::new(AtomicBool::new(false));
+            let retain_firewall = Arc::new(AtomicBool::new(false));
+            let retained = retain_firewall.clone();
             let requested = shutdown.clone();
             std::thread::Builder::new()
                 .name("aivpn-owner".into())
@@ -457,9 +474,13 @@ pub fn run(arguments: Vec<OsString>) -> io::Result<ExitCode> {
                     match channel.receive_owned(&peer).and_then(|bytes| {
                         serde_json::from_slice::<Input>(&bytes).map_err(io::Error::other)
                     }) {
-                        Ok(Input::Stop {}) => requested.store(true, Ordering::SeqCst),
-                        _ => std::process::exit(1),
+                        Ok(Input::Stop {}) => {}
+                        _ => retained.store(true, Ordering::SeqCst),
                     }
+                    requested.store(true, Ordering::SeqCst);
+                    // Если ядро зависло, процесс закрывается с сохраненной защитой.
+                    std::thread::sleep(Duration::from_secs(8));
+                    std::process::exit(1);
                 })?;
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -473,10 +494,11 @@ pub fn run(arguments: Vec<OsString>) -> io::Result<ExitCode> {
                 args,
                 crate::run::RunContext {
                     shutdown: Some(shutdown.clone()),
+                    retain_firewall: Some(retain_firewall.clone()),
                     mtls_certificate: profile.certificate,
                 },
             ));
-            if shutdown.load(Ordering::SeqCst) {
+            if shutdown.load(Ordering::SeqCst) && !retain_firewall.load(Ordering::SeqCst) {
                 crate::kill_switch::KillSwitch::clear_for_operator().map_err(io::Error::other)
             } else {
                 Ok(())
@@ -491,11 +513,12 @@ pub fn run(arguments: Vec<OsString>) -> io::Result<ExitCode> {
     result.map(|_| ExitCode::SUCCESS)
 }
 
-pub fn clear(image: &Path) -> io::Result<()> {
+pub fn clear(_image: &Path) -> io::Result<()> {
     if is_elevated() {
         return crate::kill_switch::KillSwitch::clear_for_operator().map_err(io::Error::other);
     }
-    let mut child = ClientProcess::elevate(image, Input::Clear {})?;
+    let image = crate::installer::ensure_basic_windows()?;
+    let mut child = ClientProcess::elevate(&image, Input::Clear {})?;
     drop(child.stdout.take());
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {

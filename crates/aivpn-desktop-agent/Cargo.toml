@@ -1,5 +1,6 @@
 [package]
 name = "aivpn-desktop-agent"
+autobins = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,7 +12,7 @@ routing-control = []
 windows-kernel = ["routing-control", "windows-sys/Win32_NetworkManagement_WindowsFilteringPlatform", "windows-sys/Win32_NetworkManagement_IpHelper", "windows-sys/Win32_NetworkManagement_Ndis", "windows-sys/Win32_Networking_WinSock"]
 local-profile = ["dep:aivpn-common", "dep:tokio", "aivpn-common/transport"]
 windows-lab = []
-linux-kernel = ["dep:cc", "dep:zbus", "dep:futures-core", "local-profile", "routing-control"]
+linux-kernel = ["dep:libbpf-sys", "dep:cc", "dep:zbus", "dep:futures-core", "local-profile", "routing-control"]
 
 [build-dependencies]
 cc = { version = "1.4", optional = true }
@@ -26,12 +27,8 @@ thiserror.workspace = true
 base64 = "0.22"
 clap = { version = "4.4", features = ["derive"], optional = true }
 
-[[bin]]
-name = "aivpn-app-control"
-path = "src/bin/aivpn-app-control.rs"
-required-features = ["cli"]
-
 [target.'cfg(target_os = "linux")'.dependencies]
+libbpf-sys = { version = "1.7.1", optional = true }
 libc = "0.2"
 sha2.workspace = true
 zbus = { version = "=5.18.0", optional = true }

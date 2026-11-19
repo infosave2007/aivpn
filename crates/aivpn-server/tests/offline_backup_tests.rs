@@ -844,6 +844,10 @@ fn spawn_crashed_restore(root: &Path, step: &str) -> std::process::ExitStatus {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "Точки отказа через окружение включены только в debug-сборке"
+)]
 fn sigkill_after_each_durable_step_recovers_consistent_generation() {
     let _process_gate = PROCESS_TEST_GATE.lock().unwrap();
     for step in [
@@ -896,6 +900,10 @@ fn sigkill_after_each_durable_step_recovers_consistent_generation() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "Точки отказа через окружение включены только в debug-сборке"
+)]
 fn cli_import_sigkill_then_startup_never_serves_mixed() {
     let _process_gate = PROCESS_TEST_GATE.lock().unwrap();
     let root = tempfile::tempdir().unwrap();
@@ -977,6 +985,10 @@ fn cli_import_sigkill_then_startup_never_serves_mixed() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "Точки отказа через окружение включены только в debug-сборке"
+)]
 fn cli_import_write_error_does_not_return_success() {
     let _process_gate = PROCESS_TEST_GATE.lock().unwrap();
     let root = tempfile::tempdir().unwrap();

@@ -1,5 +1,6 @@
 [package]
 name = "aivpn-client"
+autobins = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,20 +11,6 @@ repository.workspace = true
 name = "aivpn-client"
 path = "src/main.rs"
 required-features = ["cli-runtime"]
-
-[[bin]]
-name = "aivpn-ip-helper"
-path = "src/bin/aivpn-ip-helper.rs"
-
-[[bin]]
-name = "aivpn-packet-worker"
-path = "src/bin/aivpn-packet-worker.rs"
-required-features = ["desktop-worker"]
-
-[[bin]]
-name = "aivpn-routing-service"
-path = "src/bin/aivpn-routing-service.rs"
-required-features = ["desktop-service", "cli-runtime"]
 
 [[example]]
 name = "linux_vertical_service"
@@ -103,16 +90,13 @@ aivpn-desktop-agent = { path = "../aivpn-desktop-agent" }
 
 [target.'cfg(windows)'.dependencies]
 aivpn-desktop-agent = { path = "../aivpn-desktop-agent" }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Rpc", "Win32_System_Services", "Win32_System_EventLog", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Rpc", "Win32_System_Services", "Win32_System_EventLog", "Win32_System_Console", "Win32_System_Com", "Win32_System_SystemInformation", "Win32_System_Pipes", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 winapi = { version = "0.3", features = [
     "processthreadsapi",
     "securitybaseapi",
     "handleapi",
     "winnt",
 ] }
-
-[build-dependencies]
-winres = "0.1"
 
 [dev-dependencies]
 aivpn-desktop-policy = { path = "../aivpn-desktop-policy" }
@@ -121,3 +105,6 @@ async-trait.workspace = true
 # by client.rs tests that pause/advance virtual time (e.g. to deterministically
 # exercise the randomized MaskFeedback send-jitter without a real 0-3s sleep).
 tokio = { workspace = true, features = ["test-util"] }
+
+[build-dependencies]
+cc = "1"

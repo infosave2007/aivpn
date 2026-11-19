@@ -303,6 +303,16 @@ pub trait SocketGuard: Send + Sync {
         None
     }
 
+    /// Отдельный вход принимает метку, назначенную сетевым помощником по UID.
+    #[cfg(target_os = "linux")]
+    fn with_assigned_socket_protector(
+        &self,
+        _mark: u32,
+        _protector: SocketProtector,
+    ) -> Option<SharedGuard> {
+        None
+    }
+
     /// Подключить платформенный фильтр к уже известным и новым служебным адресам.
     fn set_firewall_peer_handler(&self, _handler: Option<FirewallPeerHandler>) -> Result<()> {
         Ok(())
@@ -432,8 +442,16 @@ impl MarkGuard {
 #[cfg(target_os = "linux")]
 impl SocketGuard for MarkGuard {
     fn with_socket_protector(&self, protector: SocketProtector) -> Option<SharedGuard> {
+        self.with_assigned_socket_protector(self.mark, protector)
+    }
+
+    fn with_assigned_socket_protector(
+        &self,
+        mark: u32,
+        protector: SocketProtector,
+    ) -> Option<SharedGuard> {
         Some(Arc::new(Self {
-            mark: self.mark,
+            mark,
             protector: Some(protector),
         }))
     }
@@ -734,6 +752,27 @@ mod tests {
             self.closes.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn protector_keeps_legacy_mark_and_supports_uid_assignment() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let protector: SocketProtector = Arc::new(move |descriptor, mark| {
+            recorded.lock().unwrap().push((descriptor, mark));
+            Ok(())
+        });
+        let original = MarkGuard::new(17);
+        let legacy = original.with_socket_protector(protector.clone()).unwrap();
+        let assigned = original
+            .with_assigned_socket_protector(0x800003e8, protector)
+            .unwrap();
+        assert_eq!(legacy.routing_mark(), Some(17));
+        assert_eq!(assigned.routing_mark(), Some(0x800003e8));
+        legacy.protect(-1).unwrap();
+        assigned.protect(-2).unwrap();
+        assert_eq!(*calls.lock().unwrap(), [(-1, 17), (-2, 0x800003e8)]);
     }
 
     /// Factory over the double, so the registry path is exercised too.

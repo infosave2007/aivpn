@@ -405,7 +405,7 @@ pub fn run() -> io::Result<()> {
         &profile,
         &authority,
         config,
-        &root.join("aivpn-packet-worker.exe"),
+        &root.join("aivpn.exe"),
         &root.join(worker_log),
     )?;
     println!(
@@ -490,7 +490,7 @@ pub fn run() -> io::Result<()> {
                     println!("WORKER_KILLED {}", serde_json::json!({"pid":pid,"after_working_replies":true}));
                     stage = 2; probes.clear(); completed_at = None;
                 } else if worker_fault && stage == 3 {
-                    let worker = coordinator.start_profile(&profile, &authority, WorkerConfiguration::open(&connection)?.with_local_identity()?, &root.join("aivpn-packet-worker.exe"), &root.join(format!("worker-recovery-{run}.log")))?;
+                    let worker = coordinator.start_profile(&profile, &authority, WorkerConfiguration::open(&connection)?.with_local_identity()?, &root.join("aivpn.exe"), &root.join(format!("worker-recovery-{run}.log")))?;
                     println!("WORKER_RECOVERY {}", serde_json::json!({"pid":worker,"state":coordinator.backend_state()}));
                     stage = 4; probes.clear(); completed_at = None;
                 } else if stage == 1 || stage == 5 { stop.store(true, Ordering::Release); }

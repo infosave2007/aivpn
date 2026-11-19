@@ -551,6 +551,7 @@ pub async fn run_with_args(
 #[derive(Default)]
 pub struct RunContext {
     pub shutdown: Option<Arc<AtomicBool>>,
+    pub retain_firewall: Option<Arc<AtomicBool>>,
     pub mtls_certificate: Option<Vec<u8>>,
 }
 
@@ -595,8 +596,10 @@ pub async fn run_with_context(
             })
         };
 
-        if let Some(ref path) = log_path {
-            let _ = std::fs::create_dir_all(path.parent().unwrap());
+        let mut log_file = log_path
+            .as_ref()
+            .and_then(|path| crate::windows_log::open(path).ok());
+        if let Some(file) = log_file.as_mut() {
             let raw_arguments: Vec<String> = arguments
                 .iter()
                 .map(|value| value.to_string_lossy().into_owned())
@@ -628,27 +631,20 @@ pub async fn run_with_context(
                 out
             };
             // Truncate and write startup header so each connect starts fresh.
-            let _ = std::fs::write(
-                path,
+            let _ = std::io::Write::write_all(
+                file,
                 format!(
                     "=== aivpn-client started ===\nargs: {:?}\nfull_tunnel: {}\n",
                     redacted_args, args.full_tunnel
-                ),
+                )
+                .as_bytes(),
             );
         }
 
         let filter = tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
 
-        let file = log_path.as_ref().and_then(|p| {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(p)
-                .ok()
-        });
-
-        if let Some(f) = file {
+        if let Some(f) = log_file {
             if let Ok(panic_file) = f.try_clone() {
                 panic_report::install(panic_file);
             }
@@ -711,6 +707,9 @@ pub async fn run_with_context(
     // Setup Ctrl+C handler in a separate task
     #[cfg(feature = "cli-runtime")]
     let managed_shutdown = context.shutdown.is_some();
+    let retain_firewall = context
+        .retain_firewall
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let shutdown = context
         .shutdown
         .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
@@ -1454,9 +1453,15 @@ pub async fn run_with_context(
     const HANDSHAKE_FALLBACK_THRESHOLD: u32 = 3;
     let mut handshake_fail_streak: u32 = 0;
     #[cfg(target_os = "linux")]
-    let _network_session = if proxy_listen.is_none() && crate::network_session::needed() {
+    let _network_session = if (proxy_listen.is_none() || guard.routing_mark().is_some())
+        && crate::network_session::needed()
+    {
+        let owner = crate::network_session::keep_alive().unwrap_or_else(|error| {
+            error!("Не удалось закрепить владельца сети: {error}");
+            std::process::exit(1)
+        });
         match tokio::task::spawn_blocking(crate::network_session::prepare).await {
-            Ok(Ok(session)) => Some(session),
+            Ok(Ok(_session)) => Some(owner),
             Ok(Err(error)) => {
                 error!("Не удалось подготовить разрешение настройки сети: {error}");
                 std::process::exit(1);
@@ -1982,7 +1987,9 @@ pub async fn run_with_context(
                 match run_result {
                     Ok(()) => {
                         // Clean shutdown — deactivate kill-switch before exiting
-                        client.deactivate_kill_switch();
+                        if !retain_firewall.load(Ordering::SeqCst) {
+                            client.deactivate_kill_switch();
+                        }
                         break;
                     }
                     Err(e) => {
@@ -1998,9 +2005,13 @@ pub async fn run_with_context(
                                 "Handshake rejected by server: {} — not retrying",
                                 handshake_reject_message(client.reject_reason())
                             );
-                            client.deactivate_kill_switch();
+                            if !retain_firewall.load(Ordering::SeqCst) {
+                                client.deactivate_kill_switch();
+                            }
                             if let Some(ks) = &mut reconnect_kill_switch {
-                                ks.deactivate();
+                                if !retain_firewall.load(Ordering::SeqCst) {
+                                    ks.deactivate();
+                                }
                             }
                             // Сохраняем rejected последним статусом для читателя stdout.
                             return;
@@ -2046,7 +2057,9 @@ pub async fn run_with_context(
         backoff = std::cmp::min(backoff * 2, max_backoff);
     }
     if let Some(ks) = &mut reconnect_kill_switch {
-        ks.deactivate();
+        if !retain_firewall.load(Ordering::SeqCst) {
+            ks.deactivate();
+        }
     }
     println!("AIVPN-STATUS disconnected");
 }

@@ -10,6 +10,7 @@ pub(super) type Panel = Editor;
 
 #[derive(Debug, Clone)]
 pub enum Event {
+    Install,
     Run(Operation),
     Finished(Result<Completion, String>),
     Register,
@@ -114,6 +115,22 @@ impl App {
         if self.app_routing.busy && !self.app_routing.inspecting {
             return Task::none();
         }
+        if matches!(event, Event::Install) {
+            self.app_routing.busy = true;
+            self.app_routing.error = None;
+            return Task::perform(
+                async {
+                    tokio::task::spawn_blocking(|| {
+                        aivpn_client::installer::run(vec!["install".into()], true)
+                            .map_err(|error| error.to_string())?;
+                        Operation::Refresh.execute()
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?
+                },
+                |result| Message::AppRouting(Event::Finished(result)),
+            );
+        }
         if matches!(event, Event::Browse) {
             return Task::perform(
                 async {
@@ -137,7 +154,7 @@ impl App {
                     }
                     operation
                 }
-                Event::Finished(_) => unreachable!(),
+                Event::Install | Event::Finished(_) => unreachable!(),
                 Event::Register | Event::Start => {
                     let key = self
                         .storage
@@ -327,6 +344,13 @@ impl App {
         };
         let mut body = column![
             self.section_title(self.tr("Маршрутизация приложений", "Application routing")),
+            action(
+                self.tr(
+                    "Установить или обновить компоненты",
+                    "Install or update components"
+                ),
+                Event::Install
+            ),
             text(self.tr(
                 aivpn_desktop_agent::client::editor::SHARED_DNS_NOTICE,
                 aivpn_desktop_agent::client::editor::SHARED_DNS_NOTICE_EN

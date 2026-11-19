@@ -37,6 +37,10 @@ fn wait_marker(marker: &std::path::Path) {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+#[expect(
+    clippy::zombie_processes,
+    reason = "Создатель намеренно завершается раньше потомка для проверки сохраненной родословной Windows"
+)]
 pub fn child() {
     let remaining: u32 = std::env::var("AIVPN_ANCESTRY_REMAINING")
         .unwrap()
@@ -162,14 +166,13 @@ impl Chain {
         } else {
             Root::Standard(command.spawn().unwrap())
         };
-        let wait = std::panic::catch_unwind(|| wait_marker(&marker));
-        if wait.is_err() {
+        if let Err(payload) = std::panic::catch_unwind(|| wait_marker(&marker)) {
             eprintln!(
                 "Собственный user helper: {}",
                 std::fs::read_to_string(scratch.0.join("user-root.log")).unwrap_or_default()
             );
             child.wait();
-            wait.unwrap();
+            std::panic::resume_unwind(payload);
         }
         let pid = std::fs::read_to_string(&marker).unwrap().parse().unwrap();
         let process =

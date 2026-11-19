@@ -134,14 +134,13 @@ pub fn run(
             expected_generation: None,
         })?;
     }
-    drop(apply);
     println!(
         "PRODUCT_CONTROL {}",
         serde_json::json!({"status":coordinator.backend_state(),"publication":coordinator.publication(),"public_active":false})
     );
     io::stdout().flush()?;
     if std::env::var_os("VERTICAL_FAIL_SPAWN").is_some() {
-        let path = Path::new("/usr/libexec/aivpn-packet-worker");
+        let path = Path::new("/usr/libexec/aivpn/aivpn");
         let saved = path.with_extension("held");
         fs::rename(path, &saved)?;
         fs::write(path, b"invalid executable image")?;

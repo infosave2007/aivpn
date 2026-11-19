@@ -134,7 +134,7 @@ pub fn run(
         profile,
         authority,
         WorkerConfiguration::open(connection)?.with_local_identity()?,
-        &root.join("aivpn-packet-worker.exe"),
+        &root.join("aivpn.exe"),
         &root.join(format!("worker-{run}.log")),
     )?;
     let stop = Arc::new(AtomicBool::new(false));

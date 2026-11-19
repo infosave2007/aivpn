@@ -3454,7 +3454,7 @@ mod tests {
     // ── dirs_home ─────────────────────────────────────────────────────────────
 
     #[test]
-    fn test_dirs_home_returns_home_env_var() {
+    fn test_dirs_home_returns_platform_home_env_var() {
         // HOME is process-wide, and cargo test runs tests in parallel
         // threads within the same process — without this mutex, another
         // test mutating/reading HOME concurrently races with this one
@@ -3464,14 +3464,15 @@ mod tests {
         let _guard = crate::TEST_HOME_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let old = std::env::var_os("HOME");
-        std::env::set_var("HOME", "/test/home/path");
+        let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let old = std::env::var_os(variable);
+        std::env::set_var(variable, "/test/home/path");
         let result = dirs_home();
-        assert_eq!(result, Some(std::path::PathBuf::from("/test/home/path")));
         match old {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
+            Some(v) => std::env::set_var(variable, v),
+            None => std::env::remove_var(variable),
         }
+        assert_eq!(result, Some(std::path::PathBuf::from("/test/home/path")));
     }
 
     #[test]
@@ -3479,15 +3480,14 @@ mod tests {
         let _guard = crate::TEST_HOME_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let old = std::env::var_os("HOME");
-        std::env::remove_var("HOME");
-        // On non-Windows with no HOME set, dirs_home() must return None.
-        #[cfg(not(windows))]
-        assert_eq!(dirs_home(), None);
-        match old {
-            Some(v) => std::env::set_var("HOME", v),
-            None => {}
+        let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let old = std::env::var_os(variable);
+        std::env::remove_var(variable);
+        let result = dirs_home();
+        if let Some(value) = old {
+            std::env::set_var(variable, value);
         }
+        assert_eq!(result, None);
     }
 
     // ── KeyRotate inline-rekey ordering ───────────────────────────────────────

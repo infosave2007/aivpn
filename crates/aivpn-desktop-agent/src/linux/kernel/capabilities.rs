@@ -16,7 +16,6 @@ const ADMISSION_FUNCTIONS: [&std::ffi::CStr; 4] = [
     c"bpf_rbtree_right",
 ];
 
-#[link(name = "bpf")]
 unsafe extern "C" {
     fn btf__load_vmlinux_btf() -> *mut std::ffi::c_void;
     fn btf__find_by_name_kind(

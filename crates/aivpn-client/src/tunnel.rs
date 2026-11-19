@@ -245,7 +245,7 @@ pub struct Tunnel {
 }
 
 /// PID of a currently in-flight `pkexec` child spawned by
-/// `Tunnel::run_via_pkexec_stdin`, if any (0 = none). Tracked so the client
+/// операции авторизации сети, if any (0 = none). Tracked so the client
 /// can attempt to kill it from its own shutdown/Drop path —
 /// `Tunnel::drop()` calls `kill_orphaned_pkexec_child()` — instead of
 /// leaving it reparented to init (and the polkit auth dialog still showing)
@@ -892,39 +892,7 @@ impl Tunnel {
         format!("'{}'", s.replace('\'', r"'\''"))
     }
 
-    /// Fixed, system-wide path of the privileged network helper installed
-    /// by aivpn-linux's one-time setup (see `ensure_capable_binary` in
-    /// `crates/aivpn-linux/src/app.rs`), together with a polkit `.policy`
-    /// action binding `pkexec <this-exact-path>` to `auth_admin_keep`.
-    ///
-    /// This is a FIXED system path — `/usr/local/libexec/aivpn/`, root-owned
-    /// — rather than anything under the invoking user's home directory.
-    /// That matters for two reasons: (1) it lets the polkit action's
-    /// `org.freedesktop.policykit.exec.path` annotation be a hardcoded
-    /// string shared by every user on the machine, with no per-user
-    /// template substitution; and (2) unlike a per-user path, whose parent
-    /// directory is necessarily writable by that same user (making the
-    /// installed file swappable even though the file itself is root-owned
-    /// — directory write permission governs unlink/replace, not file
-    /// ownership), this path's entire directory chain is root-owned and
-    /// not group/other-writable, so no unprivileged process can plant a
-    /// substitute file here.
-    ///
-    /// Also works correctly when aivpn-client runs standalone (no GUI setup
-    /// ever ran): the path just won't exist, and the caller falls back to
-    /// `pkexec sh -c "..."` (see `run_ip_batch_privileged`).
-    #[cfg(target_os = "linux")]
-    fn ip_helper_path() -> std::path::PathBuf {
-        std::path::PathBuf::from(crate::network_session::IMAGE)
-    }
-
-    /// Refuse to treat a file at the helper path as trustworthy unless it's
-    /// root-owned and not group/other-writable. Belt-and-suspenders: pkexec
-    /// itself doesn't care who owns the program it's asked to run (that's
-    /// not what makes root grant privilege — the polkit authorization is),
-    /// but if this ever finds something other than the aivpn-linux-installed
-    /// helper, we'd rather fall back to the known-safe `pkexec sh -c "..."`
-    /// path than hand root a script via an unverified binary.
+    /// Проверяет владельца и права всей цепочки системного файла.
     #[cfg(target_os = "linux")]
     fn is_trusted_root_binary(path: &std::path::Path) -> bool {
         use std::os::unix::fs::MetadataExt;
@@ -946,24 +914,12 @@ impl Tunnel {
             })
     }
 
-    /// Translate one `(name, ip-args)` pair — exactly the shapes already
-    /// constructed by `configure_linux` / `enable_full_tunnel` /
-    /// `apply_split_routes` below — into a single line of the
-    /// `aivpn-ip-helper` wire protocol:
-    ///
-    /// ```text
-    /// <name>\t<verb>\t<field>\t<field>...
-    /// ```
-    ///
-    /// Returns `None` for any args shape that isn't one of the helper's
-    /// whitelisted verbs (see `crates/aivpn-client/src/bin/aivpn-ip-helper.rs`)
-    /// — callers treat that as "can't use the helper for this batch, fall
-    /// back to `pkexec sh -c \"...\"`" rather than silently dropping a
-    /// command. Also rejects (returns `None` for) any field containing a
-    /// tab or newline, since those are the wire protocol's own field/line
-    /// separators — defense in depth on top of the `ip route show
-    /// default`-sourced values already being whitespace-split tokens that
-    /// can't contain either.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn system_ip() -> io::Result<std::process::Command> {
+        aivpn_desktop_agent::linux::system_network_command("ip")
+    }
+
+    /// Преобразует допустимую операцию в строку закрытого протокола помощника.
     #[cfg(target_os = "linux")]
     fn helper_line_for(name: &str, args: &[&str]) -> Option<String> {
         if name.is_empty()
@@ -1079,10 +1035,7 @@ impl Tunnel {
         }
     }
 
-    /// Build the full `aivpn-ip-helper` wire-protocol payload for a whole
-    /// batch, or `None` if any command in it doesn't map to one of the
-    /// helper's whitelisted verbs (in which case the caller falls back to
-    /// `pkexec sh -c "..."` for the entire batch — no partial helper use).
+    /// Проверяет весь набор до отправки, без частичного исполнения.
     #[cfg(target_os = "linux")]
     fn build_helper_wire(commands: &[(&str, &[&str])]) -> Option<String> {
         let mut lines = Vec::with_capacity(commands.len());
@@ -1092,76 +1045,6 @@ impl Tunnel {
         Some(lines.join("\n"))
     }
 
-    /// Parse `aivpn-ip-helper`'s `<name>:<exit_code>` output lines — the
-    /// shell-free equivalent of `parse_marker_statuses`'s
-    /// `__AIVPN_STATUS:<name>:<code>` markers used by the `pkexec sh -c
-    /// "..."` fallback path.
-    ///
-    /// The code is the command's plain shell exit code (0-255), NOT a raw
-    /// wait status: `ExitStatus::from_raw(code)` would misclassify e.g. 128
-    /// as success (`from_raw` expects `code << 8`). Keep it an `i32` and
-    /// compare `== 0` at call sites.
-    #[cfg(target_os = "linux")]
-    fn parse_helper_statuses(stdout: &[u8]) -> Vec<(String, i32)> {
-        String::from_utf8_lossy(stdout)
-            .lines()
-            .filter_map(|line| {
-                let (name, code) = line.rsplit_once(':')?;
-                let code: i32 = code.trim().parse().ok()?;
-                Some((name.to_string(), code))
-            })
-            .collect()
-    }
-
-    /// Run `pkexec <program>`, feeding `input` to the program's stdin and
-    /// closing it, then collecting output the same way `Command::output()`
-    /// would. Used for the `aivpn-ip-helper` path: the helper reads its
-    /// whole command batch from stdin (rather than argv) so the batch text
-    /// — which can embed VPN gateway/interface names sourced from `ip
-    /// route show default` — never shows up in `ps` output.
-    #[cfg(target_os = "linux")]
-    fn run_via_pkexec_stdin(
-        program: &std::path::Path,
-        input: &str,
-    ) -> io::Result<std::process::Output> {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        let mut child = Command::new("pkexec")
-            .arg(program)
-            .arg(crate::network_session::HELPER_ROLE)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-
-        ACTIVE_PKEXEC_PID.store(child.id(), std::sync::atomic::Ordering::SeqCst);
-        // Guard clears the tracked PID on every exit path (normal return,
-        // `?`-early-return doesn't apply here, but future edits might add
-        // one) so a completed/reaped child is never mistakenly signaled by
-        // `kill_orphaned_pkexec_child()` later.
-        struct ClearPidOnDrop;
-        impl Drop for ClearPidOnDrop {
-            fn drop(&mut self) {
-                ACTIVE_PKEXEC_PID.store(0, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-        let _clear_guard = ClearPidOnDrop;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            // Best-effort: if the helper (or pkexec itself) exits early —
-            // e.g. the user cancels the auth dialog — the write can fail
-            // with EPIPE. That's not a new failure mode of ours; the
-            // eventual wait_with_output() below still reports the real
-            // process outcome either way.
-            let _ = stdin.write_all(input.as_bytes());
-        }
-
-        child.wait_with_output()
-    }
-
-    /// Даже пустой capability xattr сбрасывает ambient-права при exec.
-    /// Чужие права системного файла не меняем: используем помощник polkit.
     #[cfg(target_os = "linux")]
     fn can_inherit_net_admin(path: &std::path::Path) -> bool {
         use std::os::unix::ffi::OsStrExt;
@@ -1379,29 +1262,6 @@ impl Tunnel {
                 .join(", ")
         );
 
-        // Prefer `pkexec <aivpn-ip-helper>` over `pkexec sh -c "..."` when
-        // aivpn-linux's one-time setup has installed the helper at its
-        // fixed system path (see `ip_helper_path`) AND it passes the trust
-        // check: pkexec resolves the program's exact path and, since a
-        // polkit action annotates that exact path via
-        // org.freedesktop.policykit.exec.path (see
-        // platforms/linux/polkit/com.aivpn.client.policy), uses that
-        // action's auth level instead of the generic
-        // org.freedesktop.policykit.exec one. That action grants
-        // auth_admin_keep, so a disconnect→reconnect within the polkit
-        // session's cache window (~5 min by default) needs no further
-        // prompt. This is a single up-front decision (helper installed +
-        // trusted + every command maps to a whitelisted verb), not a
-        // try-then-retry — so a cancelled/failed helper auth never costs a
-        // second prompt via the sh -c fallback below.
-        let helper_path = Self::ip_helper_path();
-        if Self::is_trusted_root_binary(&helper_path) {
-            if let Some(wire) = Self::build_helper_wire(commands) {
-                let output = Self::run_via_pkexec_stdin(&helper_path, &wire)?;
-                return Ok(Self::parse_helper_statuses(&output.stdout));
-            }
-        }
-
         let output = Command::new("pkexec")
             .arg("sh")
             .arg("-c")
@@ -1609,6 +1469,15 @@ impl Tunnel {
 
     /// Set VPN server IP (call before enable_full_tunnel)
     pub fn set_server_ip(&mut self, server_ip: String) {
+        #[cfg(target_os = "linux")]
+        if let Some(session) = crate::network_session::current() {
+            if let Ok(peer) = server_ip.parse() {
+                if let Err(error) = session.request(crate::network_session::Request::Peer { peer })
+                {
+                    warn!("Не подтвержден исходный маршрут сервера: {error}");
+                }
+            }
+        }
         self.server_ip = Some(server_ip);
     }
 
@@ -1762,86 +1631,29 @@ impl Tunnel {
         self.saved_default_gw = (!gw.is_empty()).then(|| gw.clone());
         self.full_tunnel_routes_active = true;
 
-        // 2 & 3. Bypass route for the VPN server IP + the 0/1+128/1
-        // full-tunnel trick, all issued as ONE privileged batch (at most one
-        // pkexec prompt for this whole function). All the bypass-route
-        // variants are safe to attempt unconditionally in the same batch:
-        // `ip route replace` only touches the routing table on success, so
-        // an invalid variant for this network topology (e.g. non-onlink when
-        // the gateway needs onlink) just fails without disturbing whatever
-        // the valid variant already installed — order doesn't matter, only
-        // "did at least one succeed".
+        // Сохраняем фактический путь к серверу, включая напрямую подключенную сеть.
+        let bypass = if let Some(server) = self.server_ip.as_ref().filter(|ip| !ip.contains(':')) {
+            let output = Command::new("ip")
+                .args(["-j", "-4", "route", "get", server])
+                .output()?;
+            if !output.status.success() {
+                return Err(Error::Io(io::Error::other(
+                    "Не найден исходный маршрут сервера",
+                )));
+            }
+            let rows: Vec<serde_json::Value> =
+                serde_json::from_slice(&output.stdout).map_err(io::Error::other)?;
+            Some(Self::linux_ipv4_bypass_args(
+                server,
+                rows.first()
+                    .ok_or_else(|| io::Error::other("Нет маршрута сервера"))?,
+            )?)
+        } else {
+            None
+        };
         let mut batch: Vec<(&str, Vec<&str>)> = Vec::new();
-        if let Some(server_ip) = self.server_ip.as_ref().filter(|ip| !ip.contains(':')) {
-            if default_onlink {
-                batch.push((
-                    "bypass_onlink",
-                    vec![
-                        "route",
-                        "replace",
-                        server_ip.as_str(),
-                        "via",
-                        gw.as_str(),
-                        "dev",
-                        default_dev.as_str(),
-                        "onlink",
-                    ],
-                ));
-            }
-            batch.push((
-                "bypass_plain",
-                vec![
-                    "route",
-                    "replace",
-                    server_ip.as_str(),
-                    "via",
-                    gw.as_str(),
-                    "dev",
-                    default_dev.as_str(),
-                ],
-            ));
-            if !default_onlink {
-                batch.push((
-                    "bypass_onlink",
-                    vec![
-                        "route",
-                        "replace",
-                        server_ip.as_str(),
-                        "via",
-                        gw.as_str(),
-                        "dev",
-                        default_dev.as_str(),
-                        "onlink",
-                    ],
-                ));
-            }
-            // Fallback path: a host route for the gateway itself (harmless
-            // to add even if a bypass variant above already succeeded), then
-            // one more bypass attempt that can now rely on it.
-            batch.push((
-                "gw_link",
-                vec![
-                    "route",
-                    "replace",
-                    gw.as_str(),
-                    "dev",
-                    default_dev.as_str(),
-                    "scope",
-                    "link",
-                ],
-            ));
-            batch.push((
-                "bypass_after_gw_link",
-                vec![
-                    "route",
-                    "replace",
-                    server_ip.as_str(),
-                    "via",
-                    gw.as_str(),
-                    "dev",
-                    default_dev.as_str(),
-                ],
-            ));
+        if let Some(args) = &bypass {
+            batch.push(("bypass_plain", args.iter().map(String::as_str).collect()));
         }
         batch.push((
             "ft_0",
@@ -1899,6 +1711,29 @@ impl Tunnel {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    fn linux_ipv4_bypass_args(server: &str, route: &serde_json::Value) -> io::Result<Vec<String>> {
+        server
+            .parse::<std::net::Ipv4Addr>()
+            .map_err(io::Error::other)?;
+        let device = route["dev"]
+            .as_str()
+            .filter(|d| !d.is_empty())
+            .ok_or_else(|| io::Error::other("Нет интерфейса сервера"))?;
+        let mut args = vec!["route".into(), "replace".into(), server.into()];
+        if let Some(gateway) = route["gateway"].as_str() {
+            let gateway = gateway
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(io::Error::other)?;
+            args.extend(["via".into(), gateway.to_string()]);
+        }
+        args.extend(["dev".into(), device.into()]);
+        if route["gateway"].is_string() {
+            args.push("onlink".into());
+        }
+        Ok(args)
+    }
+
     /// Enable full-tunnel mode on Windows
     #[cfg(target_os = "windows")]
     pub fn enable_full_tunnel(&mut self) -> Result<()> {
@@ -1907,6 +1742,8 @@ impl Tunnel {
         // 1. Get current default gateway via powershell
         let output = Command::new("powershell")
             .args([
+                "-NoProfile",
+                "-NonInteractive",
                 "-Command",
                 "(Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Select-Object -First 1).NextHop",
             ])
@@ -2445,6 +2282,9 @@ impl Tunnel {
     #[cfg(target_os = "linux")]
     fn run_owned_ipv6_command(args: &[String]) -> io::Result<i32> {
         let borrowed: Vec<_> = args.iter().map(String::as_str).collect();
+        if crate::network_session::current().is_some() {
+            return Self::run_ip_privileged(&borrowed);
+        }
         // Linux не учитывает тип маршрута при RTM_DELROUTE. Проверка до
         // удаления не дает снять чужой prohibit или unicast с тем же metric.
         if borrowed.get(2) == Some(&"del") && !Self::owned_ipv6_route_present(&borrowed)? {
@@ -2486,12 +2326,7 @@ impl Tunnel {
                 ))
             }
         };
-        let ip = ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip"]
-            .into_iter()
-            .map(std::path::Path::new)
-            .find(|path| Self::is_trusted_root_binary(path))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Не найден системный ip"))?;
-        let output = std::process::Command::new(ip)
+        let output = Self::system_ip()?
             .args(["-j", "-6", "route", "show", "exact", prefix, "proto", "242"])
             .output()?;
         if !output.status.success() {
@@ -2622,7 +2457,14 @@ impl Tunnel {
             // server уже разобран как IPv6, строка не может содержать код PowerShell.
             let script = format!("$r=Find-NetRoute -RemoteIPAddress '{server}' | Where-Object {{ $_.DestinationPrefix }} | Select-Object -First 1; if (!$r) {{ exit 1 }}; Write-Output ($r.InterfaceIndex.ToString()+' '+$r.NextHop)");
             let output = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &script,
+                ])
                 .output()?;
             let text = String::from_utf8_lossy(&output.stdout);
             let fields: Vec<_> = text.split_whitespace().collect();
@@ -2980,6 +2822,34 @@ mod tests {
         let v6 = "fd42:ad:100::2".parse().unwrap();
         tunnel.ipv6_address_command((v6, 64), true).unwrap();
         check(v6.into());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ipv4_server_bypass_preserves_direct_and_routed_paths() {
+        let direct =
+            Tunnel::linux_ipv4_bypass_args("192.0.2.1", &serde_json::json!({"dev":"wan0"}))
+                .unwrap();
+        assert_eq!(direct, vec!["route", "replace", "192.0.2.1", "dev", "wan0"]);
+        let routed = Tunnel::linux_ipv4_bypass_args(
+            "198.51.100.7",
+            &serde_json::json!({"dev":"eth0","gateway":"192.0.2.254"}),
+        )
+        .unwrap();
+        assert_eq!(
+            routed,
+            vec![
+                "route",
+                "replace",
+                "198.51.100.7",
+                "via",
+                "192.0.2.254",
+                "dev",
+                "eth0",
+                "onlink"
+            ]
+        );
+        assert!(Tunnel::linux_ipv4_bypass_args("192.0.2.1", &serde_json::json!({})).is_err());
     }
 
     #[cfg(target_os = "linux")]
@@ -3558,26 +3428,6 @@ mod tests {
             !std::path::Path::new("/tmp/aivpn_shell_quote_pwned").exists(),
             "shell_quote failed to neutralize an embedded command substitution/terminator"
         );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_parse_helper_statuses_uses_shell_exit_codes() {
-        // The helper prints `<name>:<shell exit code>`. Regression test for
-        // the from_raw bug: ExitStatus::from_raw(128) has code() == Some(0),
-        // i.e. a failed command (exit 128) looked like a success. The parser
-        // must surface the plain exit code so callers can compare `== 0`.
-        let results = Tunnel::parse_helper_statuses(b"addr:0\ndel_ft_0:128\nbadline\nroute:2\n");
-        assert_eq!(
-            results,
-            vec![
-                ("addr".to_string(), 0),
-                ("del_ft_0".to_string(), 128),
-                ("route".to_string(), 2),
-            ]
-        );
-        assert!(results.iter().any(|(_, c)| *c == 0));
-        assert!(results.iter().filter(|(_, c)| *c != 0).count() == 2);
     }
 
     #[cfg(target_os = "linux")]

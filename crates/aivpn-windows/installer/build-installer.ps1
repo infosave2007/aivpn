@@ -2,7 +2,7 @@ param([string]$RoutingDriver, [string]$RoutingAltitude)
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
-$packageDir = Join-Path $repoRoot 'releases\aivpn-windows-package'
+$packageDir = Join-Path $repoRoot 'releases\aivpn-windows-gui'
 $finalOutputExe = Join-Path $repoRoot 'releases\aivpn-windows-installer.exe'
 $nsisScript = Join-Path $PSScriptRoot 'aivpn-installer.nsi'
 $iconFile = Join-Path $repoRoot 'assets\brand\win\aivpn.ico'
@@ -42,22 +42,16 @@ if (-not (Test-Path $makensis)) {
 New-Item -ItemType Directory -Path $buildRoot | Out-Null
 try {
     New-Item -ItemType Directory -Path $stageDir | Out-Null
-    foreach ($name in @('aivpn.exe', 'aivpn-client.exe', 'aivpn-routing-service.exe',
-                        'aivpn-packet-worker.exe', 'aivpn-app-control.exe', 'wintun.dll')) {
-        Copy-Item (Join-Path $packageDir $name) $stageDir
-    }
-    Copy-Item $iconFile $stageDir
-
-    $prepare = Join-Path $repoRoot 'deploy\ci\prepare-windows-routing.py'
-    $python = Get-Command python3 -ErrorAction SilentlyContinue
-    if (-not $python) { $python = Get-Command python -ErrorAction SilentlyContinue }
-    if (-not $python) { throw 'Для подготовки комплекта нужен Python 3.' }
-    $arguments = @($prepare,$stageDir)
+    # Ресурсы DLL/SYS уже включены в EXE во время сборки.
     if ($RoutingDriver -or $RoutingAltitude) {
-        $arguments += @('--driver',$RoutingDriver,'--altitude',$RoutingAltitude)
+        throw 'Задайте AIVPN_ROUTING_DRIVER и AIVPN_ROUTING_ALTITUDE перед сборкой EXE, затем подготовьте routing-bootstrap.nsh.'
     }
-    & $python.Source @arguments
-    if ($LASTEXITCODE -ne 0) { throw 'Не удалось подготовить комплект службы split.' }
+    Copy-Item (Join-Path $packageDir 'aivpn.exe') $stageDir
+    $capabilities = (& (Join-Path $packageDir 'aivpn.exe') --capabilities) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось проверить ресурсы общего образа.' }
+    $routingEnabled = if ($capabilities.app_routing.compiled -and $capabilities.resources.routing_driver) { 1 } else { 0 }
+    [IO.File]::WriteAllText((Join-Path $stageDir 'routing-bootstrap.nsh'),("!define ROUTING_ENABLED " + $routingEnabled))
+    Copy-Item $iconFile $stageDir
 
     & $makensis /V2 /DAPP_VERSION=$appVersion /DSTAGE_DIR=$stageDir /DOUTPUT_EXE=$intermediateOutputExe $nsisScript
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $intermediateOutputExe)) {

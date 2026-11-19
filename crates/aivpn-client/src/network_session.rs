@@ -10,14 +10,54 @@ use std::{
     },
     path::Path,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+    },
     time::Duration,
 };
 
 pub const IMAGE: &str = "/usr/libexec/aivpn/aivpn";
 pub const HELPER_ROLE: &str = "__network-helper";
 pub const MAX_REQUEST: usize = 64 * 1024;
-static CURRENT: Mutex<Weak<NetworkSession>> = Mutex::new(Weak::new());
+struct Sessions {
+    current: Weak<NetworkSession>,
+    held: Option<Arc<NetworkSession>>,
+    owners: usize,
+}
+static CURRENT: Mutex<Sessions> = Mutex::new(Sessions {
+    current: Weak::new(),
+    held: None,
+    owners: 0,
+});
+
+pub struct NetworkOwner;
+pub fn keep_alive() -> io::Result<NetworkOwner> {
+    let mut state = CURRENT
+        .lock()
+        .map_err(|_| io::Error::other("Закрыт владелец сети"))?;
+    state.owners = state
+        .owners
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("Превышено число владельцев"))?;
+    state.held = state.current.upgrade();
+    Ok(NetworkOwner)
+}
+impl Drop for NetworkOwner {
+    fn drop(&mut self) {
+        let held = if let Ok(mut state) = CURRENT.lock() {
+            state.owners = state.owners.saturating_sub(1);
+            if state.owners == 0 {
+                state.held.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        drop(held);
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -25,6 +65,9 @@ pub enum Request {
     Create {
         name: String,
         network: aivpn_common::network_config::ClientNetworkConfig,
+    },
+    Peer {
+        peer: std::net::IpAddr,
     },
     Configure {},
     Release {},
@@ -43,7 +86,6 @@ pub enum Request {
     MarkSocket {
         mark: u32,
     },
-    OperatorClear {},
     Stop {},
 }
 
@@ -55,6 +97,7 @@ pub struct Reply {
 }
 
 pub struct NetworkSession {
+    alive: AtomicBool,
     stream: Mutex<LocalStream>,
     child: Mutex<Option<Child>>,
 }
@@ -109,7 +152,7 @@ pub fn needed() -> bool {
 }
 
 pub fn current() -> Option<Arc<NetworkSession>> {
-    CURRENT.lock().ok()?.upgrade()
+    CURRENT.lock().ok()?.current.upgrade()
 }
 
 /// Сильный владелец живет вместе с обычным VPN-сеансом, включая переподключения.
@@ -117,8 +160,10 @@ pub fn prepare() -> io::Result<Arc<NetworkSession>> {
     let mut slot = CURRENT
         .lock()
         .map_err(|_| io::Error::other("Закрыт владелец сетевого помощника"))?;
-    if let Some(session) = slot.upgrade() {
-        return Ok(session);
+    if let Some(session) = slot.current.upgrade() {
+        if session.running() {
+            return Ok(session);
+        }
     }
     validate_image(Path::new(IMAGE), false)?;
     validate_image(Path::new("/usr/bin/pkexec"), true)?;
@@ -173,10 +218,14 @@ pub fn prepare() -> io::Result<Arc<NetworkSession>> {
         ));
     }
     let session = Arc::new(NetworkSession {
+        alive: AtomicBool::new(true),
         stream: Mutex::new(stream),
         child: Mutex::new(startup.0.take()),
     });
-    *slot = Arc::downgrade(&session);
+    slot.current = Arc::downgrade(&session);
+    if slot.owners > 0 {
+        slot.held = Some(session.clone());
+    }
     Ok(session)
 }
 
@@ -253,6 +302,26 @@ impl Drop for StartupChild {
 }
 
 impl NetworkSession {
+    fn running(&self) -> bool {
+        if !self.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        if self
+            .child
+            .lock()
+            .ok()
+            .and_then(|mut child| {
+                child
+                    .as_mut()
+                    .and_then(|child| child.try_wait().ok().flatten())
+            })
+            .is_some()
+        {
+            self.alive.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
     pub fn request(&self, request: Request) -> io::Result<(Reply, Vec<OwnedFd>)> {
         self.request_with_fds(request, &[])
     }
@@ -273,11 +342,20 @@ impl NetworkSession {
             .stream
             .lock()
             .map_err(|_| io::Error::other("Закрыт сетевой канал"))?;
-        stream.send(&payload, descriptors)?;
+        if let Err(error) = stream.send(&payload, descriptors) {
+            self.alive.store(false, Ordering::Release);
+            return Err(error);
+        }
         let Frame {
             payload,
             descriptors,
-        } = stream.receive(Some(Duration::from_secs(10)))?;
+        } = match stream.receive(Some(Duration::from_secs(10))) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.alive.store(false, Ordering::Release);
+                return Err(error);
+            }
+        };
         let reply: Reply = serde_json::from_slice(&payload)?;
         if let Some(error) = &reply.error {
             return Err(io::Error::other(error.clone()));
@@ -287,6 +365,9 @@ impl NetworkSession {
             return Err(io::Error::other(
                 "Неподтвержденное число сетевых дескрипторов",
             ));
+        }
+        if matches!(request, Request::Stop {}) {
+            self.alive.store(false, Ordering::Release);
         }
         Ok((reply, descriptors))
     }
@@ -311,6 +392,13 @@ impl Drop for NetworkSession {
     }
 }
 
+pub fn assigned_transport_mark(uid: u32) -> io::Result<u32> {
+    if uid >= 0x80000000 {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(0x80000000 | uid)
+}
+
 /// Подменяется только явно поддерживающая делегирование защита сокетов.
 pub fn delegated_guard(
     guard: aivpn_common::transport::SharedGuard,
@@ -319,12 +407,15 @@ pub fn delegated_guard(
         return Ok(guard);
     }
     guard
-        .with_socket_protector(Arc::new(|fd, mark| {
-            let session = prepare()?;
-            let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-            session.request_with_fds(Request::MarkSocket { mark }, &[borrowed])?;
-            Ok(())
-        }))
+        .with_assigned_socket_protector(
+            assigned_transport_mark(unsafe { libc::getuid() })?,
+            Arc::new(|fd, mark| {
+                let session = prepare()?;
+                let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+                session.request_with_fds(Request::MarkSocket { mark }, &[borrowed])?;
+                Ok(())
+            }),
+        )
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,

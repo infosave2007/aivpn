@@ -654,6 +654,10 @@ fn service_process_exit_releases_binding_without_rust_destructors() {
 
 #[test]
 #[ignore = "Дочерний helper запускается родителем с обязательным окружением"]
+#[expect(
+    clippy::zombie_processes,
+    reason = "Создатель должен завершиться раньше потомка, который проверяется и завершается родительским тестом"
+)]
 fn identity_orphan_creator() {
     let child_path =
         std::env::var("AIVPN_IDENTITY_ORPHAN_PATH").expect("Окружение задает родитель");

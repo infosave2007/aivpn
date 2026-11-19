@@ -16,6 +16,9 @@ pub(crate) static TEST_HOME_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(
 // продолжать работать изнутри библиотеки, не переписывая их на `crate::`.
 extern crate self as aivpn_client;
 
+#[cfg(all(feature = "app-routing", not(any(target_os = "linux", windows))))]
+compile_error!("app-routing поддерживается только в desktop-сборках Linux и Windows");
+
 pub mod adaptive;
 mod admin_ipc;
 pub mod bench;
@@ -99,3 +102,9 @@ pub mod routing_service;
 
 #[cfg(all(windows, feature = "cli-runtime"))]
 pub mod classic_windows;
+
+#[cfg(all(feature = "cli-runtime", any(target_os = "linux", windows)))]
+pub mod installer;
+
+#[cfg(windows)]
+mod windows_log;

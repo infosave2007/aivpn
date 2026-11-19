@@ -102,7 +102,7 @@ The policy is set locally and is not imported from the connection key:
 
 Restart the client process or the server service to apply a new setting. An invalid value is a configuration error, not a silent fallback to the default mode.
 
-On Linux, a full tunnel without an assigned IPv6 address blocks IPv6 with two owned blackhole routes, including when the IPv4 MTU is below 1280. With an assigned IPv6 address, the interface MTU is never below 1280. An explicit disconnect removes the owned routes; after a crash, `aivpn-client kill-switch clear` removes the firewall rules and any remaining owned IPv6 guards. Leftover IPv6 routes are not cleaned up automatically on a normal start: only an explicit operator command removes them. Update the CLI and `aivpn-ip-helper` from the same build.
+On Linux, a full tunnel without an assigned IPv6 address blocks IPv6 with two owned blackhole routes, including when the IPv4 MTU is below 1280. With an assigned IPv6 address, the interface MTU is never below 1280. An explicit disconnect removes the owned routes; after a crash, `aivpn-client kill-switch clear` removes the firewall rules and any remaining owned IPv6 guards. Leftover IPv6 routes are not cleaned up automatically on a normal start: only an explicit operator command removes them. The network helper is embedded in the selected CLI or GUI; a separate `aivpn-ip-helper` is no longer required.
 
 All 10 bundled profiles are available through `--preferred-mask` and `--polymorphic-base`; an unknown ID is rejected. The preference selects an initial candidate of the requested base from the verified bootstrap. If there is no such candidate, the client keeps the trusted opening and requests the base after PFS. `--polymorphic-base` takes precedence; later automatic server rotations still apply. Retries of the initial exchange keep the ephemeral key of a single attempt but use a fresh nonce. The whole attempt is limited to 10 seconds. Switching between the STUN and QUIC mask families does not require a new session. Outer QUIC and SRTP packets are limited to 1380 bytes; QUIC starts at 1200 UDP bytes and probes the path MTU up to 1380. The inner packet is limited to 1140 bytes for QUIC, 1324 for ICE/DTLS/SRTP and 1358 for ICE/SRTP. Padding accounts for the headers, AEAD and alignment of the selected carrier. Control messages are fragmented before encryption. QUIC and RTC run in userspace in both directions, and plain STUN TX also stays in userspace; ABI 7 is unchanged. Native installation and systemd stay the same.
 
@@ -897,9 +897,15 @@ Each channel is independent (one failing doesn't block the others) and retries 3
 
 ### Application split tunneling on Linux and Windows
 
-Application rules are enforced by the separate privileged `aivpn-routing-service`. Its client worker uses the existing VPN protocol; this mode does not require a different server. Linux requires eBPF/BTF and system routing components. Windows requires a matching signed WFP driver; a bundle without that driver does not activate application routing automatically. Routers retain network-based split tunneling.
+The selected Linux `aivpn-client` or `aivpn-linux`, and Windows `aivpn.exe`, embed the ordinary client, application routing controls and service roles. Separate service and worker programs are no longer required. Processes and privileges remain separated: the GUI runs as the user, the network helper accepts only network operations, and the service launches restricted workers. The server and VPN wire format remain shared. Routers retain network-based split tunneling.
 
-On Linux, `make desktop-routing` places the service, worker, CLI, systemd units and installer in `releases/`. Run `sudo bash install-app-routing-linux.sh install` from that directory. Restart the computer after the first installation: inherited rules require process history from the start of the user session. On Windows, privileged components are installed as a complete driver bundle. UAC approves service installation; applications then run with the user's normal permissions.
+The public Cargo feature `app-routing` is off by default. Standard `make client`, `make linux`, `make linux-appimage` and `make windows` enable it explicitly. Without this feature, ordinary VPN connections remain available, but application routing controls are unavailable. Such a build refuses to replace an installed service bundle. `--capabilities` reports compiled features; system backend readiness is checked separately. libbpf is linked statically, so starting the client does not require a separate libbpf runtime package. System libelf and zlib are still required. Its license notice is provided in `licenses/libbpf-BSD-2-Clause`.
+
+On Linux, `aivpn-client setup install` or `aivpn-linux setup install` installs the selected image at `/usr/libexec/aivpn/aivpn` and its exact Polkit policy. The GUI offers installation when necessary. The GUI receives no `CAP_NET_ADMIN`: a constrained process of the same image creates TUN and passes its descriptor over an authenticated local channel. For application routing, run `aivpn-client app-routing install` or `aivpn-linux app-routing install`; the command requests privileges and installs embedded systemd units. eBPF/BTF and system routing tools are required. Restart after first installing the service so inherited rules include process history from the start of the user session.
+
+On Windows, the installer and portable EXE use the embedded `aivpn.exe setup install` command. Wintun is extracted automatically. The GUI retains normal user privileges; UAC elevates a separate process of the same image for ordinary TUN connections, with a private profile/status channel. `aivpn.exe app-routing install` requires a bundled or already installed verified signed WFP driver. Build with `AIVPN_WINTUN_DLL`; driver bundles also require the pair `AIVPN_ROUTING_DRIVER` and `AIVPN_ROUTING_ALTITUDE`. A bundle without the driver does not activate application routing automatically.
+
+The unified image accepts `cli ...` for the ordinary CLI, `app-routing ...` for application routing, and `setup install|uninstall` for basic installation. `app-routing uninstall` removes application routing while retaining the shared image for ordinary VPN use. Service upgrades preserve policies, profiles and shared DNS; installers preserve modified or unregistered files.
 
 In the GUI, open the application rule editor and select the VPN profile. Rules can send selected applications through the VPN, keep exceptions on the system network, or block them. A rule can also restrict the destination network. A VPN rule blocks traffic when its VPN is unavailable, without falling back to the physical network. Another user's rules remain separate. Existing connections are not moved; an application that delegates to an existing instance may need a restart or a separate instance.
 
@@ -907,24 +913,24 @@ The service classifies a process's own network connections, including TCP, UDP a
 
 System DNS is shared by all applications and uses the selected VPN profile, including for applications routed through the system network. Losing that VPN can interrupt name resolution for every application. Network mDNS and LLMNR are blocked while shared DNS is enabled, so local names may be unavailable. An application's own DoH remains application traffic and follows its routing rule. Conflicting shared DNS profiles are rejected.
 
-Split has an explicit switch independent of its saved lists. In the application editor, change **Application split tunneling** and click **Apply**; the CLI equivalents are `aivpn-app-control split off` and `aivpn-app-control split on`. Turning it off sends this user's new connections through the VPN profile selected for shared DNS. Saved rules and exceptions remain available for re-enabling; existing connections are not moved automatically.
+Split has an explicit switch independent of its saved lists. In the application editor, change **Application split tunneling** and click **Apply**; the CLI equivalents are `aivpn-client app-routing split off` and `aivpn-client app-routing split on`. Turning it off sends this user's new connections through the VPN profile selected for shared DNS. Saved rules and exceptions remain available for re-enabling; existing connections are not moved automatically.
 
 For network split, use the GUI switch or `aivpn-client --split-enabled=false` (`true` to enable), or set `"split_enabled": false` in the client JSON configuration. For TUN connections, off means a full tunnel and ignores saved include/exclude lists for that connection. Mobile and macOS switches likewise retain their saved lists; change them while disconnected and reconnect. Missing settings in older configurations retain their prior behavior. This client setting does not edit routing policies configured separately in RouterOS.
 
 The CLI uses the same service:
 
 ```bash
-aivpn-app-control status
-aivpn-app-control register personal
-aivpn-app-control profiles
-aivpn-app-control dns set PROFILE_ID --acknowledge-outage
-aivpn-app-control start PROFILE_ID --connection-file connection.json
-aivpn-app-control check policy.json
-aivpn-app-control apply policy.json
-aivpn-app-control run /usr/bin/firefox --new-instance
+aivpn-client app-routing status
+aivpn-client app-routing register personal
+aivpn-client app-routing profiles
+aivpn-client app-routing dns set PROFILE_ID --acknowledge-outage
+aivpn-client app-routing start PROFILE_ID --connection-file connection.json
+aivpn-client app-routing check policy.json
+aivpn-client app-routing apply policy.json
+aivpn-client app-routing run /usr/bin/firefox --new-instance
 ```
 
-Use the profile ID returned by registration. `connection.json` contains the decoded JSON payload of an `aivpn://...` key (`s`, `k`, `p`, `sk`, `n`) and should have mode `0600`. `policy.json` is the current user's rule document; the GUI applies rules through its own editor. To update an existing policy, pass `--expected-generation` with the generation returned by `aivpn-app-control get`. `stop PROFILE_ID` stops the VPN while retaining rule protection. `dns clear` restores system DNS, and `remove --generation N` removes the policy. Uninstalling the entire service first removes every user's rules and requires administrator privileges.
+Use the profile ID returned by registration. `connection.json` contains the decoded JSON payload of an `aivpn://...` key (`s`, `k`, `p`, `sk`, `n`) and should have mode `0600`. `policy.json` is the current user's rule document; the GUI applies rules through its own editor. To update an existing policy, pass `--expected-generation` with the generation returned by `aivpn-client app-routing get`. `stop PROFILE_ID` stops the VPN while retaining rule protection. `dns clear` restores system DNS, and `remove --generation N` removes the policy. Uninstalling the entire service first removes every user's rules and requires administrator privileges.
 
 Example Linux `policy.json`. Set your UID, application path and `PROFILE_ID`. For the inverse template, use `{"route":"vpn","profile":"PROFILE_ID"}` as `default_action` and `{"route":"system"}` for the exceptions.
 

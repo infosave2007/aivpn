@@ -161,9 +161,7 @@ impl WindowsCoordinator {
         }
         match unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, 50) } {
             WAIT_TIMEOUT => Ok(()),
-            result if result >= WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + handles.len() as u32 => {
-                Ok(())
-            }
+            result if result < WAIT_OBJECT_0 + handles.len() as u32 => Ok(()),
             _ => Err(io::Error::last_os_error()),
         }
     }

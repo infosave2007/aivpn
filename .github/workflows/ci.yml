@@ -35,8 +35,11 @@ jobs:
     # aivpn-windows cannot build on the ubuntu runner (Windows-only APIs);
     # every other workspace crate — including aivpn-linux, which the old
     # default-members build never covered — is built, tested and linted.
+    - name: Desktop native dependencies
+      run: sudo apt-get update && sudo apt-get install -y clang llvm libbpf-dev libelf-dev pkg-config
+
     - name: Build
-      run: cargo build --workspace --exclude aivpn-windows --verbose
+      run: cargo build --workspace --exclude aivpn-windows --features "aivpn-client/app-routing,aivpn-linux/app-routing" --verbose
 
     - name: Build release server (all production features)
       run: cargo build --locked --release -p aivpn-server --features "management-api,metrics,neural"
@@ -92,7 +95,7 @@ jobs:
         '
 
     - name: Run tests
-      run: cargo test --locked --workspace --exclude aivpn-windows --features "aivpn-server/management-api,aivpn-server/metrics,aivpn-server/dns,aivpn-server/passive-distribution,aivpn-server/neural,aivpn-client/client-dpi-gate" --verbose
+      run: cargo test --locked --workspace --exclude aivpn-windows --features "aivpn-server/management-api,aivpn-server/metrics,aivpn-server/dns,aivpn-server/passive-distribution,aivpn-server/neural,aivpn-client/client-dpi-gate,aivpn-client/app-routing,aivpn-linux/app-routing" --verbose
 
     - name: Protected build tests
       run: cargo test --locked -p aivpn-server -p aivpn-client -p aivpn-common --features "aivpn-server/production-secure,aivpn-server/management-api,aivpn-server/passive-distribution,aivpn-client/production-secure,aivpn-common/production-secure,aivpn-server/neural,aivpn-client/client-dpi-gate" --lib
@@ -103,7 +106,7 @@ jobs:
         cargo test --locked -p aivpn-server --features "production-secure,management-api" --test offline_backup_tests
 
     - name: Clippy correctness and suspicious checks
-      run: cargo clippy --locked --workspace --all-targets --exclude aivpn-windows --features "aivpn-server/neural,aivpn-client/client-dpi-gate" -- -D clippy::correctness -D clippy::suspicious
+      run: cargo clippy --locked --workspace --all-targets --exclude aivpn-windows --features "aivpn-server/neural,aivpn-client/client-dpi-gate,aivpn-client/app-routing,aivpn-linux/app-routing" -- -D clippy::correctness -D clippy::suspicious
 
     - name: Install DPI build dependencies
       run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y autoconf automake libtool pkg-config libpcap-dev libjson-c-dev tshark
@@ -173,7 +176,7 @@ jobs:
       run: sudo apt-get update && sudo apt-get install -y binutils-mingw-w64-x86-64 gcc-mingw-w64-x86-64
 
     - name: Check Windows client
-      run: cargo check --locked -p aivpn-client -p aivpn-windows --features aivpn-client/ssh-install --target x86_64-pc-windows-gnu
+      run: cargo check --locked -p aivpn-client -p aivpn-windows --features "aivpn-client/ssh-install,aivpn-windows/app-routing" --target x86_64-pc-windows-gnu
 
   windows-unit:
     runs-on: windows-latest
@@ -188,10 +191,13 @@ jobs:
       with:
         key: windows-unit
     - name: Windows GUI unit tests
-      run: cargo test --locked -p aivpn-windows --bins
+      run: cargo test --locked -p aivpn-windows --features app-routing --bins
+
+    - name: Windows reduced client
+      run: cargo check --locked -p aivpn-client -p aivpn-windows
 
     - name: Windows DHCP address helpers
-      run: cargo test --locked -p aivpn-client --lib kill_switch::windows::tests
+      run: cargo test --locked -p aivpn-client --features app-routing --lib
 
   ios-swift:
     runs-on: macos-15

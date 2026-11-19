@@ -18,7 +18,6 @@ pub(super) struct BpfProgram {
     _private: [u8; 0],
 }
 
-#[link(name = "bpf")]
 unsafe extern "C" {
     fn bpf_object__open_mem(
         image: *const c_void,

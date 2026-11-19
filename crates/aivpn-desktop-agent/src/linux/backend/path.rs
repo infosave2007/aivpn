@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{Read, Write},
     os::fd::OwnedFd,
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -816,10 +816,10 @@ pub(crate) fn run(program: &str, args: &[&str], input: Option<&[u8]>) -> io::Res
     if !["ip", "nft", "iptables-nft", "ip6tables-nft"].contains(&program) {
         return Err(invalid());
     }
-    let mut child = Command::new(format!("/usr/bin/{program}"))
+    let mut child = crate::linux::system_network_command(program)?
         .args(args)
         .env_clear()
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {

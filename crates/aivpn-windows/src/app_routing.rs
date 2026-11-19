@@ -41,18 +41,27 @@ impl Panel {
         }
     }
     fn submit(&mut self, operation: Operation, context: egui::Context) {
+        let inspecting = matches!(operation, Operation::Inspect);
+        self.submit_with(move || execute(operation), inspecting, context);
+    }
+    fn submit_with(
+        &mut self,
+        operation: impl FnOnce() -> Result<Completion, String> + Send + 'static,
+        inspecting: bool,
+        context: egui::Context,
+    ) {
         if self.editor.busy {
             return;
         }
         let (sender, receiver) = mpsc::sync_channel(1);
         self.editor.busy = true;
-        self.editor.inspecting = matches!(operation, Operation::Inspect);
+        self.editor.inspecting = inspecting;
         self.editor.error = None;
         self.last_request = Some(std::time::Instant::now());
         let spawned = std::thread::Builder::new()
             .name("aivpn-control".into())
             .spawn(move || {
-                let _ = sender.send(execute(operation));
+                let _ = sender.send(operation());
                 context.request_repaint();
             });
         match spawned {
@@ -73,6 +82,33 @@ impl Panel {
                 "Split по приложениям не включен в эту сборку",
                 "Application routing is not compiled into this build",
             ));
+            return;
+        }
+        if ui
+            .add_enabled(
+                !self.editor.busy,
+                egui::Button::new(text(
+                    lang,
+                    "Установить или обновить компоненты",
+                    "Install or update components",
+                )),
+            )
+            .clicked()
+        {
+            self.submit_with(
+                || {
+                    let code = aivpn_client::installer::run(vec!["install".into()], true)
+                        .map_err(|error| error.to_string())?;
+                    let mut completion = Operation::Refresh.execute()?;
+                    if code != std::process::ExitCode::SUCCESS {
+                        completion.message =
+                            "Для завершения установки нужна перезагрузка Windows".into();
+                    }
+                    Ok(completion)
+                },
+                false,
+                ui.ctx().clone(),
+            );
             return;
         }
         let mut operation = None;

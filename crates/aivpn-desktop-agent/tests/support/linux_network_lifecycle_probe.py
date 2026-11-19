@@ -118,7 +118,7 @@ def main():
         listener.listen(32)
         fd = listener.fileno()
         stream = Path('/run/routing-service.log').open('wb')
-        launch = "import os,sys; fd=int(sys.argv[1]); os.dup2(fd,3,inheritable=True); os.close(fd) if fd!=3 else None; os.environ.update(LISTEN_PID=str(os.getpid()),LISTEN_FDS='1'); os.execve('/usr/bin/aivpn-routing-service',['aivpn-routing-service','--dns-provider','file','--dns-upstream','198.18.0.53:53'],os.environ)"
+        launch = "import os,sys; fd=int(sys.argv[1]); os.dup2(fd,3,inheritable=True); os.close(fd) if fd!=3 else None; os.environ.update(LISTEN_PID=str(os.getpid()),LISTEN_FDS='1'); os.execve('/usr/libexec/aivpn/aivpn',['aivpn','__routing-service','--dns-provider','file','--dns-upstream','198.18.0.53:53'],os.environ)"
         service = subprocess.Popen(['/usr/bin/python3', '-c', launch, str(fd)], pass_fds=(fd,), stdout=stream, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 25
         while True:

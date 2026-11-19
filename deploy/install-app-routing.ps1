@@ -18,8 +18,14 @@ $stateRoot = Join-Path $stateParent 'AppRouting'
 $metadataPath = Join-Path $root 'installation.json'
 $systemSid = 'S-1-5-18'
 $adminSid = 'S-1-5-32-544'
-$names = @('aivpn-routing-service.exe','aivpn-packet-worker.exe',
-           'aivpn-app-control.exe','aivpn-app-routing.sys')
+$imageRoot = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'AIVPN'
+$image = Join-Path $imageRoot 'aivpn.exe'
+$names = @('aivpn.exe','wintun.dll','aivpn-app-routing.sys')
+$legacyNames = @('aivpn-routing-service.exe','aivpn-packet-worker.exe','aivpn-app-control.exe','aivpn-app-routing.sys')
+function Installed-Path([string]$Name) {
+    if ($Name -in @('aivpn.exe','wintun.dll')) { return (Join-Path $imageRoot $Name) }
+    Join-Path $root $Name
+}
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($identity)
 if (-not [Environment]::Is64BitProcess -or
@@ -27,84 +33,12 @@ if (-not [Environment]::Is64BitProcess -or
     throw 'Нужен 64-разрядный процесс с правами администратора.'
 }
 
-# Полный путь исключает одноименную DLL из рабочего каталога установщика.
-Add-Type -ReferencedAssemblies ([ComponentModel.Win32Exception].Assembly.Location) -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
-public static class AivpnSetupFile {
-    [StructLayout(LayoutKind.Sequential)] struct Info {
-        public uint Attributes; public System.Runtime.InteropServices.ComTypes.FILETIME Creation, Access, Write;
-        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
-    }
-    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-    static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security,
-        uint creation, uint flags, IntPtr template);
-    [DllImport("kernel32.dll", SetLastError=true)]
-    static extern bool GetFileInformationByHandle(SafeFileHandle file, out Info info);
-    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-    static extern bool MoveFileEx(string source, string destination, uint flags);
-    public static void Replace(string source, string destination) {
-        if(!MoveFileEx(source,destination,9))
-            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-    }
-    public static void Check(string name) {
-        using(var file=CreateFile(name, 0x80, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
-            Info info;
-            if(file.IsInvalid || !GetFileInformationByHandle(file,out info))
-                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-            if((info.Attributes & 0x400)!=0 || ((info.Attributes & 0x10)==0 && info.Links!=1))
-                throw new InvalidOperationException("Ссылка вместо собственного файла: "+name);
-        }
-    }
-}
-'@
-
-function Check-Protected([string]$Path) {
-    [AivpnSetupFile]::Check($Path)
-    $acl = Get-Acl -LiteralPath $Path
-    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-    if ($owner -notin @($systemSid,$adminSid)) { throw "Чужой владелец: $Path" }
-    # WRITE_DATA, APPEND_DATA, WRITE_EA, WRITE_ATTRIBUTES, DELETE_CHILD,
-    # DELETE, WRITE_DAC, WRITE_OWNER и общие права записи.
-    $writeMask = [uint32]0x500D0156
-    foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
-        if ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
-        if ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
-            ([uint32]$rule.FileSystemRights -band $writeMask) -ne 0 -and
-            $rule.IdentityReference.Value -notin @($systemSid,$adminSid)) {
-            throw "Каталог или файл доступен для чужой записи: $Path"
-        }
-    }
+if (-not (Get-Command Check-Protected -ErrorAction SilentlyContinue)) {
+    . (Join-Path $PSScriptRoot 'windows-setup-common.ps1')
 }
 
-function New-ProtectedDirectory([string]$Path,[bool]$Readable) {
-    if (Test-Path -LiteralPath $Path) { Check-Protected $Path; return }
-    $parent = Split-Path -Parent $Path
-    [AivpnSetupFile]::Check($parent)
-    $acl = New-Object Security.AccessControl.DirectorySecurity
-    $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier($adminSid)))
-    $acl.SetAccessRuleProtection($true,$false)
-    $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
-    foreach ($sid in @($systemSid,$adminSid)) {
-        $rule = New-Object Security.AccessControl.FileSystemAccessRule(
-            (New-Object Security.Principal.SecurityIdentifier($sid)), 'FullControl',
-            $inherit, 'None', 'Allow')
-        $acl.AddAccessRule($rule)
-    }
-    if ($Readable) {
-        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
-            (New-Object Security.Principal.SecurityIdentifier('S-1-5-11')),
-            'ReadAndExecute',$inherit,'None','Allow')))
-    }
-    [IO.Directory]::CreateDirectory($Path,$acl) | Out-Null
-    Check-Protected $Path
-}
-
-function Hash([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
 function Invoke-Sc([string[]]$Arguments) {
-    & "$env:SystemRoot\System32\sc.exe" @Arguments | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Ошибка SCM ($LASTEXITCODE): $($Arguments[0])" }
+    Invoke-AivpnSc -Arguments $Arguments
 }
 function Save-Installation($Value) {
     $temporary = Join-Path $root ('metadata-' + [Guid]::NewGuid().ToString('N'))
@@ -117,18 +51,19 @@ function Read-Installation {
     if (-not (Test-Path -LiteralPath $metadataPath)) { return $null }
     Check-Protected $metadataPath
     $value = [IO.File]::ReadAllText($metadataPath) | ConvertFrom-Json
-    if ($value.version -ne 1 -or $value.phase -notin @('Installing','Installed','Decommissioned','Purged','Reboot') -or
-        (@($value.files.PSObject.Properties.Name | Sort-Object) -join '|') -ne (($names | Sort-Object) -join '|')) {
+    $expectedNames = if ($value.version -eq 1) { $legacyNames } elseif ($value.version -eq 2) { $names } else { throw 'Неизвестная версия журнала' }
+    if ($value.phase -notin @('Installing','Installed','Decommissioned','Purged','Reboot') -or
+        (@($value.files.PSObject.Properties.Name | Sort-Object) -join '|') -ne (($expectedNames | Sort-Object) -join '|')) {
         throw 'Поврежден журнал установки.'
     }
-    foreach ($name in $names) {
+    foreach ($name in $expectedNames) {
         if ($value.files.$name -notmatch '^[0-9a-f]{64}$') { throw 'Повреждена контрольная сумма установки.' }
-        $path = Join-Path $root $name
+        $path = Installed-Path $name
         if (Test-Path -LiteralPath $path) {
             Check-Protected $path
             $allowed = @($value.files.$name)
             if ($value.phase -eq 'Installing' -and $value.PSObject.Properties.Name -contains 'previousFiles' -and $value.previousFiles) {
-                $allowed += $value.previousFiles.$name
+                if ($value.previousFiles.PSObject.Properties.Name -contains $name) { $allowed += $value.previousFiles.$name }
             }
             if ((Hash $path) -notin $allowed) { throw "Измененный файл сохранен: $name" }
         } elseif ($value.phase -notin @('Installing','Reboot')) { throw "Пропал файл установки: $name" }
@@ -138,7 +73,8 @@ function Read-Installation {
 function Check-Service($Value) {
     $service = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
     $commands = @($Value.command)
-    if ($Value.phase -in @('Decommissioned','Purged','Reboot')) { $commands += Cleanup-Command }
+    if ($Value.PSObject.Properties.Name -contains 'previousCommand' -and $Value.previousCommand) { $commands += $Value.previousCommand }
+    if ($Value.phase -in @('Decommissioned','Purged','Reboot')) { $commands += Cleanup-Command $Value }
     if ($service -and ($service.StartName -ne 'LocalSystem' -or $service.PathName -notin $commands)) {
         throw 'Регистрация службы не принадлежит этой установке.'
     }
@@ -157,12 +93,12 @@ function Stop-Routing {
         $service.Stop(); $service.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))
     }
 }
-function Cleanup-Command {
-    '"' + (Join-Path $root 'aivpn-routing-service.exe') +
-        '" --cleanup --purge-state --state-directory "' + $stateRoot + '"'
+function Cleanup-Command($Value) {
+    if ($Value.version -eq 1) { return ('"' + (Join-Path $root 'aivpn-routing-service.exe') + '" --cleanup --purge-state --state-directory "' + $stateRoot + '"') }
+    '"' + $image + '" __routing-service --cleanup --purge-state --state-directory "' + $stateRoot + '"'
 }
 function Run-Cleanup {
-    $cleanup = Cleanup-Command
+    $cleanup = Cleanup-Command $installed
     $service = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
     $changed = Invoke-CimMethod -InputObject $service -MethodName Change -Arguments @{PathName=$cleanup;StartMode='Manual'}
     if ($changed.ReturnValue -ne 0) { throw 'Не удалось подготовить одноразовую службу очистки.' }
@@ -178,6 +114,85 @@ function Run-Cleanup {
         (Test-Path -LiteralPath $stateRoot)) { throw 'Очистка не завершена. Файлы сохранены для повторного удаления.' }
 }
 
+
+# Контрольная копия живет отдельно от временного stage и переживает отказ процесса.
+function New-UpgradeCheckpoint($Previous) {
+    $directory=Join-Path $root ('rollback-'+[Guid]::NewGuid().ToString('N'))
+    New-ProtectedDirectory $directory $false
+    $hashes=@{};$absent=@()
+    foreach($name in @($names+$legacyNames|Select-Object -Unique)){
+        $source=Installed-Path $name
+        if(Test-Path -LiteralPath $source){
+            Check-Protected $source
+            [IO.File]::Copy($source,(Join-Path $directory $name),$false)
+            $copy=Join-Path $directory $name
+            $flush=[IO.File]::Open($copy,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::Read)
+            try{$flush.Flush($true)}finally{$flush.Dispose()}
+            $hashes[$name]=Hash $copy
+        }else{$absent+=$name}
+    }
+    [IO.File]::Copy($metadataPath,(Join-Path $directory 'installation.json'),$false)
+    $service=Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+    $record=[pscustomobject]@{version=1;files=$hashes;absent=$absent;metadata=(Hash $metadataPath);command=$Previous.command;
+        running=($service -and $service.State -eq 'Running');startMode=if($service){$service.StartMode}else{'Manual'}}
+    $bytes=[Text.Encoding]::UTF8.GetBytes(($record|ConvertTo-Json -Depth 8 -Compress))
+    $file=New-Object IO.FileStream((Join-Path $directory 'checkpoint.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try{$file.Write($bytes,0,$bytes.Length);$file.Flush($true)}finally{$file.Dispose()}
+    return [IO.Path]::GetFileName($directory)
+}
+function Restore-Upgrade([string]$Name) {
+    if($Name -notmatch '^rollback-[a-f0-9]{32}$'){throw 'Неверный журнал отката'}
+    $directory=Join-Path $root $Name
+    Check-Protected $directory
+    $recordPath=Join-Path $directory 'checkpoint.json';Check-Protected $recordPath
+    $record=[IO.File]::ReadAllText($recordPath)|ConvertFrom-Json
+    if($record.version -ne 1 -or $record.startMode -notin @('Auto','Manual','Disabled')){throw 'Поврежден журнал отката'}
+    $metadata=Join-Path $directory 'installation.json';Check-Protected $metadata
+    if((Hash $metadata) -ne $record.metadata){throw 'Изменен прежний receipt'}
+    $previous=[IO.File]::ReadAllText($metadata)|ConvertFrom-Json
+    if($record.command -cne $previous.command){throw 'Изменена прежняя команда службы'}
+    $allowed=@($names+$legacyNames|Select-Object -Unique)
+    foreach($entry in $record.files.PSObject.Properties){
+        if($entry.Name -notin $allowed -or $entry.Value -notmatch '^[a-f0-9]{64}$'){throw 'Поврежден список отката'}
+        $source=Join-Path $directory $entry.Name;Check-Protected $source
+        if((Hash $source) -ne $entry.Value){throw 'Изменена контрольная копия'}
+    }
+    foreach($name in $record.absent){if($name -notin $allowed){throw 'Поврежден список отсутствовавших файлов'}}
+    $current=Read-Installation
+    Stop-Routing
+    foreach($entry in $record.files.PSObject.Properties){
+        $destination=Installed-Path $entry.Name
+        if((Test-Path -LiteralPath $destination) -and (Hash $destination) -eq $entry.Value){continue}
+        $temporary=Join-Path ([IO.Path]::GetDirectoryName($destination)) ('restore-'+[Guid]::NewGuid().ToString('N'))
+        [IO.File]::Copy((Join-Path $directory $entry.Name),$temporary,$false)
+        try{[AivpnSetupFile]::Replace($temporary,$destination)}finally{Remove-Item -LiteralPath $temporary -ErrorAction SilentlyContinue}
+    }
+    foreach($name in $record.absent){
+        $destination=Installed-Path $name
+        if(Test-Path -LiteralPath $destination){
+            Check-Protected $destination
+            if($current.files.PSObject.Properties.Name -notcontains $name -or (Hash $destination) -ne $current.files.$name){throw 'Незарегистрированный файл сохранен при откате'}
+            Remove-Item -LiteralPath $destination
+        }
+    }
+    $startMode=@{Auto='auto';Manual='demand';Disabled='disabled'}[$record.startMode]
+    Invoke-Sc -Arguments @('config',$serviceName,'binPath=',$record.command,'start=',$startMode)
+    $temporary=Join-Path $root ('metadata-'+[Guid]::NewGuid().ToString('N'))
+    [IO.File]::Copy($metadata,$temporary,$false);[AivpnSetupFile]::Replace($temporary,$metadataPath)
+    if($record.running){
+        Invoke-Sc -Arguments @('start',$serviceName)
+        (Get-Service $serviceName).WaitForStatus('Running',[TimeSpan]::FromSeconds(30))
+    }
+    Remove-Item -LiteralPath $directory -Recurse -Force
+}
+function Check-ClassicClients {
+    foreach($process in Get-CimInstance Win32_Process -Filter "Name='aivpn.exe'"){
+        if($process.ExecutablePath -ieq $image -and $process.CommandLine -match '\s__classic-client\s'){
+            throw 'Сначала отключите обычные VPN-подключения AIVPN; служба и файлы сохранены'
+        }
+    }
+}
+
 if ($Action -eq 'Uninstall' -and -not (Test-Path -LiteralPath $root)) {
     if ((Get-Service $serviceName -ErrorAction SilentlyContinue) -or
         (Get-CimInstance Win32_SystemDriver -Filter "Name='$driverName'")) {
@@ -187,13 +202,19 @@ if ($Action -eq 'Uninstall' -and -not (Test-Path -LiteralPath $root)) {
     return
 }
 New-ProtectedDirectory $root $true
+New-ProtectedDirectory $imageRoot $true
 $lockPath = Join-Path $root 'installation.lock'
 if (Test-Path -LiteralPath $lockPath) { Check-Protected $lockPath }
 $lock = New-Object IO.FileStream($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
 $stage = $null
 $newDriver = $false
+$checkpoint = $null
 try {
     $installed = Read-Installation
+    if ($installed -and $installed.phase -eq 'Installing' -and $installed.PSObject.Properties.Name -contains 'rollback' -and $installed.rollback) {
+        Restore-Upgrade $installed.rollback
+        $installed = Read-Installation
+    }
     if ($installed) { Check-Service $installed }
     elseif ((Get-Service $serviceName -ErrorAction SilentlyContinue) -or
             (Get-CimInstance Win32_SystemDriver -Filter "Name='$driverName'")) {
@@ -218,7 +239,9 @@ try {
             [IO.File]::Copy((Join-Path $SourceDirectory $name),$destination,$false)
             Check-Protected $destination
             if ((Hash $destination) -ne $bundle.files.$name) { throw "Поврежден файл комплекта: $name" }
-            if (-not $installed -and (Test-Path -LiteralPath (Join-Path $root $name))) { throw 'Незарегистрированный файл сохранен.' }
+            if (-not $installed -and (Test-Path -LiteralPath (Installed-Path $name))) {
+                if ($name -notin @('aivpn.exe','wintun.dll') -or (Hash (Installed-Path $name)) -ne $bundle.files.$name) { throw 'Незарегистрированный файл сохранен.' }
+            }
         }
         $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $stage 'aivpn-app-routing.sys')
         if ($signature.Status -ne 'Valid') { throw 'Драйвер не имеет доверенной подписи. Настройки защиты Windows не меняются.' }
@@ -226,6 +249,10 @@ try {
             throw 'Перед заменой версии драйвера завершите штатное удаление с перезагрузкой.'
         }
         if ($installed -and $installed.altitude -cne $bundle.altitude) { throw 'Высота установленного minifilter отличается от комплекта.' }
+        if ($installed -and $installed.phase -eq 'Installed') {
+            Check-ClassicClients
+            $checkpoint=New-UpgradeCheckpoint $installed
+        }
         if (-not $installed) {
             if ($InterfaceGuid -eq [Guid]::Empty) {
                 $routes = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' |
@@ -235,27 +262,51 @@ try {
             }
             New-ProtectedDirectory $stateParent $false
             if (Test-Path -LiteralPath $stateRoot) { throw 'Незарегистрированное состояние сохранено.' }
-            $command = '"' + (Join-Path $root 'aivpn-routing-service.exe') +
-                '" --state-directory "' + $stateRoot + '" --interface-guid ' + $InterfaceGuid.ToString('B') +
+            $command = '"' + $image +
+                '" __routing-service --state-directory "' + $stateRoot + '" --interface-guid ' + $InterfaceGuid.ToString('B') +
                 ' --dns-upstream ' + $DnsUpstream + ' --provenance-volume ' + $env:SystemDrive + '\'
-            $installed = [pscustomobject]@{version=1;phase='Installing';command=$command;
+            $installed = [pscustomobject]@{version=2;phase='Installing';command=$command;previousCommand=$null;
                 altitude=$bundle.altitude;files=$bundle.files;previousFiles=$null}
-        } else { Stop-Routing }
+        } else {
+            if ($installed.version -eq 1) {
+                # Драйвер остается на прежнем защищенном пути, меняется только общий EXE.
+                $installed | Add-Member -NotePropertyName previousCommand -NotePropertyValue $installed.command -Force
+                $prefix = '"' + (Join-Path $root 'aivpn-routing-service.exe') + '" '
+                if (-not $installed.command.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { throw 'Неоднозначная старая команда службы' }
+                $installed.command = '"' + $image + '" __routing-service ' + $installed.command.Substring($prefix.Length)
+                $installed | Add-Member -NotePropertyName legacyFiles -NotePropertyValue $installed.files -Force
+                $installed.version = 2
+            }
+        }
         # Журнал предшествует изменениям фиксированных файлов и регистрации SCM.
         if ($installed.phase -eq 'Installing') {
             foreach ($name in $names) {
                 if ($installed.files.$name -ne $bundle.files.$name) { throw 'Продолжите установку тем же комплектом.' }
             }
         } else {
-            $installed | Add-Member -NotePropertyName previousFiles -NotePropertyValue $installed.files -Force
+            $previous = $installed.files
+            if($checkpoint){
+                # Старый receipt не содержит общий EXE и DLL, контрольная копия содержит.
+                $recordPath=Join-Path (Join-Path $root $checkpoint) 'checkpoint.json'
+                Check-Protected $recordPath
+                $previous=([IO.File]::ReadAllText($recordPath)|ConvertFrom-Json).files
+            }
+            $installed | Add-Member -NotePropertyName previousFiles -NotePropertyValue $previous -Force
         }
         $installed.files = $bundle.files
         $installed.phase = 'Installing'
+        if($checkpoint){$installed|Add-Member -NotePropertyName rollback -NotePropertyValue $checkpoint -Force}
         Save-Installation $installed
+        Stop-Routing
         foreach ($name in $names) {
-            $destination = Join-Path $root $name
+            $destination = Installed-Path $name
             if ($name -eq 'aivpn-app-routing.sys' -and (Test-Path -LiteralPath $destination)) { continue }
+            if ((Test-Path -LiteralPath $destination) -and (Hash $destination) -eq $bundle.files.$name) {
+                Set-ReadableImage $destination
+                continue
+            }
             $source = Join-Path $stage $name
+            Set-ReadableImage $source
             [AivpnSetupFile]::Replace($source,$destination)
             Check-Protected $destination
         }
@@ -281,9 +332,25 @@ try {
                 -StartupType Automatic -DependsOn @($driverName,'BFE','nsi') | Out-Null
         }
         Check-Service $installed
+        Invoke-Sc -Arguments @('config',$serviceName,'binPath=',$installed.command)
         Invoke-Sc -Arguments @('start',$serviceName)
         (Get-Service $serviceName).WaitForStatus('Running',[TimeSpan]::FromSeconds(30))
-        $installed.phase = 'Installed'; $installed.previousFiles = $null; Save-Installation $installed
+        if ($installed.PSObject.Properties.Name -contains 'legacyFiles' -and $installed.legacyFiles) {
+            foreach ($name in $legacyNames | Where-Object { $_ -ne 'aivpn-app-routing.sys' }) {
+                $path = Join-Path $root $name
+                if (Test-Path -LiteralPath $path) {
+                    Check-Protected $path
+                    if ((Hash $path) -ne $installed.legacyFiles.$name) { throw 'Старый файл изменился, он сохранен' }
+                    Remove-Item -LiteralPath $path
+                }
+            }
+            $installed.legacyFiles = $null
+        }
+        $installed.phase = 'Installed'; $installed.previousFiles = $null
+        if ($installed.PSObject.Properties.Name -contains 'previousCommand') { $installed.previousCommand = $null }
+        if($installed.PSObject.Properties.Name -contains 'rollback'){$installed.PSObject.Properties.Remove('rollback')}
+        Save-Installation $installed
+        if($checkpoint){Remove-Item -LiteralPath (Join-Path $root $checkpoint) -Recurse -Force;$checkpoint=$null}
         if ($newDriver) {
             Write-Output 'Компоненты split установлены. Перезагрузите Windows для захвата новых сеансов приложений с начала загрузки.'
             exit 3010
@@ -292,7 +359,8 @@ try {
     } else {
         if (-not $installed) { Write-Output 'Компоненты split уже удалены.'; return }
         if ($installed.phase -eq 'Installed') {
-            & (Join-Path $root 'aivpn-app-control.exe') decommission --all-users | Out-Null
+            if ($installed.version -eq 1) { & (Join-Path $root 'aivpn-app-control.exe') decommission --all-users | Out-Null }
+            else { & $image app-routing decommission --all-users | Out-Null }
             if ($LASTEXITCODE -ne 0) { throw 'Не удалось остановить профили и восстановить DNS. Файлы сохранены.' }
             $installed.phase = 'Decommissioned'; Save-Installation $installed
         }
@@ -315,17 +383,25 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось проверить загруженные minifilter. Файлы сохранены.' }
         $loaded = @($filters | Where-Object { "$_" -match ('^\s*' + [Regex]::Escape($driverName) + '\s+') }).Count -ne 0
         if ($loaded) { Write-Output 'Удаление завершится после перезагрузки и повторного запуска удаления.'; exit 3010 }
-        foreach ($name in $names) {
-            $path = Join-Path $root $name
+        $removalNames = if ($installed.version -eq 1) { $legacyNames } else { $names }
+        foreach ($name in $removalNames) {
+            $path = Installed-Path $name
             if (Test-Path -LiteralPath $path) {
                 Check-Protected $path
                 if ((Hash $path) -ne $installed.files.$name) { throw "Измененный файл сохранен: $name" }
             }
         }
-        foreach ($name in $names) { Remove-Item -LiteralPath (Join-Path $root $name) -ErrorAction SilentlyContinue }
+        foreach ($name in $removalNames | Where-Object { $_ -notin @('aivpn.exe','wintun.dll') }) { Remove-Item -LiteralPath (Installed-Path $name) -ErrorAction SilentlyContinue }
         Remove-Item -LiteralPath $metadataPath
         Write-Output 'Компоненты split удалены. Остальные файлы сохранены.'
     }
+} catch {
+    $failure=$_
+    if($checkpoint){
+        try{Restore-Upgrade $checkpoint;$checkpoint=$null}
+        catch{throw ('Не завершен откат, контрольная копия сохранена: '+$_.Exception.Message+'; исходная ошибка: '+$failure.Exception.Message)}
+    }
+    throw $failure
 } finally {
     if ($stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
     $lock.Dispose()

@@ -85,7 +85,9 @@ fn same_image_helper_transfers_tun_marks_sockets_and_cleans_up() {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     assert!(exchange(
         &mut channel,
-        Request::MarkSocket { mark: 0x1234 },
+        Request::MarkSocket {
+            mark: aivpn_client::network_session::assigned_transport_mark(0).unwrap()
+        },
         &[socket.as_fd()]
     )
     .0
@@ -105,7 +107,10 @@ fn same_image_helper_transfers_tun_marks_sockets_and_cleans_up() {
         },
         0
     );
-    assert_eq!(mark, 0x1234);
+    assert_eq!(
+        mark,
+        aivpn_client::network_session::assigned_transport_mark(0).unwrap()
+    );
     assert!(exchange(
         &mut channel,
         Request::MarkSocket { mark: 1 },
@@ -152,4 +157,162 @@ fn same_image_helper_transfers_tun_marks_sockets_and_cleans_up() {
     let _ = exchange(&mut channel, Request::Stop {}, &[]);
     assert!(child.wait().unwrap().success());
     assert!(!Path::new(path.trim()).exists());
+}
+
+/// Проверяет реальный pkexec/Polkit, не подменяя помощник скриптом с setuid.
+#[test]
+#[ignore]
+fn ordinary_user_gets_only_the_network_role_through_polkit() {
+    assert_eq!(unsafe { libc::geteuid() }, 1000);
+    assert!(Path::new("/lab/.app-routing-guest").is_file());
+    assert!(aivpn_client::network_session::needed());
+    let _owner = aivpn_client::network_session::keep_alive().unwrap();
+    let network = aivpn_common::network_config::ClientNetworkConfig::from_legacy_address(
+        std::net::Ipv4Addr::from(u32::from(aivpn_common::network_config::LEGACY_SERVER_VPN_IP) + 1),
+    );
+    let (descriptor, lease) =
+        aivpn_client::network_session::create_tun("delegated0", network).unwrap();
+    lease.configure().unwrap();
+    assert!(Path::new("/sys/class/net/delegated0").exists());
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let guard = aivpn_client::network_session::delegated_guard(std::sync::Arc::new(
+        aivpn_common::transport::MarkGuard::new(0x4149),
+    ))
+    .unwrap();
+    guard.protect(socket.as_raw_fd()).unwrap();
+    let mut mark = 0u32;
+    let mut size = std::mem::size_of_val(&mark) as libc::socklen_t;
+    assert_eq!(
+        unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                (&mut mark as *mut u32).cast(),
+                &mut size,
+            )
+        },
+        0
+    );
+    assert_eq!(
+        mark,
+        aivpn_client::network_session::assigned_transport_mark(1000).unwrap()
+    );
+    // Тот же путь с другой первой ролью не получает разрешение помощника.
+    let denied = Command::new("/usr/bin/pkexec")
+        .args([
+            "--disable-internal-agent",
+            aivpn_client::network_session::IMAGE,
+            "cli",
+            "--version",
+        ])
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    let conflict = Command::new("/usr/bin/pkexec")
+        .args([
+            "--disable-internal-agent",
+            aivpn_client::network_session::IMAGE,
+            "__network-helper",
+            "cli",
+            "--version",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(64));
+    assert!(conflict.stdout.is_empty());
+    drop(guard);
+    drop(lease);
+    drop(descriptor);
+    assert!(!Path::new("/sys/class/net/delegated0").exists());
+    let first = aivpn_client::network_session::current().unwrap();
+    first.request(Request::Stop {}).unwrap();
+    let second = aivpn_client::network_session::prepare().unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&first, &second));
+    let (_, lease) = aivpn_client::network_session::create_tun(
+        "restored0",
+        aivpn_common::network_config::ClientNetworkConfig::from_legacy_address(
+            std::net::Ipv4Addr::from(
+                u32::from(aivpn_common::network_config::LEGACY_SERVER_VPN_IP) + 1,
+            ),
+        ),
+    )
+    .unwrap();
+    lease.configure().unwrap();
+    drop(lease);
+}
+
+/// Чужие интерфейсы и маршруты остаются прежними при корректном формате запроса.
+#[test]
+#[ignore]
+fn network_role_preserves_foreign_objects_and_requires_owned_tun() {
+    assert_eq!(unsafe { libc::geteuid() }, 0);
+    assert!(Path::new("/lab/.app-routing-guest").is_file());
+    let image = std::env::var_os("AIVPN_TEST_IMAGE")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_aivpn-client").into());
+    let mut child = Command::new(image)
+        .args(["__network-helper", "--tun-session"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut path = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut path)
+        .unwrap();
+    let mut channel = LocalStream::new(UnixStream::connect(path.trim()).unwrap());
+    let old = std::fs::read_to_string("/sys/class/net/eth0/mtu").unwrap();
+    let request = || Request::Ip {
+        batch: "foreign\tlink_mtu\teth0\t1401".into(),
+    };
+    assert!(
+        exchange(&mut channel, request(), &[]).0.error.is_some(),
+        "Операция без собственного TUN принята"
+    );
+    let network = aivpn_common::network_config::ClientNetworkConfig::from_legacy_address(
+        std::net::Ipv4Addr::from(u32::from(aivpn_common::network_config::LEGACY_SERVER_VPN_IP) + 1),
+    );
+    let (reply, fds) = exchange(
+        &mut channel,
+        Request::Create {
+            name: "owner0".into(),
+            network,
+        },
+        &[],
+    );
+    assert!(reply.error.is_none(), "{:?}", reply.error);
+    assert!(
+        exchange(&mut channel, request(), &[]).0.error.is_some(),
+        "Изменение чужого интерфейса принято"
+    );
+    assert_eq!(
+        std::fs::read_to_string("/sys/class/net/eth0/mtu").unwrap(),
+        old
+    );
+    assert!(Command::new("ip")
+        .args(["route", "add", "198.19.0.7/32", "dev", "eth0"])
+        .status()
+        .unwrap()
+        .success());
+    let (reply, _) = exchange(
+        &mut channel,
+        Request::Ip {
+            batch: "foreign\troute_del\t198.19.0.7/32".into(),
+        },
+        &[],
+    );
+    assert!(reply.error.is_none(), "{:?}", reply.error);
+    let row = Command::new("ip")
+        .args(["route", "show", "exact", "198.19.0.7/32"])
+        .output()
+        .unwrap();
+    assert!(!row.stdout.is_empty(), "Чужой маршрут удален");
+    assert!(Command::new("ip")
+        .args(["route", "del", "198.19.0.7/32"])
+        .status()
+        .unwrap()
+        .success());
+    drop(fds);
+    let _ = exchange(&mut channel, Request::Stop {}, &[]);
+    assert!(child.wait().unwrap().success());
 }

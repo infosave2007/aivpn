@@ -74,7 +74,7 @@ def main():
         listener.listen(32)
         fd = listener.fileno()
         stream = Path('/run/routing-service.log').open('wb')
-        launch = "import os,sys; fd=int(sys.argv[1]); os.dup2(fd,3,inheritable=True); os.close(fd) if fd!=3 else None; os.environ.update(LISTEN_PID=str(os.getpid()),LISTEN_FDS='1'); os.execve('/usr/bin/aivpn-routing-service',['aivpn-routing-service','--dns-provider','file','--dns-upstream','198.18.0.53:53'],os.environ)"
+        launch = "import os,sys; fd=int(sys.argv[1]); os.dup2(fd,3,inheritable=True); os.close(fd) if fd!=3 else None; os.environ.update(LISTEN_PID=str(os.getpid()),LISTEN_FDS='1'); os.execve('/usr/libexec/aivpn/aivpn',['aivpn','__routing-service','--dns-provider','file','--dns-upstream','198.18.0.53:53'],os.environ)"
         service = subprocess.Popen(['/usr/bin/python3', '-c', launch, str(fd)], pass_fds=(fd,), stdout=stream, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 25
         while True:
@@ -156,14 +156,14 @@ def main():
                 literal = 'пробел %F \\ " $HOME `uname` ; $(false)\nстрока'
                 command[2] = 'import sys\nassert sys.argv.pop()==' + repr(literal) + '\n' + code
                 command.append(literal)
-                installed = user(['/usr/bin/aivpn-app-control', 'install-desktop', '--name', 'Тест приложения', '--', *command])
+                installed = user(['/usr/libexec/aivpn/aivpn','app-routing', 'install-desktop', '--name', 'Тест приложения', '--', *command])
                 path = Path(json.loads(installed.stdout)['desktop_entry'])
                 user(['/usr/bin/desktop-file-validate', str(path)])
                 result = user(['/usr/bin/gio', 'launch', str(path)])
                 original_entry = path.read_bytes()
                 path.write_bytes(original_entry + '# Пользовательская правка\n'.encode())
                 changed = hashlib.sha256(path.read_bytes()).hexdigest()
-                user(['/usr/bin/aivpn-app-control', 'install-desktop', '--name', 'Тест приложения', '--', *command], success=False)
+                user(['/usr/libexec/aivpn/aivpn','app-routing', 'install-desktop', '--name', 'Тест приложения', '--', *command], success=False)
                 assert hashlib.sha256(path.read_bytes()).hexdigest() == changed, 'Правка ярлыка перезаписана'
             else:
                 result = user(['/usr/bin/aivpn-client', 'app', 'run', '--', *command])

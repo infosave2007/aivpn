@@ -75,7 +75,7 @@ impl ClassicPeer {
         let image = open_image(&path)?;
         let own = std::env::current_exe()?;
         let own = open_image(&own.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>())?;
-        if image_id(&image)? != image_id(&own)? {
+        if image_id(&image)? != image_id(&own)? && digest(&image)? != digest(&own)? {
             return Err(denied());
         }
         Ok(Self {
@@ -111,6 +111,27 @@ fn image_id(image: &Handle) -> io::Result<(u32, u32, u32)> {
         info.nFileIndexHigh,
         info.nFileIndexLow,
     ))
+}
+
+/// Переносимая копия и установленный EXE могут иметь разные inode, но должны
+/// содержать тот же образ. Оба файла закрыты для записи и rename до конца сеанса.
+fn digest(handle: &Handle) -> io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::from(handle.try_clone()?.into_owned());
+    if file.metadata()?.len() > 512 * 1024 * 1024 {
+        return Err(denied());
+    }
+    let mut hash = Sha256::new();
+    let mut bytes = [0; 32768];
+    loop {
+        let size = file.read(&mut bytes)?;
+        if size == 0 {
+            break;
+        }
+        hash.update(&bytes[..size]);
+    }
+    Ok(hash.finalize().into())
 }
 
 pub struct ClassicListener {
