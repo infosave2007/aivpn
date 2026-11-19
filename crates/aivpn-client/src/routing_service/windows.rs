@@ -52,8 +52,12 @@ struct Args {
 }
 
 pub fn run() -> io::Result<()> {
+    run_from(std::env::args_os().collect())
+}
+
+pub fn run_from(arguments: Vec<std::ffi::OsString>) -> io::Result<()> {
     OPTIONS
-        .set(Args::parse())
+        .set(Args::parse_from(arguments))
         .map_err(|_| io::ErrorKind::AlreadyExists)?;
     let mut name = wide(NAME);
     let table = [

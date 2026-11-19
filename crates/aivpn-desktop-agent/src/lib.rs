@@ -5,6 +5,8 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_FRAME_DESCRIPTORS: usize = 2;
 
 pub mod administration;
+#[cfg(all(feature = "cli", any(target_os = "linux", target_os = "windows")))]
+pub mod app_control;
 pub mod protocol;
 pub use aivpn_desktop_policy as policy;
 #[cfg(any(target_os = "linux", target_os = "windows"))]

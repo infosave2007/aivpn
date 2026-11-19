@@ -90,7 +90,11 @@ impl ControlHandler for Service {
 }
 
 pub fn run() -> io::Result<()> {
-    let args = Args::parse();
+    run_from(std::env::args_os().collect())
+}
+
+pub fn run_from(arguments: Vec<std::ffi::OsString>) -> io::Result<()> {
+    let args = Args::parse_from(arguments);
     if args.cleanup {
         if unsafe { libc::geteuid() } != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());

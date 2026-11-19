@@ -536,10 +536,17 @@ pub async fn run(
     extra: Vec<std::sync::Arc<dyn aivpn_common::transport::TransportFactory>>,
     guard: aivpn_common::transport::SharedGuard,
 ) {
-    // Собирается один раз на процесс: реестр неизменен после старта, а каждая
-    // итерация переподключения получает тот же Arc.
+    run_with_args(extra, guard, std::env::args_os().collect()).await;
+}
+
+/// Явные аргументы позволяют одному образу обслуживать CLI и GUI без изменения окружения.
+pub async fn run_with_args(
+    extra: Vec<std::sync::Arc<dyn aivpn_common::transport::TransportFactory>>,
+    guard: aivpn_common::transport::SharedGuard,
+    arguments: Vec<std::ffi::OsString>,
+) {
     let registry = std::sync::Arc::new(transport_registry(extra));
-    let mut args = ClientArgs::parse();
+    let mut args = ClientArgs::parse_from(&arguments);
 
     // On Windows, stderr inheritance via Stdio::from(File) is unreliable for
     // cross-compiled (MinGW) binaries with CREATE_NO_WINDOW. Write the log
@@ -566,7 +573,10 @@ pub async fn run(
 
         if let Some(ref path) = log_path {
             let _ = std::fs::create_dir_all(path.parent().unwrap());
-            let raw_arguments: Vec<String> = std::env::args().collect();
+            let raw_arguments: Vec<String> = arguments
+                .iter()
+                .map(|value| value.to_string_lossy().into_owned())
+                .collect();
             // Redact the connection key before logging: the value of
             // --connection-key/-k (or any bare aivpn:// token) embeds the PSK
             // and server keys — a reusable secret that must never land in a

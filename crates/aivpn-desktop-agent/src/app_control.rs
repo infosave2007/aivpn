@@ -1,4 +1,4 @@
-use aivpn_desktop_agent::{
+use crate::{
     client,
     protocol::{Command, Reply},
 };
@@ -130,7 +130,11 @@ enum SessionAction {
 }
 
 pub fn run() -> ExitCode {
-    let args = Args::parse();
+    run_from(std::env::args_os().collect())
+}
+
+pub fn run_from(arguments: Vec<OsString>) -> ExitCode {
+    let args = Args::parse_from(arguments);
     match execute(args.action) {
         Ok(Execution::Application(mut command)) => {
             eprintln!("{}", client::launch::NOTICE);
@@ -242,9 +246,7 @@ fn execute(action: Action) -> Result<Execution, Box<dyn std::error::Error>> {
         }
         Action::Profiles => Command::ListProfiles {},
         Action::Session { profile, action } => {
-            use aivpn_desktop_agent::administration::{
-                CommandText, SessionQuery, MAX_ADMIN_FRAME_BYTES,
-            };
+            use crate::administration::{CommandText, SessionQuery, MAX_ADMIN_FRAME_BYTES};
             let query = match action {
                 SessionAction::Statistics => SessionQuery::Statistics {},
                 SessionAction::Request { file } => {
@@ -322,8 +324,8 @@ fn execute(action: Action) -> Result<Execution, Box<dyn std::error::Error>> {
     Ok(Execution::Reply(client::call(command)?))
 }
 
-fn read_connection(path: &Path) -> io::Result<aivpn_desktop_agent::connection::ConnectionDocument> {
-    use aivpn_desktop_agent::connection::{ConnectionDocument, MAX_CONNECTION_BYTES};
+fn read_connection(path: &Path) -> io::Result<crate::connection::ConnectionDocument> {
+    use crate::connection::{ConnectionDocument, MAX_CONNECTION_BYTES};
     let file = File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());

@@ -136,6 +136,10 @@ fn inherited(value: &str) -> io::Result<OwnedHandle> {
     Ok(handle)
 }
 pub fn run() -> Result<()> {
+    run_from(std::env::args_os().skip(1).collect())
+}
+
+pub fn run_from(arguments: Vec<std::ffi::OsString>) -> Result<()> {
     verify_current_worker()?;
     let raw = std::io::stderr().as_raw_handle();
     if raw.is_null() || raw == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
@@ -149,7 +153,14 @@ pub fn run() -> Result<()> {
         .with_max_level(tracing::Level::INFO)
         .with_writer(move || log.clone())
         .init();
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let args = arguments
+        .into_iter()
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| Error::InvalidPacket("Неверный унаследованный handle"))
+        })
+        .collect::<Result<Vec<_>>>()?;
     if args.len() != 4
         || args
             .iter()

@@ -1,0 +1,86 @@
+use std::process::Command;
+
+#[test]
+fn explicit_cli_mode_preserves_version_without_connecting() {
+    let result = Command::new(env!("CARGO_BIN_EXE_aivpn-client"))
+        .args(["cli", "--version"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result);
+    assert!(String::from_utf8_lossy(&result.stdout).contains(env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn explicit_cli_mode_preserves_the_existing_help() {
+    let result = Command::new(env!("CARGO_BIN_EXE_aivpn-client"))
+        .args(["cli", "--help"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result);
+    let help = String::from_utf8_lossy(&result.stdout);
+    assert!(help.contains("--split-enabled"));
+    assert!(help.contains("--server"));
+}
+
+#[test]
+fn capabilities_report_the_compiled_routing_support() {
+    let result = Command::new(env!("CARGO_BIN_EXE_aivpn-client"))
+        .arg("--capabilities")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result);
+    let value: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        value["app_routing"]["compiled"],
+        cfg!(feature = "desktop-service")
+    );
+    assert_eq!(value["app_routing"]["readiness_checked"], false);
+}
+
+#[test]
+fn routing_control_is_available_only_in_the_full_build() {
+    let result = Command::new(env!("CARGO_BIN_EXE_aivpn-client"))
+        .args(["app-routing", "--help"])
+        .output()
+        .unwrap();
+    if cfg!(feature = "desktop-service") {
+        assert!(result.status.success(), "{:?}", result);
+        assert!(String::from_utf8_lossy(&result.stdout).contains("split"));
+    } else {
+        assert_eq!(result.status.code(), Some(69), "{:?}", result);
+    }
+}
+
+#[cfg(feature = "desktop-service")]
+#[test]
+fn service_help_does_not_start_the_service_or_client_runtime() {
+    let result = Command::new(env!("CARGO_BIN_EXE_aivpn-client"))
+        .args(["__routing-service", "--help"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result);
+    assert!(String::from_utf8_lossy(&result.stdout).contains("--state-directory"));
+}
+
+#[cfg(all(feature = "desktop-service", target_os = "linux"))]
+#[test]
+fn worker_without_an_authorized_channel_fails_without_aborting() {
+    let result = Command::new(env!("CARGO_BIN_EXE_aivpn-client"))
+        .arg("__packet-worker")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1), "{:?}", result);
+    assert!(result.stdout.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn network_helper_does_not_reinterpret_a_second_role() {
+    let result = Command::new(env!("CARGO_BIN_EXE_aivpn-client"))
+        .args(["__network-helper", "cli", "--version"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(64), "{:?}", result);
+    assert!(result.stdout.is_empty());
+}

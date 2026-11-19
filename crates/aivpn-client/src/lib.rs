@@ -68,3 +68,29 @@ pub use tunnel::Tunnel;
 mod transport_routes;
 
 pub mod reconnect;
+
+#[cfg(feature = "cli-runtime")]
+pub mod entry;
+#[cfg(all(
+    feature = "desktop-worker",
+    any(target_os = "linux", target_os = "windows")
+))]
+mod managed_administration;
+#[cfg(all(feature = "desktop-worker", target_os = "linux"))]
+pub mod managed_worker;
+#[cfg(all(feature = "desktop-worker", target_os = "windows"))]
+#[path = "managed_worker_windows.rs"]
+pub mod managed_worker;
+#[cfg(all(
+    feature = "desktop-worker",
+    any(target_os = "linux", target_os = "windows")
+))]
+mod managed_worker_config;
+#[cfg(target_os = "linux")]
+pub mod network_helper;
+#[cfg(all(feature = "desktop-service", target_os = "linux"))]
+#[path = "routing_service/linux.rs"]
+pub mod routing_service;
+#[cfg(all(feature = "desktop-service", target_os = "windows"))]
+#[path = "routing_service/windows.rs"]
+pub mod routing_service;

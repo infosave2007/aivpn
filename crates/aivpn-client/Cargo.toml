@@ -43,10 +43,11 @@ required-features = ["desktop-worker"]
 
 [features]
 default = ["cli-runtime"]
+app-routing = ["desktop-service", "aivpn-desktop-agent/cli"]
 cli-runtime = ["tokio/signal"]
 desktop-worker-lab = ["desktop-worker", "aivpn-desktop-agent/windows-lab"]
 desktop-worker = ["dep:aivpn-desktop-agent", "aivpn-desktop-agent/local-profile"]
-desktop-service = ["desktop-worker", "aivpn-desktop-agent/linux-kernel"]
+desktop-service = ["desktop-worker", "aivpn-desktop-agent/linux-kernel", "aivpn-desktop-agent/cli"]
 # Production secure mode: disables built-in bootstrap fallback
 # When enabled, client will fail to start if no valid descriptors are available
 production-secure = ["aivpn-common/production-secure"]
