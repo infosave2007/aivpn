@@ -14,6 +14,7 @@ enum Role {
     Service,
     Worker,
     NetworkHelper,
+    Classic,
     Capabilities,
 }
 
@@ -27,6 +28,7 @@ pub fn dispatch(default: DefaultMode) -> Option<ExitCode> {
         Some("__routing-service") => Role::Service,
         Some("__packet-worker") => Role::Worker,
         Some("__network-helper") => Role::NetworkHelper,
+        Some("__classic-client") => Role::Classic,
         Some("--capabilities") => Role::Capabilities,
         Some(value) if value.starts_with("__") => {
             eprintln!("Неизвестный внутренний режим клиента");
@@ -57,11 +59,28 @@ pub fn dispatch(default: DefaultMode) -> Option<ExitCode> {
         Role::Service => run_service(arguments),
         Role::Worker => run_worker(arguments),
         Role::NetworkHelper => run_helper(arguments),
+        Role::Classic => {
+            #[cfg(windows)]
+            {
+                match crate::classic_windows::run(arguments.into_iter().skip(1).collect()) {
+                    Ok(code) => code,
+                    Err(error) => failed(error),
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = arguments;
+                eprintln!("Этот внутренний режим доступен только в Windows");
+                ExitCode::from(69)
+            }
+        }
         Role::Capabilities => capabilities(&arguments),
     })
 }
 
 fn run_client(arguments: Vec<OsString>) -> ExitCode {
+    #[cfg(windows)]
+    attach_cli_console();
     match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -177,5 +196,19 @@ fn capabilities(arguments: &[OsString]) -> ExitCode {
     {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => failed(error),
+    }
+}
+
+/// Унаследованные pipe и перенаправления имеют приоритет перед консолью родителя.
+#[cfg(windows)]
+fn attach_cli_console() {
+    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, System::Console::*};
+    let valid = |handle: windows_sys::Win32::Foundation::HANDLE| {
+        !handle.is_null() && handle != INVALID_HANDLE_VALUE
+    };
+    unsafe {
+        if !valid(GetStdHandle(STD_OUTPUT_HANDLE)) && !valid(GetStdHandle(STD_ERROR_HANDLE)) {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
     }
 }

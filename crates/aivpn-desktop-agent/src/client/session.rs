@@ -125,7 +125,16 @@ impl ConnectionRoute {
             service_responded |= result.is_ok();
             result
         });
-        Self::from_snapshot(connection, policy_was_seen || service_responded, snapshot)
+        let route =
+            Self::from_snapshot(connection, policy_was_seen || service_responded, snapshot)?;
+        if !cfg!(feature = "routing-control") && matches!(route, Self::Managed { .. }) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Действующие правила приложений требуют сборки с app-routing",
+            )
+            .into());
+        }
+        Ok(route)
     }
 
     fn from_snapshot(

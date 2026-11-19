@@ -3,28 +3,44 @@
 //! Два постоянных экземпляра pipe ограничивают admission без очереди потоков.
 //! Готовые user/admin соединения чередуются; первый выбор отдан admin.
 mod api;
+#[cfg(feature = "windows-kernel")]
 mod backend;
+pub mod classic;
+#[cfg(feature = "windows-kernel")]
 mod coordinator;
+#[cfg(feature = "windows-kernel")]
 mod deferred;
+#[cfg(feature = "windows-kernel")]
 pub mod driver;
+#[cfg(feature = "windows-kernel")]
 mod filters;
+#[cfg(feature = "windows-kernel")]
 mod retirement;
+#[cfg(feature = "windows-kernel")]
 pub use retirement::{purge_owned_routing, remove_owned_routing};
+#[cfg(feature = "windows-kernel")]
 mod provenance_volume;
 mod security;
+#[cfg(feature = "windows-kernel")]
 pub mod worker;
+#[cfg(feature = "windows-kernel")]
 pub use provenance_volume::ProvenanceVolume;
+#[cfg(feature = "windows-kernel")]
 pub(crate) mod dns;
+#[cfg(feature = "windows-kernel")]
 pub use backend::WindowsRoutingBackend;
+#[cfg(feature = "windows-kernel")]
 pub use coordinator::{WindowsCoordinator, WorkerConfiguration, WorkerProgress};
 
 pub(crate) fn current_owner() -> std::io::Result<aivpn_desktop_policy::Owner> {
     security::process_owner()
 }
 
+#[cfg(feature = "windows-kernel")]
+use crate::protocol::{ErrorCode, PreparedResponse};
 use crate::{
     control::{Control, ControlStore, RoutingBackend},
-    protocol::{ErrorCode, PreparedResponse, Request, Response},
+    protocol::{Request, Response},
     state::StateDirectory,
 };
 use aivpn_desktop_policy::Platform;
@@ -178,12 +194,14 @@ fn request_response_with(
 }
 
 /// Control endpoint и worker runtime обслуживают один экземпляр Control.
+#[cfg(feature = "windows-kernel")]
 pub struct WindowsService {
     name: String,
     ordinary: Handle,
     admin: Handle,
     coordinator: WindowsCoordinator,
 }
+#[cfg(feature = "windows-kernel")]
 impl WindowsService {
     pub fn bind(
         name: &str,
@@ -311,6 +329,7 @@ impl WindowsService {
     }
 }
 
+#[cfg(feature = "windows-kernel")]
 fn service_error(stage: &str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{stage}: {error}"))
 }
@@ -459,5 +478,5 @@ fn connect(name: &str, admin: bool, deadline: Instant, stop: &AtomicBool) -> io:
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "windows-kernel"))]
 mod tests;

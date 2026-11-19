@@ -32,43 +32,9 @@ pub struct TrafficStats {
     pub connected_since: Option<u64>,
 }
 
-/// Locate a binary named `name` either next to the currently-running
-/// `aivpn-linux` executable (the AppImage/release-tarball layout, where all
-/// bundled binaries sit side by side in `usr/bin/`) or on `PATH`.
-fn find_sibling_binary(name: &str) -> Result<PathBuf, String> {
-    // Resolve ONLY next to the running executable (an absolute, canonicalized
-    // path). The PATH fallback was removed deliberately: `aivpn-ip-helper` is
-    // copied to a root-owned system path and run as root, and aivpn-client is
-    // launched for privileged networking, so accepting a binary from an
-    // attacker-writable PATH entry (or a bare relative name) is a
-    // binary-planting → privilege-escalation vector. Release layouts always
-    // co-locate these binaries next to the GUI.
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate own exe: {e}"))?;
-    let dir = exe
-        .parent()
-        .ok_or_else(|| "own exe has no parent dir".to_string())?;
-    let candidate = dir.join(name);
-    // Canonicalize so the returned path is absolute and symlink-resolved.
-    match candidate.canonicalize() {
-        Ok(p) if p.is_file() => Ok(p),
-        _ => Err(format!(
-            "'{name}' not found next to the aivpn-linux binary ({})",
-            candidate.display()
-        )),
-    }
-}
-
+/// Все режимы клиента встроены в текущий образ, включая AppImage.
 pub fn find_client_binary() -> Result<PathBuf, String> {
-    find_sibling_binary("aivpn-client")
-}
-
-/// Locate the `aivpn-ip-helper` binary built alongside `aivpn-client` (see
-/// the `[[bin]]` entry in `crates/aivpn-client/Cargo.toml`) — used by
-/// `ensure_capable_binary` in `app.rs` to install it to its fixed system
-/// path (`/usr/local/libexec/aivpn/aivpn-ip-helper`) during the one-time
-/// privileged setup.
-pub fn find_ip_helper_binary() -> Result<PathBuf, String> {
-    find_sibling_binary("aivpn-ip-helper")
+    std::env::current_exe().map_err(|error| error.to_string())
 }
 
 /// Only trust status files owned by us or by root. Some fallback paths live
@@ -307,6 +273,7 @@ pub fn build_client_command(
     params: &ClientLaunchParams,
 ) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(binary);
+    cmd.arg("cli");
     cmd.env_remove("AIVPN_ADMIN_LISTEN");
     // Ensure the VPN client is killed if this GUI process exits
     // (e.g. Quit from the tray). Without this, dropping the Child

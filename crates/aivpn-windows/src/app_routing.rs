@@ -67,6 +67,14 @@ impl Panel {
         key: Option<&crate::key_storage::ConnectionKey>,
         options: aivpn_desktop_agent::connection::DesktopClientOptions,
     ) {
+        if !cfg!(feature = "app-routing") {
+            ui.label(text(
+                lang,
+                "Split по приложениям не включен в эту сборку",
+                "Application routing is not compiled into this build",
+            ));
+            return;
+        }
         let mut operation = None;
         if !self.editor.busy
             && self.editor.error.is_none()

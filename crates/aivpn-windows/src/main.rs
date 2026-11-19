@@ -35,16 +35,20 @@ mod vpn_manager;
 fn main() {}
 
 #[cfg(windows)]
-fn main() {
+fn main() -> std::process::ExitCode {
+    if let Some(code) = aivpn_client::entry::dispatch(aivpn_client::entry::DefaultMode::Gui) {
+        return code;
+    }
+    run_gui();
+    std::process::ExitCode::SUCCESS
+}
+
+#[cfg(windows)]
+fn run_gui() {
     use eframe::egui;
     use localization::AppSettings;
 
-    // LOW-2: single-instance guard. The --elevated-connect hop must ignore
-    // the "already running" answer — its non-elevated parent is still alive
-    // for a moment during the handoff — but it still claims a mutex handle so
-    // the guard stays armed after the parent exits.
-    let is_elevated_hop = std::env::args().any(|a| a == "--elevated-connect");
-    if claim_single_instance_mutex() && !is_elevated_hop {
+    if claim_single_instance_mutex() {
         focus_existing_instance();
         return;
     }
@@ -115,10 +119,7 @@ use key_storage::KeyStorage;
 #[cfg(windows)]
 use localization::{t, AppSettings};
 #[cfg(windows)]
-use platform_win::{
-    bring_window_to_front, claim_single_instance_mutex, focus_existing_instance, is_elevated,
-    relaunch_elevated,
-};
+use platform_win::{bring_window_to_front, claim_single_instance_mutex, focus_existing_instance};
 #[cfg(windows)]
 use std::time::Instant;
 #[cfg(windows)]
@@ -191,7 +192,6 @@ struct AivpnApp {
     /// True when this instance was launched via --elevated-connect (the
     /// self-relaunch-elevated hop): new() already started the connection, so
     /// the connect_on_startup hook must not fire on top of it (HIGH-1).
-    elevated_connect_hop: bool,
     tray_connected: Option<bool>,
     tray: Option<TrayHandles>,
     tray_show_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -556,7 +556,6 @@ impl AivpnApp {
             ext_descriptor: aivpn_common::ui_ext::load_default(),
             ext_values: Vec::new(),
             ext_transport: None,
-            elevated_connect_hop: false,
             tray_connected: None,
             tray: None,
             tray_show_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -573,23 +572,6 @@ impl AivpnApp {
         app.vpn
             .set_wake_callback(move || repaint_ctx.request_repaint());
 
-        // Continuation of a self-relaunch-elevated hop (see relaunch_elevated
-        // in do_connect()): this instance IS the elevated one now, launched
-        // solely to complete the full-tunnel connect the non-elevated
-        // instance couldn't. Select the same key by index and connect
-        // immediately — no user interaction needed, the original click
-        // already happened in the process that's now exited.
-        let args: Vec<String> = std::env::args().collect();
-        if let Some(pos) = args.iter().position(|a| a == "--elevated-connect") {
-            app.elevated_connect_hop = true;
-            if let Some(idx) = args.get(pos + 1).and_then(|s| s.parse::<usize>().ok()) {
-                if idx < app.keys.keys.len() {
-                    app.keys.selected = Some(idx);
-                    app.do_connect();
-                }
-            }
-        }
-
         app
     }
 
@@ -598,9 +580,6 @@ impl AivpnApp {
     /// already connecting (HIGH-1: the --elevated-connect session started in
     /// new() is in exactly that state when the startup hook runs).
     fn startup_auto_connect(&mut self) {
-        if self.elevated_connect_hop {
-            return;
-        }
         if !self.vpn.is_connected() && !self.vpn.is_busy() {
             self.do_connect();
         }
@@ -799,29 +778,6 @@ impl AivpnApp {
         };
         let key = ck.key.clone();
         let full_tunnel = ck.full_tunnel;
-
-        #[cfg(windows)]
-        if full_tunnel && !is_elevated() {
-            let Some(idx) = self.keys.selected else {
-                self.show_error(t(lang, "no_key_selected").to_string());
-                return;
-            };
-            match relaunch_elevated(idx) {
-                Ok(()) => {
-                    // Hand off entirely to the elevated instance — save
-                    // settings first since this process is about to exit
-                    // and never reach its normal on-exit save path.
-                    if let Err(error) = self.settings.save() {
-                        self.show_error(error);
-                    }
-                    std::process::exit(0);
-                }
-                Err(e) => {
-                    self.show_error(e);
-                    return;
-                }
-            }
-        }
 
         let proxy_listen = ck.proxy_listen.clone();
         let mtls_cert_path = ck.mtls_cert_path.clone();

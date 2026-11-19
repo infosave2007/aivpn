@@ -141,6 +141,7 @@ pub async fn mgmt_call(
 
     let token = pinned_token().ok_or_else(|| "No active admin session".to_string())?;
     let mut cmd = tokio::process::Command::new(&bin);
+    cmd.arg("cli");
     cmd.env_remove("AIVPN_ADMIN_LISTEN");
     cmd.env("AIVPN_ADMIN_TOKEN", token);
     cmd.kill_on_drop(true);
@@ -314,6 +315,7 @@ pub async fn get_role() -> Result<u8, String> {
     let bin = find_client_binary()?;
     let token = pinned_token().ok_or_else(|| "No active admin session".to_string())?;
     let out = tokio::process::Command::new(&bin)
+        .arg("cli")
         .env("AIVPN_ADMIN_TOKEN", token)
         .kill_on_drop(true)
         .env_remove("AIVPN_ADMIN_LISTEN")

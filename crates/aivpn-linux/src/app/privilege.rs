@@ -1,8 +1,4 @@
-//! Capability / polkit privilege detection and one-shot setup for the
-//! `aivpn-client` binary and its `ip` helpers. Moved verbatim out of
-//! `app/mod.rs` (pure move, no behavior change).
-
-use crate::vpn_manager::find_ip_helper_binary;
+//! Установка единого образа и ограниченное повышение прав через Polkit.
 
 use super::Message;
 
@@ -44,6 +40,26 @@ fn has_net_admin_cap(path: &std::path::Path) -> bool {
     permitted & CAP_NET_ADMIN_MASK != 0 && magic_etc & VFS_CAP_FLAGS_EFFECTIVE != 0
 }
 
+/// Даже пустой capability xattr здесь недопустим.
+fn has_any_capability(path: &std::path::Path) -> bool {
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return true;
+    };
+    let result = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            c"security.capability".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    result >= 0
+        || !matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENODATA | libc::ENOTSUP)
+        )
+}
+
 /// Refuse to grant CAP_NET_ADMIN to anything that isn't a root-owned,
 /// non-group/other-writable file. Without this, a writable directory ahead
 /// of /usr/bin in PATH (or an attacker-planted binary) could get a
@@ -71,21 +87,17 @@ pub(super) async fn set_shared_dns(
     profile: Option<&str>,
     acknowledge_outage: bool,
 ) -> Result<(), String> {
-    let control = [
-        "/usr/bin/aivpn-app-control",
-        "/usr/local/bin/aivpn-app-control",
-    ]
-    .into_iter()
-    .map(std::path::Path::new)
-    .find(|path| is_trusted_system_binary(path))
-    .ok_or("Для общего DNS нужен установленный системный aivpn-app-control")?;
+    let control = std::path::Path::new(aivpn_client::network_session::IMAGE);
+    if !is_trusted_system_binary(control) {
+        return Err("Для общего DNS нужен установленный системный клиент AIVPN".into());
+    }
     let pkexec = std::path::Path::new("/usr/bin/pkexec");
     if !is_trusted_system_binary(pkexec) {
         return Err("Не найден системный запрос административных прав pkexec".into());
     }
     let mut command = tokio::process::Command::new(pkexec);
     command.kill_on_drop(true);
-    command.arg(control).arg("dns");
+    command.arg(control).args(["app-routing", "dns"]);
     match profile {
         Some(profile) if acknowledge_outage => {
             command.arg("set").arg(profile).arg("--acknowledge-outage");
@@ -161,32 +173,7 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// Fixed, root-owned system install directory for the privileged network
-/// helper — NOT under the invoking user's home. A per-user path's parent
-/// directory is necessarily writable by that user, so a root-owned FILE at
-/// such a path can still be deleted/replaced by that user (directory write
-/// permission governs unlink/replace, not file ownership) — and since
-/// pkexec's polkit action binding is purely path-string-based, a swapped-in
-/// file at that same path would still match the registered
-/// `auth_admin_keep` action. A system directory whose entire chain is
-/// root-owned and non-group/other-writable closes that hole, and as a
-/// bonus makes the destination the SAME for every user on the machine, so
-/// the polkit `.policy`'s `exec.path` annotation can be a fixed string
-/// (see `AIVPN_POLICY_TEMPLATE` below) with no per-user templating.
-const AIVPN_IP_HELPER_INSTALL_DIR: &str = "/usr/local/libexec/aivpn";
-
-/// Stable system-wide path for the privileged network helper.
-/// `aivpn-client` computes this exact same path independently (see
-/// `Tunnel::ip_helper_path` in `crates/aivpn-client/src/tunnel.rs`) so no
-/// IPC/CLI plumbing is needed to tell it where the helper lives.
-fn aivpn_ip_helper_path() -> std::path::PathBuf {
-    std::path::PathBuf::from(AIVPN_IP_HELPER_INSTALL_DIR).join("aivpn-ip-helper")
-}
-
-/// Polkit `.policy` file content for the helper above. The
-/// `org.freedesktop.policykit.exec.path` annotation is a FIXED path baked
-/// in at build time (see the file itself) — no per-user substitution is
-/// needed now that the helper lives at a single system-wide location.
+/// Один защищенный системный образ для всех внутренних ролей.
 const AIVPN_POLICY_CONTENT: &str =
     include_str!("../../../../platforms/linux/polkit/com.aivpn.client.policy");
 
@@ -224,66 +211,50 @@ fn revoke_ip_capability(path: &std::path::Path) -> String {
 }
 
 /// Устанавливает клиент и помощник в каталог root и проверяет результат.
-pub(super) async fn ensure_capable_binary(
+pub(super) async fn ensure_installed_image(
     source: &std::path::Path,
     lang: &str,
     sender: &mut iced::futures::channel::mpsc::Sender<Message>,
 ) -> Result<std::path::PathBuf, String> {
     use tokio::io::AsyncWriteExt;
-    let persisted = std::path::PathBuf::from(AIVPN_IP_HELPER_INSTALL_DIR).join("aivpn-client");
-    let helper_dest = aivpn_ip_helper_path();
+    let persisted = std::path::PathBuf::from(aivpn_client::network_session::IMAGE);
     // Снимки читаются до запроса прав. Привилегированный процесс получает байты
     // через pipe и не открывает подготовленные файлы в каталоге пользователя.
     let client = std::fs::read(source).map_err(|error| error.to_string())?;
-    let built_helper = find_ip_helper_binary().ok();
-    let helper = built_helper
-        .as_ref()
-        .map(std::fs::read)
-        .transpose()
-        .map_err(|error| error.to_string())?;
     let ip_bins = find_ip_binaries();
     let client_ok = || {
         is_trusted_system_binary(&persisted)
-            && has_net_admin_cap(&persisted)
+            && !has_any_capability(&persisted)
             && std::fs::read(&persisted).is_ok_and(|bytes| bytes == client)
     };
-    let helper_ok = || {
-        helper.as_ref().is_none_or(|expected| {
-            is_trusted_system_binary(&helper_dest)
-                && std::fs::read(&helper_dest).is_ok_and(|bytes| &bytes == expected)
-                && policy_is_installed()
-        })
-    };
-    if client_ok() && helper_ok() && ip_bins.iter().all(|path| !has_net_admin_cap(path)) {
+    if client_ok() && policy_is_installed() && ip_bins.iter().all(|path| !has_net_admin_cap(path)) {
         return Ok(persisted);
     }
-    let mut files = vec![("client", client.as_slice(), persisted.as_path(), "0755")];
-    if let Some(bytes) = &helper {
-        files.push(("helper", bytes.as_slice(), helper_dest.as_path(), "0755"));
-        files.push((
+    let files = vec![
+        ("client", client.as_slice(), persisted.as_path(), "0755"),
+        (
             "policy",
             AIVPN_POLICY_CONTENT.as_bytes(),
             std::path::Path::new(AIVPN_POLICY_DEST),
             "0644",
-        ));
-    }
+        ),
+    ];
     let mut script = String::from("set -eu\numask 077\n");
-    script.push_str("for p in /usr /usr/local /usr/local/libexec /usr/local/libexec/aivpn /usr/share /usr/share/polkit-1 /usr/share/polkit-1/actions; do\nif [ ! -e \"$p\" ]; then install -d -m 0755 -o root -g root -- \"$p\"; fi\ntest ! -L \"$p\"\ntest \"$(stat -c %u -- \"$p\")\" = 0\ntest \"$((0$(stat -c %a -- \"$p\") & 0022))\" -eq 0\ndone\n");
-    script.push_str("stage=$(mktemp -d /usr/local/libexec/aivpn/.setup.XXXXXXXX)\ntrap 'rm -rf -- \"$stage\"' EXIT\n");
+    script.push_str("for p in /usr /usr/libexec /usr/libexec/aivpn /usr/share /usr/share/polkit-1 /usr/share/polkit-1/actions; do\nif [ ! -e \"$p\" ]; then install -d -m 0755 -o root -g root -- \"$p\"; fi\ntest ! -L \"$p\"\ntest \"$(stat -c %u -- \"$p\")\" = 0\ntest \"$((0$(stat -c %a -- \"$p\") & 0022))\" -eq 0\ndone\n");
+    script.push_str(
+        "stage=$(mktemp -d /usr/libexec/aivpn/.setup.XXXXXXXX)\ntrap 'rm -rf -- \"$stage\"' EXIT\n",
+    );
     for (name, bytes, _, _) in &files {
         script.push_str(&read_stage_file(name, bytes.len()));
     }
+    // Новый inode снимает старые file capabilities. Переименование не следует
+    // за symlink назначения и сохраняет работающий старый inode до его закрытия.
     for (name, _, destination, mode) in &files {
         script.push_str(&format!(
-            "install -m {mode} -o root -g root -- \"$stage/{name}\" {}\n",
+            "chmod {mode} \"$stage/{name}\"\nchown root:root \"$stage/{name}\"\nmv -fT -- \"$stage/{name}\" {}\n",
             shell_quote(&destination.to_string_lossy())
         ));
     }
-    script.push_str(&format!(
-        "setcap cap_net_admin+ep {}",
-        shell_quote(&persisted.to_string_lossy())
-    ));
-    script.push('\n');
     for ip in &ip_bins {
         if has_net_admin_cap(ip) {
             script.push_str(&revoke_ip_capability(ip));
@@ -311,14 +282,14 @@ pub(super) async fn ensure_capable_binary(
     if write_result.is_err()
         || !status.success()
         || !client_ok()
-        || !helper_ok()
+        || !policy_is_installed()
         || ip_bins.iter().any(|path| has_net_admin_cap(path))
     {
         let _ = sender.try_send(Message::LogLine(format!(
             "[diag] privileged setup failed: {status}"
         )));
         return Err(if lang == "ru" {
-            "Не удалось установить клиент и проверить права. Подключение отменено.".into()
+            "Не удалось установить общий образ и проверить права. Подключение отменено.".into()
         } else {
             "Client installation or permission verification failed. Connection cancelled.".into()
         });

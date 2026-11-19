@@ -293,7 +293,16 @@ pub type ResolveFuture<'a> =
 /// cannot be reused here. Platforms construct a small guard alongside it.
 pub type FirewallPeerHandler = Arc<dyn Fn(SocketAddr) -> Result<()> + Send + Sync>;
 
+#[cfg(target_os = "linux")]
+pub type SocketProtector = Arc<dyn Fn(RawFd, u32) -> Result<()> + Send + Sync>;
+
 pub trait SocketGuard: Send + Sync {
+    /// Явная поддержка ограниченного помощника обычного Linux-клиента.
+    #[cfg(target_os = "linux")]
+    fn with_socket_protector(&self, _protector: SocketProtector) -> Option<SharedGuard> {
+        None
+    }
+
     /// Подключить платформенный фильтр к уже известным и новым служебным адресам.
     fn set_firewall_peer_handler(&self, _handler: Option<FirewallPeerHandler>) -> Result<()> {
         Ok(())
@@ -386,9 +395,19 @@ pub fn desktop_socket_guard() -> SharedGuard {
 /// the mark is inert and the sockets route normally — which is why the tunnel
 /// installs the rule before a marked transport is opened.
 #[cfg(target_os = "linux")]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MarkGuard {
     mark: u32,
+    protector: Option<SocketProtector>,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for MarkGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MarkGuard")
+            .field("mark", &self.mark)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -397,7 +416,10 @@ impl MarkGuard {
     /// indistinguishable from no guard at all — callers should pass a real
     /// value.
     pub fn new(mark: u32) -> Self {
-        Self { mark }
+        Self {
+            mark,
+            protector: None,
+        }
     }
 
     /// The mark this guard applies, so the routing and firewall layers can be
@@ -409,6 +431,13 @@ impl MarkGuard {
 
 #[cfg(target_os = "linux")]
 impl SocketGuard for MarkGuard {
+    fn with_socket_protector(&self, protector: SocketProtector) -> Option<SharedGuard> {
+        Some(Arc::new(Self {
+            mark: self.mark,
+            protector: Some(protector),
+        }))
+    }
+
     fn resolve<'a>(
         &'a self,
         host: &'a str,
@@ -426,6 +455,9 @@ impl SocketGuard for MarkGuard {
     }
 
     fn protect(&self, fd: RawFd) -> Result<()> {
+        if let Some(protector) = &self.protector {
+            return protector(fd, self.mark);
+        }
         let mark = self.mark;
         // SAFETY: `fd` is a socket the caller has just created and still owns;
         // `SO_MARK` takes a `u32` by pointer, and the size is passed exactly.

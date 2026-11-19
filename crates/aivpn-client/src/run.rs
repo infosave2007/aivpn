@@ -545,6 +545,30 @@ pub async fn run_with_args(
     guard: aivpn_common::transport::SharedGuard,
     arguments: Vec<std::ffi::OsString>,
 ) {
+    run_with_context(extra, guard, arguments, RunContext::default()).await;
+}
+
+#[derive(Default)]
+pub struct RunContext {
+    pub shutdown: Option<Arc<AtomicBool>>,
+    pub mtls_certificate: Option<Vec<u8>>,
+}
+
+/// Контекст внутреннего headless запуска не меняет публичный run API.
+pub async fn run_with_context(
+    extra: Vec<std::sync::Arc<dyn aivpn_common::transport::TransportFactory>>,
+    guard: aivpn_common::transport::SharedGuard,
+    arguments: Vec<std::ffi::OsString>,
+    context: RunContext,
+) {
+    #[cfg(target_os = "linux")]
+    let guard = match crate::network_session::delegated_guard(guard) {
+        Ok(guard) => guard,
+        Err(error) => {
+            eprintln!("Не удалось подготовить защиту транспорта: {error}");
+            std::process::exit(1);
+        }
+    };
     let registry = std::sync::Arc::new(transport_registry(extra));
     let mut args = ClientArgs::parse_from(&arguments);
 
@@ -685,19 +709,28 @@ pub async fn run_with_args(
     }
 
     // Setup Ctrl+C handler in a separate task
-    let shutdown = Arc::new(AtomicBool::new(false));
+    #[cfg(feature = "cli-runtime")]
+    let managed_shutdown = context.shutdown.is_some();
+    let shutdown = context
+        .shutdown
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     #[cfg(feature = "cli-runtime")]
     let shutdown_clone = shutdown.clone();
     #[cfg(feature = "cli-runtime")]
-    tokio::spawn(async move {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => {}
-            Err(e) => warn!("Ctrl+C handler error: {e}"),
-        }
-        info!("Received Ctrl+C, shutting down...");
-        shutdown_clone.store(true, Ordering::SeqCst);
-        SHUTDOWN.store(true, Ordering::SeqCst);
-    });
+    if !managed_shutdown {
+        tokio::spawn(async move {
+            match tokio::signal::ctrl_c().await {
+                Ok(()) => {}
+                Err(e) => {
+                    warn!("Ctrl+C handler error: {e}");
+                    return;
+                }
+            }
+            info!("Received Ctrl+C, shutting down...");
+            shutdown_clone.store(true, Ordering::SeqCst);
+            SHUTDOWN.store(true, Ordering::SeqCst);
+        });
+    }
 
     // Handle SIGTERM (sent by systemd, docker stop, kill) so the tunnel routes
     // and kill-switch firewall rules are cleaned up on graceful service stop.
@@ -734,29 +767,25 @@ pub async fn run_with_args(
         match command {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             ClientCommand::App { arguments } => {
-                let result = std::env::current_exe().and_then(|executable| {
-                    let directory = executable
-                        .parent()
-                        .ok_or_else(|| std::io::Error::other("Нет каталога клиента"))?;
-                    let name = if cfg!(target_os = "windows") {
-                        "aivpn-app-control.exe"
-                    } else {
-                        "aivpn-app-control"
-                    };
-                    std::process::Command::new(directory.join(name))
-                        .args(arguments)
-                        .status()
-                });
-                match result {
-                    Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-                    Err(error) => {
-                        eprintln!(
-                            "Не удалось запустить aivpn-app-control из каталога клиента: {error}"
-                        );
+                #[cfg(feature = "desktop-service")]
+                {
+                    let args = std::iter::once(std::ffi::OsString::from("aivpn app-routing"))
+                        .chain(arguments.into_iter().map(std::ffi::OsString::from))
+                        .collect();
+                    let code = aivpn_desktop_agent::app_control::run_from(args);
+                    if code != std::process::ExitCode::SUCCESS {
                         std::process::exit(1);
                     }
+                    return;
+                }
+                #[cfg(not(feature = "desktop-service"))]
+                {
+                    let _ = arguments;
+                    eprintln!("Split по приложениям не включен в эту сборку");
+                    std::process::exit(69);
                 }
             }
+
             ClientCommand::KillSwitch { action } => match action {
                 KillSwitchAction::Clear => {
                     if let Err(error) = aivpn_client::kill_switch::KillSwitch::clear_for_operator()
@@ -1362,28 +1391,34 @@ pub async fn run_with_args(
         }
         addr
     });
-    let mtls_cert: Option<Vec<u8>> = args.mtls_cert.as_ref().map(|path| {
-        let raw = std::fs::read(path).unwrap_or_else(|e| {
-            error!("Cannot read --mtls-cert '{}': {}", path.display(), e);
-            std::process::exit(1);
-        });
-        // Accept raw 104-byte binary or base64-encoded text.
-        if raw.len() == 104 {
-            raw
-        } else {
-            let s = String::from_utf8_lossy(&raw);
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD
-                .decode(s.trim())
-                .unwrap_or_else(|e| {
-                    error!(
-                        "--mtls-cert is neither 104-byte binary nor valid base64: {}",
-                        e
-                    );
+    let mtls_cert: Option<Vec<u8>> = context
+        .mtls_certificate
+        .or_else(|| {
+            args.mtls_cert.as_ref().map(|path| {
+                std::fs::read(path).unwrap_or_else(|e| {
+                    error!("Cannot read --mtls-cert '{}': {}", path.display(), e);
                     std::process::exit(1);
                 })
-        }
-    });
+            })
+        })
+        .map(|raw| {
+            // Accept raw 104-byte binary or base64-encoded text.
+            if raw.len() == 104 {
+                raw
+            } else {
+                let s = String::from_utf8_lossy(&raw);
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD
+                    .decode(s.trim())
+                    .unwrap_or_else(|e| {
+                        error!(
+                            "--mtls-cert is neither 104-byte binary nor valid base64: {}",
+                            e
+                        );
+                        std::process::exit(1);
+                    })
+            }
+        });
     let mut backoff = INITIAL_BACKOFF;
     let max_backoff = MAX_BACKOFF;
 
@@ -1418,6 +1453,23 @@ pub async fn run_with_args(
     // server matches via its builtin candidate set. Reset on any real connect.
     const HANDSHAKE_FALLBACK_THRESHOLD: u32 = 3;
     let mut handshake_fail_streak: u32 = 0;
+    #[cfg(target_os = "linux")]
+    let _network_session = if proxy_listen.is_none() && crate::network_session::needed() {
+        match tokio::task::spawn_blocking(crate::network_session::prepare).await {
+            Ok(Ok(session)) => Some(session),
+            Ok(Err(error)) => {
+                error!("Не удалось подготовить разрешение настройки сети: {error}");
+                std::process::exit(1);
+            }
+            Err(error) => {
+                error!("Задача подготовки сетевого разрешения завершилась: {error}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
     // 3b: native OS network-change listener, spawned ONCE for the whole
     // process lifetime (see net_change.rs) — best-effort, `None` when
     // unsupported/unavailable, in which case the client falls back to the

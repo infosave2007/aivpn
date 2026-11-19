@@ -8,9 +8,12 @@
 
 use base64::Engine as _;
 use std::path::PathBuf;
-use std::process::{Child, Command};
+#[cfg(not(windows))]
+use std::process::Child;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[cfg(any(not(windows), test))]
 const FIREWALL_CLEAR_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[cfg(test)]
@@ -169,6 +172,9 @@ pub struct VpnManager {
     managed_profile: Option<String>,
     #[cfg(windows)]
     managed_administration: Option<aivpn_desktop_agent::client::SessionTarget>,
+    #[cfg(windows)]
+    child: Option<aivpn_client::classic_windows::ClientProcess>,
+    #[cfg(not(windows))]
     child: Option<Child>,
     status_rx: Option<std::sync::mpsc::Receiver<String>>,
     terminal_status_error: bool,
@@ -549,6 +555,7 @@ impl VpnManager {
         let _ = std::fs::remove_file(std::env::temp_dir().join("aivpn-quality.json"));
 
         let mut cmd = Command::new(&self.client_binary);
+        cmd.arg("cli");
         cmd.env_remove("AIVPN_ADMIN_LISTEN");
         cmd.env("AIVPN_CONNECTION_KEY", connection_key);
         // An extension may have selected an alternative transport. Pass it
@@ -687,7 +694,12 @@ impl VpnManager {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        match cmd.spawn() {
+        #[cfg(windows)]
+        let spawned =
+            aivpn_client::classic_windows::ClientProcess::spawn(&mut cmd, proxy_listen.is_none());
+        #[cfg(not(windows))]
+        let spawned = cmd.spawn();
+        match spawned {
             Ok(mut child) => {
                 let child_pid = child.id();
                 self.terminal_status_error = false;
@@ -758,10 +770,25 @@ impl VpnManager {
 
     /// Очистка идет в фоне, чтобы не блокировать интерфейс. Маркер сохраняется
     /// до успешного завершения команды для повторной попытки после сбоя.
+    #[cfg(windows)]
+    fn run_kill_switch_clear(binary: &std::path::Path) -> bool {
+        match aivpn_client::classic_windows::clear(binary) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(Self::kill_switch_marker_path());
+                true
+            }
+            Err(error) => {
+                gui_log(&format!("kill-switch clear failed: {error}"));
+                false
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
     fn run_kill_switch_clear(binary: &std::path::Path) -> bool {
         let mut cmd = std::process::Command::new(binary);
         cmd.env_remove("AIVPN_ADMIN_LISTEN");
-        cmd.args(["kill-switch", "clear"]);
+        cmd.args(["cli", "kill-switch", "clear"]);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -872,7 +899,10 @@ impl VpnManager {
 
         if let Some(ref mut child) = self.child {
             let _ = child.kill();
-            let _ = child.wait();
+            if child.wait().is_ok_and(|status| status.success()) {
+                self.kill_switch_active = false;
+                let _ = std::fs::remove_file(Self::kill_switch_marker_path());
+            }
         }
         self.child = None;
         self.status_rx = None;
@@ -1134,6 +1164,7 @@ impl VpnManager {
         let args_owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         std::thread::spawn(move || {
             let mut cmd = Command::new(&binary);
+            cmd.arg("cli");
             cmd.env_remove("AIVPN_ADMIN_LISTEN");
             for arg in &args_owned {
                 cmd.arg(arg);
@@ -1174,6 +1205,7 @@ impl VpnManager {
         let binary = self.client_binary.clone();
         std::thread::spawn(move || {
             let mut cmd = std::process::Command::new(&binary);
+            cmd.arg("cli");
             cmd.env_remove("AIVPN_ADMIN_LISTEN");
             cmd.args(["record", "status"]);
             #[cfg(windows)]
@@ -1448,44 +1480,13 @@ impl VpnManager {
     }
 
     fn find_client_binary() -> PathBuf {
-        // 1. Next to this executable
-        if let Ok(exe) = std::env::current_exe() {
-            let dir = exe.parent().unwrap_or(std::path::Path::new("."));
-            let candidate = dir.join("aivpn-client.exe");
-            if candidate.exists() {
-                return candidate;
+        std::env::current_exe().unwrap_or_else(|_| {
+            if cfg!(windows) {
+                PathBuf::from(r"C:\Program Files\AIVPN\aivpn.exe")
+            } else {
+                PathBuf::from("/nonexistent/aivpn")
             }
-            // Also check without .exe for non-windows dev
-            let candidate = dir.join("aivpn-client");
-            if candidate.exists() {
-                return candidate;
-            }
-        }
-
-        // 2. Program Files
-        if cfg!(windows) {
-            let pf = PathBuf::from(r"C:\Program Files\AIVPN\aivpn-client.exe");
-            if pf.exists() {
-                return pf;
-            }
-        }
-
-        // 3. Fallback — a TRUSTED ABSOLUTE path, never a bare relative name.
-        // The GUI runs elevated (requireAdministrator manifest); returning
-        // "aivpn-client.exe" would let Windows search the current directory and
-        // PATH, so an attacker-planted binary in an writable CWD/PATH entry
-        // would run as admin (binary planting → EoP). An absolute path that
-        // doesn't exist simply fails to spawn — safe.
-        if cfg!(windows) {
-            PathBuf::from(r"C:\Program Files\AIVPN\aivpn-client.exe")
-        } else {
-            // Dev/non-windows: resolve next to our own exe, absolute, or a
-            // clearly-invalid absolute path (never a bare relative name).
-            std::env::current_exe()
-                .ok()
-                .and_then(|e| e.parent().map(|d| d.join("aivpn-client")))
-                .unwrap_or_else(|| PathBuf::from("/nonexistent/aivpn-client"))
-        }
+        })
     }
 }
 
@@ -1595,6 +1596,7 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 /// Удаляем маркер только после подтвержденной очистки. Таймаут сохраняет его для восстановления.
+#[cfg(any(not(windows), test))]
 fn clear_firewall_and_marker(
     command: &mut Command,
     marker: &std::path::Path,

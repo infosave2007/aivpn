@@ -763,6 +763,7 @@ fn mgmt_call(
     }
     let token = pinned_token().ok_or_else(|| "No active admin session".to_string())?;
     let mut cmd = Command::new(client_binary);
+    cmd.arg("cli");
     cmd.env_remove("AIVPN_ADMIN_LISTEN");
     cmd.env("AIVPN_ADMIN_TOKEN", token);
     cmd.args(["mgmt", "--method", method, "--path", path]);
@@ -1005,6 +1006,7 @@ fn run_role(client_binary: &Path) -> Result<u8, String> {
     }
     let token = pinned_token().ok_or_else(|| "No active admin session".to_string())?;
     let mut cmd = Command::new(client_binary);
+    cmd.arg("cli");
     cmd.env_remove("AIVPN_ADMIN_LISTEN");
     cmd.env("AIVPN_ADMIN_TOKEN", token);
     cmd.arg("role");

@@ -46,8 +46,8 @@ default = ["cli-runtime"]
 app-routing = ["desktop-service", "aivpn-desktop-agent/cli"]
 cli-runtime = ["tokio/signal"]
 desktop-worker-lab = ["desktop-worker", "aivpn-desktop-agent/windows-lab"]
-desktop-worker = ["dep:aivpn-desktop-agent", "aivpn-desktop-agent/local-profile"]
-desktop-service = ["desktop-worker", "aivpn-desktop-agent/linux-kernel", "aivpn-desktop-agent/cli"]
+desktop-worker = ["aivpn-desktop-agent/local-profile", "aivpn-desktop-agent/windows-kernel"]
+desktop-service = ["desktop-worker", "aivpn-desktop-agent/linux-kernel", "aivpn-desktop-agent/windows-kernel", "aivpn-desktop-agent/cli"]
 # Production secure mode: disables built-in bootstrap fallback
 # When enabled, client will fail to start if no valid descriptors are available
 production-secure = ["aivpn-common/production-secure"]
@@ -99,11 +99,11 @@ smoltcp = { version = "0.11", default-features = false, features = ["socket-dns"
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-aivpn-desktop-agent = { path = "../aivpn-desktop-agent", optional = true }
+aivpn-desktop-agent = { path = "../aivpn-desktop-agent" }
 
 [target.'cfg(windows)'.dependencies]
-aivpn-desktop-agent = { path = "../aivpn-desktop-agent", optional = true }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Rpc", "Win32_System_Services", "Win32_System_EventLog", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+aivpn-desktop-agent = { path = "../aivpn-desktop-agent" }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Rpc", "Win32_System_Services", "Win32_System_EventLog", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 winapi = { version = "0.3", features = [
     "processthreadsapi",
     "securitybaseapi",

@@ -18,7 +18,7 @@ mod windows;
 
 #[cfg(target_os = "windows")]
 pub(crate) use windows::image::TrustedImage;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows-kernel"))]
 pub(crate) use windows::retirement::{RemovalEvidence, StateRetirement};
 #[cfg(target_os = "windows")]
 pub use windows::StateDirectory;

@@ -257,6 +257,7 @@ dependencies = [
 name = "aivpn-linux"
 version = "1.3.0"
 dependencies = [
+ "aivpn-client",
  "aivpn-common",
  "aivpn-desktop-agent",
  "base64",
@@ -327,6 +328,7 @@ dependencies = [
 name = "aivpn-windows"
 version = "1.3.0"
 dependencies = [
+ "aivpn-client",
  "aivpn-common",
  "aivpn-desktop-agent",
  "base64",

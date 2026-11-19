@@ -129,6 +129,21 @@ impl KillSwitch {
 
     /// Remove kill-switch rules (called on graceful disconnect).
     pub fn deactivate(&mut self) {
+        #[cfg(target_os = "linux")]
+        if crate::network_session::needed() {
+            if let Some(session) = crate::network_session::current() {
+                if let Err(error) =
+                    session.request(crate::network_session::Request::ClearFirewall {})
+                {
+                    warn!("Защитные правила могли сохраниться: {error}");
+                    return;
+                }
+                self.active = false;
+                self.cleanup_needed = false;
+                return;
+            }
+        }
+
         if !self.active && !self.cleanup_needed {
             return;
         }
@@ -151,6 +166,12 @@ impl KillSwitch {
 
     /// Явное восстановление сети оператором после аварийного завершения.
     pub fn clear_for_operator() -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if crate::network_session::needed() {
+            crate::network_session::prepare()?
+                .request(crate::network_session::Request::OperatorClear {})?;
+            return Ok(());
+        }
         Self::clear_stale()?;
         #[cfg(target_os = "linux")]
         crate::tunnel::Tunnel::clear_crashed_ipv6_guards()?;
@@ -161,6 +182,20 @@ impl KillSwitch {
 
     #[cfg(target_os = "linux")]
     fn activate_impl(&self) -> Result<()> {
+        if crate::network_session::needed() {
+            if let Some(session) = crate::network_session::current() {
+                let peer = self
+                    .server_ip
+                    .parse()
+                    .map_err(|_| io::Error::other("Некорректный адрес сервера firewall"))?;
+                session.request(crate::network_session::Request::Firewall {
+                    name: self.tun_name.clone(),
+                    peer,
+                    mark: self.mark,
+                })?;
+                return Ok(());
+            }
+        }
         // Try nftables first
         if crate::tunnel::Tunnel::net_admin_command("nft")
             .arg("--version")

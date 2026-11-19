@@ -76,7 +76,7 @@ fn token_data(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u
     Ok(data)
 }
 
-fn user_sid(token: HANDLE) -> io::Result<String> {
+pub(super) fn user_sid(token: HANDLE) -> io::Result<String> {
     let data = token_data(token, TokenUser)?;
     let user = unsafe { &*data.as_ptr().cast::<TOKEN_USER>() };
     let mut text = ptr::null_mut();

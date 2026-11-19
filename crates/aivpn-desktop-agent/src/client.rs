@@ -45,6 +45,18 @@ pub fn current_owner() -> io::Result<Owner> {
 
 /// Один запрос без автоматического повтора изменяющих операций.
 pub fn call(command: Command) -> Result<Reply, ClientError> {
+    if !cfg!(feature = "routing-control")
+        && !matches!(
+            command,
+            Command::Status {} | Command::ListProfiles {} | Command::GetPolicy { .. }
+        )
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Управление правилами приложений не включено в эту сборку",
+        )
+        .into());
+    }
     let request = Request::new(NonZeroU64::MIN, command);
     #[cfg(target_os = "linux")]
     let response =

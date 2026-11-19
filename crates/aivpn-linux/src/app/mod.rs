@@ -79,7 +79,7 @@ fn strip_ansi(s: &str) -> String {
 
 /// Best-effort path to a client binary able to run `kill-switch clear`
 /// without prompting: prefer the persisted CAP_NET_ADMIN copy installed by
-/// `ensure_capable_binary()`, falling back to the sibling build output.
+/// `ensure_installed_image()`, falling back to the sibling build output.
 fn capable_client_binary() -> Option<std::path::PathBuf> {
     if let Some(persisted) = dirs::data_local_dir().map(|d| d.join("aivpn").join("aivpn-client")) {
         if persisted.is_file() {
@@ -361,7 +361,7 @@ async fn verified_kill_switch_clear_with(
     timeout: std::time::Duration,
 ) -> Result<(), String> {
     let mut cmd = tokio::process::Command::new(binary);
-    cmd.args(["kill-switch", "clear"])
+    cmd.args(["cli", "kill-switch", "clear"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .process_group(0)
@@ -3530,10 +3530,10 @@ impl App {
                             }
                         };
 
-                        let binary = if is_root() {
+                        let binary = if is_root() || socks5_enabled {
                             binary
                         } else {
-                            match privilege::ensure_capable_binary(
+                            match privilege::ensure_installed_image(
                                 &binary,
                                 &lang_clone,
                                 &mut sender,
@@ -3542,8 +3542,9 @@ impl App {
                             {
                                 Ok(p) => p,
                                 Err(hint) => {
-                                    let _ = sender.try_send(Message::LogLine(hint));
-                                    binary
+                                    let _ = sender
+                                        .try_send(Message::StatusReceived(VpnStatus::Error(hint)));
+                                    return;
                                 }
                             }
                         };

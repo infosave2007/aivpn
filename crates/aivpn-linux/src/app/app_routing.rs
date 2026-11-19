@@ -308,6 +308,14 @@ impl App {
     }
 
     pub(super) fn view_app_routing(&self) -> Element<'_, Message> {
+        if !cfg!(feature = "app-routing") {
+            return text(if self.settings.lang == "ru" {
+                "Split по приложениям не включен в эту сборку"
+            } else {
+                "Application routing is not compiled into this build"
+            })
+            .into();
+        }
         let panel = &self.app_routing;
         let action = |label, event| {
             let button = button(text(label));

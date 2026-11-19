@@ -88,9 +88,14 @@ pub mod managed_worker;
 mod managed_worker_config;
 #[cfg(target_os = "linux")]
 pub mod network_helper;
+#[cfg(target_os = "linux")]
+pub mod network_session;
 #[cfg(all(feature = "desktop-service", target_os = "linux"))]
 #[path = "routing_service/linux.rs"]
 pub mod routing_service;
 #[cfg(all(feature = "desktop-service", target_os = "windows"))]
 #[path = "routing_service/windows.rs"]
 pub mod routing_service;
+
+#[cfg(all(windows, feature = "cli-runtime"))]
+pub mod classic_windows;

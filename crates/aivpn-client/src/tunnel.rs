@@ -240,6 +240,8 @@ pub struct Tunnel {
     ipv6_address_applied: Option<(std::net::Ipv6Addr, u8)>,
     /// Active kill-switch instance; deactivated on graceful Drop.
     kill_switch_state: Option<KillSwitch>,
+    #[cfg(target_os = "linux")]
+    helper_tun: Option<crate::network_session::TunLease>,
 }
 
 /// PID of a currently in-flight `pkexec` child spawned by
@@ -321,6 +323,8 @@ impl Tunnel {
             transport_routes: None,
             ipv6_address_applied: None,
             kill_switch_state: None,
+            #[cfg(target_os = "linux")]
+            helper_tun: None,
         }
     }
 
@@ -455,6 +459,23 @@ impl Tunnel {
             )));
         }
 
+        #[cfg(target_os = "linux")]
+        let helper_tun = if crate::network_session::needed() {
+            use std::os::fd::IntoRawFd;
+            let (descriptor, lease) = crate::network_session::create_tun(
+                &self.config.tun_name,
+                self.config.client_network_config()?,
+            )?;
+            config_builder = tun::Configuration::default();
+            config_builder
+                .raw_fd(descriptor.into_raw_fd())
+                .tun_name(&self.config.tun_name)
+                .mtu(self.config.mtu);
+            Some(lease)
+        } else {
+            None
+        };
+
         let dev = tun::create_as_async(&config_builder).map_err(|e| {
             let msg = e.to_string();
             #[cfg(target_os = "windows")]
@@ -521,6 +542,12 @@ impl Tunnel {
                 );
             }
             crate::net_change::set_own_tun_ifindex(ifindex);
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(lease) = helper_tun {
+            lease.configure()?;
+            self.helper_tun = Some(lease);
         }
 
         // Platform-specific post-creation configuration
@@ -888,7 +915,7 @@ impl Tunnel {
     /// `pkexec sh -c "..."` (see `run_ip_batch_privileged`).
     #[cfg(target_os = "linux")]
     fn ip_helper_path() -> std::path::PathBuf {
-        std::path::PathBuf::from("/usr/local/libexec/aivpn/aivpn-ip-helper")
+        std::path::PathBuf::from(crate::network_session::IMAGE)
     }
 
     /// Refuse to treat a file at the helper path as trustworthy unless it's
@@ -1102,6 +1129,7 @@ impl Tunnel {
 
         let mut child = Command::new("pkexec")
             .arg(program)
+            .arg(crate::network_session::HELPER_ROLE)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1253,6 +1281,17 @@ impl Tunnel {
     /// from_raw(code)` would misclassify e.g. 128 as success.
     #[cfg(target_os = "linux")]
     fn run_ip_batch_privileged(commands: &[(&str, &[&str])]) -> io::Result<Vec<(String, i32)>> {
+        if let Some(session) = crate::network_session::current() {
+            let batch = Self::build_helper_wire(commands).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Команда не входит в ограниченный протокол сетевого помощника",
+                )
+            })?;
+            return session
+                .request(crate::network_session::Request::Ip { batch })
+                .map(|(reply, _)| reply.statuses);
+        }
         use std::process::Command;
 
         let script: String = commands
@@ -1557,7 +1596,9 @@ impl Tunnel {
         #[cfg(target_os = "linux")]
         {
             self.transport_routes = None;
-            if let Some(mark) = mark {
+            if let Some(helper) = crate::network_session::current() {
+                helper.request(crate::network_session::Request::Transport { mark })?;
+            } else if let Some(mark) = mark {
                 self.transport_routes =
                     Some(crate::transport_routes::TransportRoutes::install(mark)?);
             }
