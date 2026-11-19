@@ -33,8 +33,19 @@ pub fn dispatch(default: DefaultMode) -> Option<ExitCode> {
             return Some(ExitCode::from(64));
         }
         _ => {
+            let name = arguments
+                .first()
+                .and_then(|value| std::path::Path::new(value).file_name());
+            if name == Some(std::ffi::OsStr::new("aivpn-app-control")) {
+                return Some(run_routing(arguments));
+            }
+            let cli_alias = name == Some(std::ffi::OsStr::new("aivpn-client"));
+            let help = first.is_some_and(|value| {
+                matches!(value.to_str(), Some("--help" | "-h" | "--version" | "-V"))
+            });
             return match default {
                 DefaultMode::Cli => Some(run_client(arguments)),
+                DefaultMode::Gui if cli_alias || help => Some(run_client(arguments)),
                 DefaultMode::Gui => None,
             };
         }

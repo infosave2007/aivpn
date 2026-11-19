@@ -70,7 +70,7 @@ pub fn install(program: &Path, arguments: &[OsString], name: &str) -> Result<Pat
     let helper = std::env::current_exe()?;
     let helper = text(helper.as_os_str())?;
     if helper.contains('=') || helper.chars().any(char::is_control) {
-        return Err(invalid("Путь aivpn-app-control нельзя записать в desktop entry").into());
+        return Err(invalid("Путь клиента нельзя записать в desktop entry").into());
     }
     let mut quoted = String::from("\"");
     for character in helper.chars() {
@@ -88,7 +88,7 @@ pub fn install(program: &Path, arguments: &[OsString], name: &str) -> Result<Pat
     quoted.push('"');
     // Только ASCII descriptor попадает в Exec. Unicode, %, кавычки и shell-символы
     // приложения проходят как данные, без field-code expansion и без shell.
-    let contents = format!("[Desktop Entry]\nType=Application\nVersion=1.0\nName=AIVPN: {}\nExec={} run-stored {}\nTerminal=false\nIcon=application-x-executable\nCategories=Utility;\nX-AIVPN-Managed=true\n", name.replace('\\', "\\\\"), quoted, encoded);
+    let contents = format!("[Desktop Entry]\nType=Application\nVersion=1.0\nName=AIVPN: {}\nExec={} app-routing run-stored {}\nTerminal=false\nIcon=application-x-executable\nCategories=Utility;\nX-AIVPN-Managed=true\n", name.replace('\\', "\\\\"), quoted, encoded);
     let home = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())

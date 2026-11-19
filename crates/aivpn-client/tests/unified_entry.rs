@@ -74,6 +74,27 @@ fn worker_without_an_authorized_channel_fails_without_aborting() {
     assert!(result.stdout.is_empty());
 }
 
+#[cfg(all(feature = "desktop-service", target_os = "linux"))]
+#[test]
+fn legacy_control_alias_routes_to_control_without_an_extra_binary() {
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch =
+        Scratch(std::env::temp_dir().join(format!("aivpn-control-alias-{}", std::process::id())));
+    std::fs::create_dir(&scratch.0).unwrap();
+    let alias = scratch.0.join("aivpn-app-control");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_aivpn-client"), &alias).unwrap();
+    let result = Command::new(alias).arg("--help").output().unwrap();
+    assert!(result.status.success(), "{:?}", result);
+    let help = String::from_utf8_lossy(&result.stdout);
+    assert!(help.contains("decommission"), "{help}");
+    assert!(help.contains("apply"), "{help}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn network_helper_does_not_reinterpret_a_second_role() {

@@ -805,7 +805,7 @@ fn spawn(
     source: WorkerConfiguration,
 ) -> io::Result<(Session, OwnedFd)> {
     let (administration, child_administration) = crate::administration::unix::pair(1)?;
-    for parent in ["/", "/usr", "/usr/libexec"] {
+    for parent in ["/", "/usr", "/usr/libexec", "/usr/libexec/aivpn"] {
         let metadata = fs::symlink_metadata(parent)?;
         if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
             return Err(denied());
@@ -814,7 +814,7 @@ fn spawn(
     let original = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open("/usr/libexec/aivpn-packet-worker")?;
+        .open("/usr/libexec/aivpn/aivpn")?;
     let image = reserve_worker_image(&original)?;
     let metadata = original.metadata()?;
     drop(original);
@@ -840,6 +840,7 @@ fn spawn(
     let monitor = parent.as_fd().try_clone_to_owned()?;
     let mut command = Command::new(format!("/proc/self/fd/{}", image.as_raw_fd()));
     command
+        .arg("__packet-worker")
         .env_clear()
         .env("HOME", &home.0)
         .env("RUST_LOG", "info")

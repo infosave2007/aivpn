@@ -176,7 +176,9 @@ fn verify_filter(filter: &FWPM_FILTER0, namespace: [u8; 16]) -> io::Result<()> {
                 return Err(denied());
             }
             let path = String::from_utf16(&units[..units.len() - 1]).map_err(|_| denied())?;
-            if !path.starts_with(r"\device\") || !path.ends_with(r"\aivpn-packet-worker.exe") {
+            if !path.starts_with(r"\device\")
+                || !(path.ends_with(r"\aivpn-packet-worker.exe") || path.ends_with(r"\aivpn.exe"))
+            {
                 return Err(denied());
             }
             derived_key(b"aivpn-worker-filter-v2", &bytes, index)

@@ -193,7 +193,7 @@ impl WorkerProcess {
         startup.lpAttributeList = attributes.raw();
         startup.StartupInfo.lpDesktop = desktop.name.as_ptr().cast_mut();
         let mut command = wide(&format!(
-            "aivpn-packet-worker {} {} {} {}",
+            "aivpn __packet-worker {} {} {} {}",
             child_control.as_raw_handle() as usize,
             child_packets.as_raw_handle() as usize,
             child_administration.as_raw_handle() as usize,

@@ -188,10 +188,7 @@ fn serve(handle: SERVICE_STATUS_HANDLE) -> io::Result<()> {
             namespace
         }
     };
-    let image = std::env::current_exe()?
-        .parent()
-        .ok_or(io::ErrorKind::InvalidInput)?
-        .join("aivpn-packet-worker.exe");
+    let image = std::env::current_exe()?;
     let mut relay = DesktopDnsRelay::bind(args.dns_upstream)?;
     let mut service = WindowsService::bind(WINDOWS_CONTROL_NAME, || {
         let mut backend =

@@ -13,13 +13,15 @@ fn dns_parameters(profile: Option<&str>, acknowledge_outage: bool) -> io::Result
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte)) =>
         {
-            Ok(format!("dns set {profile} --acknowledge-outage"))
+            Ok(format!(
+                "app-routing dns set {profile} --acknowledge-outage"
+            ))
         }
         Some(_) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Нужны корректный профиль и подтверждение ограничения общего DNS",
         )),
-        None => Ok("dns clear".into()),
+        None => Ok("app-routing dns clear".into()),
     }
 }
 
@@ -159,10 +161,7 @@ mod native {
         let service_path = PathBuf::from(OsString::from_wide(&command[range]));
         let image = TrustedImage::open(&service_path)
             .map_err(|error| stage_error("Проверка файла службы", error))?;
-        let control_path = service_path
-            .parent()
-            .ok_or(io::ErrorKind::InvalidData)?
-            .join("aivpn-app-control.exe");
+        let control_path = service_path;
         let control = TrustedImage::open(&control_path)
             .map_err(|error| stage_error("Проверка административного клиента", error))?;
         Ok((image, control))
@@ -255,9 +254,12 @@ mod tests {
     fn dns_elevation_requires_acknowledgement_and_rejects_argument_injection() {
         assert_eq!(
             dns_parameters(Some("p123-456"), true).unwrap(),
-            "dns set p123-456 --acknowledge-outage"
+            "app-routing dns set p123-456 --acknowledge-outage"
         );
-        assert_eq!(dns_parameters(None, false).unwrap(), "dns clear");
+        assert_eq!(
+            dns_parameters(None, false).unwrap(),
+            "app-routing dns clear"
+        );
         assert!(dns_parameters(Some("p123-456"), false).is_err());
         for profile in ["", "--help", "p1 --help", "p1\"", "p1\0", "p1\np2", "p1&p2"] {
             assert!(dns_parameters(Some(profile), true).is_err(), "{profile:?}");
