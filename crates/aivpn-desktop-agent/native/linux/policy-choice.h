@@ -66,7 +66,16 @@ static __always_inline void fill_frame(struct ap_origin *out, const struct exec_
                                    const struct ap_policy_view *view,
                                    const struct ap_context *context, unsigned depth,
                                    const struct origin_hash *candidate_image) {
+#ifdef AP_BINDING_SNAPSHOT
+    bs_fill_origin(out, &frame->source, view, context, depth);
+    struct ap_lookup_proof *proof = lookup_find(frame->lookup);
+    if (proof && proof->bound_cookie != frame->source.file_cookie)
+        proof = 0;
+    int partial = bs_collect_source(proof, view, context);
+    bs_fill_source(out, view, context, depth, partial);
+#else
     AR_FILL_ORIGIN(out, &frame->source, view, context, depth);
+#endif
     if (!origin_stops(out, view, context, depth))
         AR_FILL_ORIGIN(out, available_origin(&frame->image, candidate_image), view, context, depth);
 }
@@ -79,8 +88,12 @@ static __noinline int fill_context(const struct process_state *state,
         context->parent_count = 0;
         return 0;
     }
+#ifdef AP_BINDING_SNAPSHOT
+    bpf_rcu_read_lock();
+#endif
     const struct process_state *current = current_creator(state);
-    fill_frame(&context->process, &state->self, view, context, 0, current ? &current->self.image : 0);
+    fill_frame(&context->process, &state->self, view, context, 0, current ? &current->self.image : 0
+               );
     context->parent_count = 0;
     int stopped = origin_stops(&context->process, view, context, 0);
     AP_FOR(index, AP_PARENT_LIMIT) {
@@ -91,7 +104,8 @@ static __noinline int fill_context(const struct process_state *state,
         if (slot->has_carried) {
             if (state->snapshot_identity && companion->snapshot_identity == state->snapshot_identity &&
                 (companion->available & (1U << (unsigned)index))) {
-                fill_frame(origin, &companion->carried[index], view, context, index + 1, 0);
+                fill_frame(origin, &companion->carried[index], view, context, index + 1, 0
+                           );
             } else {
                 *origin = (struct ap_origin){ .owner_kind = context->process.owner_kind,
                                              .owner = context->process.owner };
@@ -99,11 +113,15 @@ static __noinline int fill_context(const struct process_state *state,
             stopped = origin_stops(origin, view, context, index + 1);
         }
         if (!stopped) {
-            fill_frame(origin, &slot->parent, view, context, index + 1, 0);
+            fill_frame(origin, &slot->parent, view, context, index + 1, 0
+                       );
             stopped = origin_stops(origin, view, context, index + 1);
         }
         context->parent_count = index + 1;
     }
+#ifdef AP_BINDING_SNAPSHOT
+    bpf_rcu_read_unlock();
+#endif
     return !stopped && (state->ancestry_flags & (AP_ANCESTRY_OVERFLOW | AP_ANCESTRY_EXEC_OVERFLOW |
                                                 AP_ANCESTRY_OWNER_OVERFLOW));
 }
@@ -122,6 +140,11 @@ static __noinline void evaluate_context(const struct ap_policy_view *view,
 }
 
 #ifdef AP_BINDING_SNAPSHOT
+/* Временный ключ метаданных не занимает стек во время обхода origins. */
+static __noinline __u64 snapshot_binding_epoch(const struct ap_policy_view *view) {
+    const struct bs_value *meta = bs_lookup(view->binding, BS_META, 0, 0, 0, 0);
+    return meta ? meta->words[1] : 0;
+}
 __noinline int choose_snapshot_policy(const struct process_state *state __arg_nonnull,
                                       const struct process_companion *companion __arg_nonnull,
                                       const struct flow_key *key __arg_nonnull,
@@ -129,9 +152,8 @@ __noinline int choose_snapshot_policy(const struct process_state *state __arg_no
     struct ap_policy_view view = {0};
     int selected = bs_begin(&view, state->self.source.uid);
     if (selected < 0) return -1;
-    const struct bs_value *meta = bs_lookup(view.binding, BS_META, 0, 0, 0, 0);
-    if (!meta) return -1;
-    out->binding_epoch = meta->words[1];
+    out->binding_epoch = snapshot_binding_epoch(&view);
+    if (!out->binding_epoch) return -1;
     if (!selected) { out->decision.rule = AP_NO_RULE; return 0; }
 #else
 static __noinline int choose_flow_policy(const struct process_state *state,
@@ -150,6 +172,9 @@ static __noinline int choose_flow_policy(const struct process_state *state,
     if (!work)
         return -1;
     struct ap_context *context = &work->context;
+#ifdef AP_BINDING_SNAPSHOT
+    view.lookup = &work->lookup_key;
+#endif
     context->family = key->family;
     __builtin_memcpy(context->destination, key->destination, sizeof(context->destination));
     int unknown_tail = fill_context(state, companion, &view, context);

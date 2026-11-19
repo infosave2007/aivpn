@@ -5,7 +5,6 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
 
 /// Переполненная очередь службы возвращает WouldBlock, не задерживая интерфейс.
 pub fn connect_root_control(path: &Path, request: &Request) -> io::Result<Response> {
@@ -76,7 +75,7 @@ pub fn call_root_control(stream: UnixStream, request: &Request) -> io::Result<Re
         )
     })?;
     stream.send(&payload, &[])?;
-    check_response(stream.receive(Some(Duration::from_secs(5)))?, request)
+    check_response(stream.receive(Some(request.response_timeout()))?, request)
 }
 
 fn require_initial_namespace() -> io::Result<()> {

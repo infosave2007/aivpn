@@ -57,6 +57,7 @@ static void origins_free(void)
     while (entry) {
         AR_ORIGIN *origin = CONTAINING_RECORD(entry, AR_ORIGIN, retired);
         entry = entry->Next;
+        provenance_proof_free(origin->provenance);
         if (origin->image) ObDereferenceObject(origin->image);
         if (origin->opening_token) {
             if (origin->opening_impersonation) PsDereferenceImpersonationToken(origin->opening_token);

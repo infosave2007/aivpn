@@ -8,6 +8,7 @@ fn user(uid: u32) -> Authority {
 fn document(owner: &Authority, profile: &str) -> Policy {
     Policy::validate(
         PolicyDocument {
+            split_enabled: true,
             version: 1,
             id: "apps".into(),
             generation: 1,

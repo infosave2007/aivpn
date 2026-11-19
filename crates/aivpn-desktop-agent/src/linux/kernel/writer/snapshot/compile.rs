@@ -56,11 +56,16 @@ fn record_limits(records: &Records) -> io::Result<()> {
     bounded(
         records
             .keys()
-            .filter(|key| matches!(key[0], PHYSICAL | LOGICAL))
+            .filter(|key| {
+                matches!(
+                    key[0],
+                    PHYSICAL | LOGICAL | SOURCE_PHYSICAL | SOURCE_LOGICAL
+                )
+            })
             .count(),
-        131072,
+        262144,
     )?;
-    bounded(records.len(), 266498)
+    bounded(records.len(), 397826)
 }
 fn policies(records: &mut Records, manifest: &SealedBindingManifest) -> io::Result<Rules> {
     let mut rules = Rules::new();
@@ -160,6 +165,29 @@ fn aliases(
                 set_bit(bitmap, *index);
             }
         }
+        for (kind, path) in [SOURCE_PHYSICAL, SOURCE_LOGICAL]
+            .into_iter()
+            .zip(alias.source_keys())
+        {
+            let bitmap = records.entry(key(kind, scope, path)).or_insert([0; 64]);
+            for index in indices {
+                set_bit(bitmap, *index);
+            }
+        }
+        let mut source_meta = [0; 64];
+        for (index, word) in std::iter::once(1u64)
+            .chain(alias.source_scope())
+            .chain([256, 3, 0])
+            .enumerate()
+        {
+            source_meta[index * 8..index * 8 + 8].copy_from_slice(&word.to_ne_bytes());
+        }
+        let meta_key = key(SOURCE_META, scope, [0; 3]);
+        if let Some(previous) = records.insert(meta_key, source_meta) {
+            if previous != source_meta {
+                return Err(invalid());
+            }
+        }
     }
     if selected.len() != rules.len() {
         return Err(invalid());
@@ -177,7 +205,7 @@ fn metadata(
         return Err(invalid());
     }
     let mut meta = [0; 64];
-    meta[..4].copy_from_slice(&1u32.to_ne_bytes());
+    meta[..4].copy_from_slice(&2u32.to_ne_bytes());
     for (offset, number) in [(8, epoch), (16, manifest.desired_serial()), (24, txn)] {
         meta[offset..offset + 8].copy_from_slice(&number.to_ne_bytes());
     }
@@ -213,7 +241,7 @@ fn frame(digest: &mut Sha256, rows: &mut [Vec<u8>]) {
 }
 fn manifest_digest(manifest: &SealedBindingManifest) -> io::Result<[u8; 32]> {
     let mut digest = Sha256::new();
-    digest.update(b"linux-binding-manifest-v1");
+    digest.update(b"linux-binding-manifest-v2");
     digest.update(manifest.instance_digest());
     digest.update(manifest.desired_digest());
     digest.update(manifest.desired_serial().to_le_bytes());
@@ -233,6 +261,14 @@ fn alias_rows(manifest: &SealedBindingManifest) -> io::Result<Vec<Vec<u8>>> {
             row.extend(alias.selector().get().to_le_bytes());
             row.extend(alias.group().get().to_le_bytes());
             for field in alias.negative_keys().into_iter().flatten() {
+                row.extend(field.to_le_bytes());
+            }
+            for field in alias
+                .source_keys()
+                .into_iter()
+                .flatten()
+                .chain(alias.source_scope())
+            {
                 row.extend(field.to_le_bytes());
             }
             row.extend((alias.path().len() as u64).to_le_bytes());

@@ -506,9 +506,8 @@ impl Tunnel {
         // so the listener falls back to reporting every event — the pre-filter
         // behavior — rather than going silent.
         //
-        // Linux-only: `if_nametoindex` is not part of the Windows libc surface,
-        // and Linux is the only platform whose listener consumes the index (see
-        // `net_change::set_own_tun_ifindex`).
+        // Linux получает индекс через if_nametoindex. Windows регистрирует
+        // индекс ниже, после настройки Wintun.
         #[cfg(target_os = "linux")]
         {
             let ifindex = std::ffi::CString::new(self.config.tun_name.as_str())

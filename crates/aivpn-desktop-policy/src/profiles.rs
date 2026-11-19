@@ -36,6 +36,8 @@ pub enum ProfileError {
     InvalidMetadata,
     #[error("Некорректное назначение адресов или интерфейса VPN")]
     InvalidAssignment,
+    #[error("Не удалось создать идентификатор сеанса")]
+    SessionIdentityUnavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -57,6 +59,14 @@ pub struct ProfileStatus {
     pub ready_ipv4: bool,
     pub ready_ipv6: bool,
     pub assignment_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4: Option<Ipv4Addr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<Ipv6Addr>,
 }
 
 /// Снимок для backend. Наличие прежнего назначения не означает готовность сеанса.
@@ -86,7 +96,9 @@ impl ProfileAssignment {
 }
 
 #[derive(Debug)]
-struct SessionIdentity;
+struct SessionIdentity {
+    id: [u8; 16],
+}
 
 #[derive(Debug)]
 struct PreparationIdentity;
@@ -96,6 +108,12 @@ struct PreparationIdentity;
 pub struct ProfileLease {
     profile: String,
     identity: Arc<SessionIdentity>,
+}
+
+impl ProfileLease {
+    pub fn session_id(&self) -> [u8; 16] {
+        self.identity.id
+    }
 }
 
 /// Назначение подготавливается до изменения ОС и становится готовым только после проверки backend.
@@ -192,6 +210,17 @@ impl ProfileCatalog {
         self.global_dns.as_deref()
     }
 
+    /// Сеансы останавливает координатор до подготовки удаления службы.
+    pub fn clear_for_decommission(&mut self, authority: &Authority) -> Result<(), ProfileError> {
+        self.require_machine_admin(authority)?;
+        if self.records.values().any(|record| record.session.is_some()) {
+            return Err(ProfileError::InUse);
+        }
+        self.global_dns = None;
+        self.records.clear();
+        Ok(())
+    }
+
     pub fn list(&self, authority: &Authority) -> Result<Vec<ProfileStatus>, ProfileError> {
         self.validate_authority(authority)?;
         let mut profiles = self
@@ -255,6 +284,14 @@ impl ProfileCatalog {
             ready_ipv4: ready.is_some(),
             ready_ipv6: ready.is_some_and(|assignment| assignment.ipv6.is_some()),
             assignment_generation: record.assignment_generation,
+            session_id: control_allowed
+                .then(|| record.session.as_ref().map(|session| session.identity.id))
+                .flatten(),
+            registration_key: control_allowed
+                .then(|| record.registration_key.clone())
+                .flatten(),
+            ipv4: ready.map(|assignment| assignment.ipv4),
+            ipv6: ready.and_then(|assignment| assignment.ipv6),
         })
     }
 
@@ -380,7 +417,7 @@ impl ProfileCatalog {
         policy: &Policy,
         authority: &Authority,
     ) -> Result<(), ProfileError> {
-        let doc = policy.document();
+        let doc = policy.effective_document();
         if doc.platform != self.platform {
             return Err(ProfileError::AccessDenied);
         }
@@ -417,7 +454,12 @@ impl ProfileCatalog {
             .ok_or(ProfileError::NotFound)?;
         validate::authorize(&record.owner, authority, self.platform)
             .map_err(|_| ProfileError::AccessDenied)?;
-        let identity = Arc::new(SessionIdentity);
+        use rand::RngCore;
+        let mut id = [0; 16];
+        rand::rngs::OsRng
+            .try_fill_bytes(&mut id)
+            .map_err(|_| ProfileError::SessionIdentityUnavailable)?;
+        let identity = Arc::new(SessionIdentity { id });
         record.session = Some(Session {
             identity: identity.clone(),
             preparation: None,

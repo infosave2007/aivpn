@@ -23,8 +23,12 @@ struct origin_hash {
     AP_U64 task_identity;
     AP_U64 exec_identity, owner_epoch;
 };
+#include "lookup-evidence.h"
 struct exec_frame {
     struct origin_hash source, image;
+#ifdef AP_BINDING_SNAPSHOT
+    AP_U64 lookup;
+#endif
 };
 struct history_slot {
     struct exec_frame parent;
@@ -50,6 +54,9 @@ struct pending_exec {
     struct origin_hash source;
     AP_U64 attempt;
     AP_U32 active, previous_owner;
+#ifdef AP_BINDING_SNAPSHOT
+    AP_U64 lookup;
+#endif
 };
 struct task_capture {
     struct process_state committed;

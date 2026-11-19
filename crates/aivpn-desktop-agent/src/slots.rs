@@ -187,7 +187,10 @@ impl<S: ControlStore> KernelSlotStore<S> {
         self.synchronize_exact(required)
     }
 
-    #[cfg(all(target_os = "linux", feature = "linux-kernel"))]
+    #[cfg(any(
+        target_os = "windows",
+        all(target_os = "linux", feature = "linux-kernel")
+    ))]
     pub(crate) fn synchronize_grouped(
         &mut self,
         required: &BTreeSet<SlotKey>,

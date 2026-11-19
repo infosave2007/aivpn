@@ -1,4 +1,5 @@
 #pragma once
+#include "lookup-reference.h"
 
 static __always_inline int process_pair_valid(const struct process_state *state,
                                               const struct process_companion *companion) {
@@ -37,16 +38,16 @@ static __always_inline void history_prepend(struct process_state *state,
     AP_FOR(offset, AP_PARENT_LIMIT - 1) {
         unsigned index = AP_PARENT_LIMIT - 1 - (unsigned)offset;
         if (index < state->parent_count)
-            state->parents[index] = state->parents[index - 1];
+            copy_history_slot(&state->parents[index], &state->parents[index - 1]);
     }
     if (companion) {
         AP_FOR(offset, AP_PARENT_LIMIT - 1) {
             unsigned index = AP_PARENT_LIMIT - 1 - (unsigned)offset;
             if (index < state->parent_count)
-                companion->carried[index] = companion->carried[index - 1];
+                copy_exec_frame(&companion->carried[index], &companion->carried[index - 1]);
         }
     }
-    state->parents[0].parent = *frame;
+    copy_exec_frame(&state->parents[0].parent, frame);
     state->parents[0].edge_identity = edge;
     state->parents[0].kind = kind;
     state->parents[0].has_carried = 0;
@@ -72,7 +73,7 @@ static __always_inline void history_commit_exec(struct task_capture *capture,
     struct process_state *state = &capture->committed;
     if (witnessed_first_exec(capture)) {
         if (companion)
-            companion->carried[0] = state->self;
+            copy_exec_frame(&companion->carried[0], &state->self);
         if (companion)
             companion->available |= 1;
         state->parents[0].has_carried = 1;
@@ -86,6 +87,7 @@ static __always_inline void history_commit_exec(struct task_capture *capture,
                         capture->pending.source.owner_epoch);
         state->parents[0].parent.source = (struct origin_hash){ .uid = capture->pending.previous_owner };
         state->parents[0].parent.image = state->parents[0].parent.source;
+        lookup_frame_clear(&state->parents[0].parent);
     }
     capture->witness.armed = 0;
 }
@@ -95,12 +97,15 @@ static __always_inline void history_fork(struct task_capture *capture,
                                          struct process_companion *companion,
                                          AP_U64 child_identity, AP_U64 edge, int thread) {
     struct process_state *state = &capture->committed;
-    state->self = parent->self;
+    copy_exec_frame(&state->self, &parent->self);
     state->parent_count = parent->parent_count;
     state->ancestry_flags = parent->ancestry_flags;
-    AP_FOR(index, AP_PARENT_LIMIT) { state->parents[index] = parent->parents[index]; }
+    AP_FOR(index, AP_PARENT_LIMIT) {
+        copy_history_slot(&state->parents[index], &parent->parents[index]);
+    }
     frame_owner(&state->self, parent->self.source.uid, parent->self.source.owner_epoch, child_identity);
     capture->pending.active = 0;
+    lookup_pending_clear(&capture->pending);
     capture->witness.armed = 0;
     if (!thread) {
         history_prepend(state, companion, &parent->self, AP_HISTORY_FORK, edge);
@@ -128,6 +133,7 @@ static __always_inline void history_owner(struct task_capture *capture, struct p
         return;
     }
     capture->pending.active = 0;
+    lookup_pending_clear(&capture->pending);
     history_prepend(&capture->committed, companion, &capture->committed.self, AP_HISTORY_OWNER, 0);
     frame_owner(&capture->committed.self, owner, epoch,
                 capture->committed.self.source.task_identity);
@@ -135,9 +141,18 @@ static __always_inline void history_owner(struct task_capture *capture, struct p
 
 static __always_inline void copy_process_companion(struct process_companion *target,
                                                    const struct process_companion *source) {
-    target->snapshot_identity = source ? source->snapshot_identity : 0;
+    target->snapshot_identity = 0;
+    __asm__ __volatile__("" ::: "memory");
     target->available = source ? source->available : 0;
-    if (source) {
-        AP_FOR(index, AP_PARENT_LIMIT) { target->carried[index] = source->carried[index]; }
+    AP_FOR(index, AP_PARENT_LIMIT) {
+        if (source)
+            copy_exec_frame(&target->carried[index], &source->carried[index]);
+        else {
+            target->carried[index].source = (struct origin_hash){0};
+            target->carried[index].image = (struct origin_hash){0};
+            lookup_frame_clear(&target->carried[index]);
+        }
     }
+    __asm__ __volatile__("" ::: "memory");
+    target->snapshot_identity = source ? source->snapshot_identity : 0;
 }

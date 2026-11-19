@@ -2,6 +2,7 @@ use aivpn_desktop_policy::*;
 
 fn document() -> PolicyDocument {
     PolicyDocument {
+        split_enabled: true,
         version: 1,
         id: "work".into(),
         generation: 1,

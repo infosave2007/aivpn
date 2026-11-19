@@ -16,9 +16,31 @@ struct Snapshot {
     serial: u64,
     profiles: Box<RawValue>,
     policies: Box<RawValue>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    decommissioned: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl ControlState {
+    #[cfg(any(
+        all(target_os = "linux", feature = "linux-kernel"),
+        target_os = "windows"
+    ))]
+    pub(crate) fn dns_scope(&self) -> io::Result<Option<crate::dns::journal::DnsScope>> {
+        use sha2::{Digest, Sha256};
+        let Some(profile) = self.profiles.global_dns_profile() else {
+            return Ok(None);
+        };
+        Ok(Some(crate::dns::journal::DnsScope {
+            namespace: self.profiles.namespace(),
+            control_serial: self.serial,
+            control_digest: Sha256::digest(self.encode()?).into(),
+            profile: profile.into(),
+        }))
+    }
     pub(super) fn encode(&self) -> io::Result<Vec<u8>> {
         self.encode_profiles(
             self.serial,
@@ -33,6 +55,7 @@ impl ControlState {
             serial,
             profiles: serde_json::from_slice(profiles)?,
             policies: serde_json::from_slice(&self.policies.store_metadata().map_err(invalid)?)?,
+            decommissioned: self.decommissioned,
         };
         let bytes = serde_json::to_vec(&snapshot)?;
         check_length(&bytes)?;
@@ -72,12 +95,20 @@ impl ControlState {
             serial: snapshot.serial,
             profiles,
             policies,
+            decommissioned: snapshot.decommissioned,
         };
         state.check_links(&authority)?;
         Ok(state)
     }
 
     fn check_links(&self, authority: &Authority) -> io::Result<()> {
+        if self.decommissioned
+            && (self.policies.policies().next().is_some()
+                || !self.profiles.list(authority).map_err(invalid)?.is_empty()
+                || self.profiles.global_dns_profile().is_some())
+        {
+            return Err(invalid("decommissioned"));
+        }
         if self.policies.revision() > self.serial {
             return Err(invalid("revision"));
         }

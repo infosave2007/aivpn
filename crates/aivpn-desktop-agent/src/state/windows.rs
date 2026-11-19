@@ -12,6 +12,9 @@ use windows_sys::Win32::{
 };
 
 mod api;
+pub(crate) mod image;
+mod logs;
+pub(crate) mod retirement;
 mod security;
 use api::{checked, handle, information, open, unsafe_object, wide};
 use security::Descriptor;
@@ -20,6 +23,8 @@ use security::Descriptor;
 /// Дескрипторы предков удерживают путь, а .lock допускает единственного писателя.
 pub struct StateDirectory {
     path: PathBuf,
+    volume_root: PathBuf,
+    components: Vec<std::ffi::OsString>,
     ancestors: Vec<File>,
     _lock: File,
     volume: File,
@@ -27,9 +32,29 @@ pub struct StateDirectory {
 }
 
 impl StateDirectory {
+    pub fn child(&self, name: &std::ffi::CStr) -> io::Result<Self> {
+        self.validate_directory()?;
+        let bytes = name.to_bytes();
+        if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_alphanumeric) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut names = self.components.clone();
+        names.push(
+            name.to_str()
+                .map_err(|_| io::ErrorKind::InvalidInput)?
+                .into(),
+        );
+        Self::open_canonical(self.volume_root.clone(), names)
+    }
+
     pub fn open(path: &Path) -> io::Result<Self> {
+        let (path, names) = api::volume_path(path)?;
+        Self::open_canonical(path, names)
+    }
+
+    fn open_canonical(mut path: PathBuf, names: Vec<std::ffi::OsString>) -> io::Result<Self> {
         let security = Descriptor::current()?;
-        let (mut path, names) = api::volume_path(path)?;
+        let volume_root = path.clone();
         let root = open_directory(&path)?;
         api::require_ntfs(&root)?;
         let volume_name = path
@@ -90,6 +115,8 @@ impl StateDirectory {
         security.validate(&lock, false)?;
         let store = Self {
             path,
+            volume_root,
+            components: names,
             ancestors,
             _lock: lock,
             volume,
@@ -104,7 +131,11 @@ impl StateDirectory {
         ] {
             store.open_record(name)?;
         }
-        for file in [StateFile::Committed, StateFile::Pending] {
+        for file in [
+            StateFile::Committed,
+            StateFile::Pending,
+            StateFile::DnsJournal,
+        ] {
             store.remove_checked(names_for(file).1)?;
         }
         Ok(store)
@@ -275,6 +306,7 @@ fn names_for(file: StateFile) -> (&'static str, &'static str) {
     match file {
         StateFile::Committed => ("state.json", ".new-state.json"),
         StateFile::Pending => ("pending.json", ".new-pending.json"),
+        StateFile::DnsJournal => ("dns-journal.json", ".new-dns-journal.json"),
     }
 }
 

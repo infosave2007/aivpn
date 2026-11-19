@@ -15,9 +15,10 @@
 //!     than written to disk.
 //!  2. Extracts and validates (schema-checks) every allowlisted file into
 //!     memory FIRST; nothing is written to the live, hot-reloaded config
-//!     directory until every file in the archive has passed validation —
-//!     so a truncated/corrupt archive can never leave the config directory
-//!     in a mixed, half-restored state.
+//!     directory until every file in the archive has passed validation.
+//!     После проверки файлы ставятся через журнал: staging/backup рядом
+//!     с каждым dest, fsync файла и каталога, идемпотентный recovery.
+//!     Смешанное поколение до чтения config/DB не допускается.
 //!  3. Verifies a manifest-level integrity signature (BLAKE3 keyed hash,
 //!     keyed by a local-only `backup_integrity.key` generated on first use)
 //!     over a per-file content-hash table, so a backup that was altered
@@ -33,6 +34,21 @@ use subtle::ConstantTimeEq;
 use tracing::{info, warn};
 
 use aivpn_common::error::{Error, Result};
+
+mod transaction;
+
+pub use transaction::{
+    lock_shared_restore, recover_config_sidecar, recover_pending_restore, with_restore_fault,
+    SharedRestoreLock,
+};
+
+pub(crate) fn has_clients_journal(path: &Path) -> Result<bool> {
+    transaction::has_clients_journal(path)
+}
+
+pub(crate) fn recover_clients_journal(path: &Path) -> Result<()> {
+    transaction::recover_clients_sidecar(path)
+}
 
 const MANIFEST_NAME: &str = "manifest.json";
 const BACKUP_KEY_FILE: &str = "backup_integrity.key";
@@ -196,14 +212,50 @@ fn load_backup_key(dir: &Path, create: bool) -> Option<[u8; 32]> {
     }
 }
 
+struct ExportGuards {
+    _live: Option<crate::client_db::LiveDbGuard>,
+    _shared: SharedRestoreLock,
+}
+
+/// Один снимок: live-lock DB, затем shared lock общих компонент.
+/// Если после захвата журнал еще лежит, exclusive recovery и повтор.
+fn consistent_export_guards(opts: &ExportOptions) -> Result<ExportGuards> {
+    for _ in 0..4 {
+        let live = opts
+            .clients_db
+            .as_deref()
+            .map(crate::client_db::LiveDbGuard::shared)
+            .transpose()?;
+        let shared = transaction::lock_shared_restore(
+            opts.config_path.as_deref(),
+            opts.mask_dir.as_deref(),
+        )?;
+        if shared.journal_pending()? {
+            let config = opts.config_path.clone();
+            drop(shared);
+            drop(live);
+            if let Some(config) = config {
+                recover_config_sidecar(&config)?;
+                continue;
+            }
+            return Err(Error::Session(
+                "незавершенное восстановление мешает экспорту".into(),
+            ));
+        }
+        return Ok(ExportGuards {
+            _live: live,
+            _shared: shared,
+        });
+    }
+    Err(Error::Session(
+        "незавершенное восстановление мешает экспорту".into(),
+    ))
+}
+
 /// Export server data to `output_path` (.tar.gz).
 pub fn export_server(opts: &ExportOptions, output_path: &Path) -> Result<()> {
-    // Export читает согласованный с offline restore снимок, даже без объекта DB.
-    let _live_guard = opts
-        .clients_db
-        .as_deref()
-        .map(crate::client_db::LiveDbGuard::shared)
-        .transpose()?;
+    // DB shared, затем config shared, затем mask shared. Держим только на время чтения.
+    let _snapshot = consistent_export_guards(opts)?;
     let mut components = Vec::new();
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
 
@@ -653,46 +705,7 @@ fn import_with_limits(
     // Полная проверка завершена. Ни один DB owner не должен пережить restore
     // со старой памятью и вернуть прежние записи следующим LWW/flush.
     let _restore_guard = crate::client_db::OfflineRestoreGuard::try_acquire(&opts.clients_db)?;
-
-    // Pass 2: every file already validated (allowlist + schema + content
-    // hash) — write each to a per-file-unique temp path (PID + random
-    // suffix, closing the M8 fixed-".tmp"-name race) and atomically rename
-    // into place, hardening permissions before the rename makes the file
-    // visible at its real path.
-    for (rel, bytes) in &staged {
-        let dest = match rel.as_str() {
-            "server.json" => opts.config_path.clone(),
-            "clients.json" => opts.clients_db.clone(),
-            _ => opts
-                .mask_dir
-                .join(rel.strip_prefix("masks/").expect("validated mask path")),
-        };
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::Session(format!("mkdir: {}", e)))?;
-        }
-        let mut nonce = [0u8; 8];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let tmp = dest.with_extension(format!("{}.{}.tmp", std::process::id(), hex::encode(nonce)));
-        let result = (|| -> std::io::Result<()> {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&tmp)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            std::fs::rename(&tmp, &dest)
-        })();
-        if let Err(e) = result {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(Error::Session(format!("restore {:?}: {}", dest, e)));
-        }
-        info!("Restored {:?}", rel);
-    }
-
+    transaction::install_restored_files(opts, &staged)?;
     info!("Import complete from {:?}", archive_path);
     Ok(ImportSummary {
         aivpn_version: manifest.aivpn_version.clone(),
@@ -1148,5 +1161,439 @@ mod tests {
         let summary = import_server(&archive, dst.path(), false).unwrap();
         assert!(!summary.signed);
         assert!(dst.path().join("clients.json").exists());
+    }
+
+    static FAULT_TEST_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Generation {
+        config: Option<Vec<u8>>,
+        clients: Option<Vec<u8>>,
+        masks: std::collections::BTreeMap<String, Vec<u8>>,
+    }
+
+    fn read_generation(opts: &ImportOptions) -> Generation {
+        let read = |path: &Path| std::fs::read(path).ok();
+        let mut masks = std::collections::BTreeMap::new();
+        if let Ok(entries) = std::fs::read_dir(&opts.mask_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        masks.insert(entry.file_name().to_string_lossy().into_owned(), bytes);
+                    }
+                }
+            }
+        }
+        Generation {
+            config: read(&opts.config_path),
+            clients: read(&opts.clients_db),
+            masks,
+        }
+    }
+
+    fn classify(current: &Generation, old: &Generation, new: &Generation) -> &'static str {
+        if current == old {
+            "old"
+        } else if current == new {
+            "new"
+        } else {
+            "mixed"
+        }
+    }
+
+    fn signed_restore_fixture(root: &Path) -> (PathBuf, ImportOptions, Generation, Generation) {
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(dst.join("masks")).unwrap();
+        std::fs::write(src.join("server.json"), b"{\"log_level\":\"error\"}").unwrap();
+        let src_db =
+            crate::client_db::ClientDatabase::load(&src.join("clients.json"), Default::default())
+                .unwrap();
+        src_db.add_client("archived-client").unwrap();
+        drop(src_db);
+        let profile = aivpn_common::mask::preset_masks::webrtc_zoom_v3();
+        let mask_name = format!("{}.json", profile.mask_id);
+        std::fs::create_dir(src.join("masks")).unwrap();
+        std::fs::write(
+            src.join("masks").join(&mask_name),
+            serde_json::to_vec(&profile).unwrap(),
+        )
+        .unwrap();
+        let archive = root.join("restore.tar.gz");
+        export_server(
+            &ExportOptions {
+                include_config: true,
+                include_clients: true,
+                include_masks: true,
+                config_path: Some(src.join("server.json")),
+                clients_db: Some(src.join("clients.json")),
+                mask_dir: Some(src.join("masks")),
+            },
+            &archive,
+        )
+        .unwrap();
+        std::fs::copy(src.join(BACKUP_KEY_FILE), dst.join(BACKUP_KEY_FILE)).unwrap();
+        let opts = ImportOptions {
+            config_path: dst.join("server.json"),
+            clients_db: dst.join("clients.json"),
+            mask_dir: dst.join("masks"),
+        };
+        let old_config = b"{\"log_level\":\"warn\"}".to_vec();
+        std::fs::write(&opts.config_path, &old_config).unwrap();
+        let live_db =
+            crate::client_db::ClientDatabase::load(&opts.clients_db, Default::default()).unwrap();
+        live_db.add_client("live-old").unwrap();
+        drop(live_db);
+        let old_mask = dst.join("masks").join("kept-old.json");
+        std::fs::write(&old_mask, b"{\"old\":true}").unwrap();
+        let old = read_generation(&opts);
+        import_server_with_options(&archive, &opts, false).unwrap();
+        let new = read_generation(&opts);
+        std::fs::write(&opts.config_path, &old_config).unwrap();
+        std::fs::write(&opts.clients_db, old.clients.as_ref().unwrap()).unwrap();
+        std::fs::write(&old_mask, b"{\"old\":true}").unwrap();
+        let restored_mask = opts.mask_dir.join(&mask_name);
+        if restored_mask.exists() {
+            std::fs::remove_file(restored_mask).unwrap();
+        }
+        assert_eq!(classify(&read_generation(&opts), &old, &new), "old");
+        (archive, opts, old, new)
+    }
+
+    #[test]
+    fn baseline_mid_commit_fault_is_mixed_before_recovery() {
+        let _gate = FAULT_TEST_GATE.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (archive, opts, old, new) = signed_restore_fixture(root.path());
+        let err = super::with_restore_fault("commit-0", false, || {
+            import_server_with_options(&archive, &opts, false)
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("прервано"), "{err}");
+        let mid = read_generation(&opts);
+        assert_eq!(
+            classify(&mid, &old, &new),
+            "mixed",
+            "точка commit-0 должна оставлять смесь до recovery"
+        );
+        super::recover_pending_restore(&opts).unwrap();
+        assert_eq!(classify(&read_generation(&opts), &old, &new), "new");
+    }
+
+    #[test]
+    fn unprepared_fault_rolls_back_to_old_generation() {
+        let _gate = FAULT_TEST_GATE.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (archive, opts, old, new) = signed_restore_fixture(root.path());
+        for step in ["journal-preparing", "backup-0", "stage-0", "stage-1"] {
+            std::fs::write(&opts.config_path, old.config.as_ref().unwrap()).unwrap();
+            std::fs::write(&opts.clients_db, old.clients.as_ref().unwrap()).unwrap();
+            let err = super::with_restore_fault(step, false, || {
+                import_server_with_options(&archive, &opts, false)
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("прервано"), "{step}: {err}");
+            super::recover_pending_restore(&opts).unwrap();
+            assert_eq!(
+                classify(&read_generation(&opts), &old, &new),
+                "old",
+                "{step}"
+            );
+        }
+    }
+
+    #[test]
+    fn identical_archive_recovers_before_all_backups_are_written() {
+        let root = tempfile::tempdir().unwrap();
+        let (archive, opts, _, _) = signed_restore_fixture(root.path());
+        import_server_with_options(&archive, &opts, false).unwrap();
+        let expected = read_generation(&opts);
+        for step in ["journal-preparing", "backup-0", "stage-0", "stage-1"] {
+            assert!(super::with_restore_fault(step, false, || {
+                import_server_with_options(&archive, &opts, false)
+            })
+            .is_err());
+            super::recover_pending_restore(&opts).unwrap();
+            assert_eq!(read_generation(&opts), expected, "{step}");
+        }
+    }
+
+    #[test]
+    fn interrupted_cleanup_never_reinstalls_already_committed_data() {
+        for step in ["cleanup-file-0", "cleanup-journal-0"] {
+            let root = tempfile::tempdir().unwrap();
+            let (archive, opts, _, _) = signed_restore_fixture(root.path());
+            assert!(super::with_restore_fault(step, false, || {
+                import_server_with_options(&archive, &opts, false)
+            })
+            .is_err());
+            let mut changed = std::fs::read(&opts.clients_db).unwrap();
+            changed.push(b'\n');
+            std::fs::write(&opts.clients_db, &changed).unwrap();
+            super::recover_pending_restore(&opts).unwrap();
+            assert_eq!(std::fs::read(&opts.clients_db).unwrap(), changed);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identical_restored_files_still_receive_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let (archive, opts, _, _) = signed_restore_fixture(root.path());
+        import_server_with_options(&archive, &opts, false).unwrap();
+        for path in [&opts.config_path, &opts.clients_db] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        import_server_with_options(&archive, &opts, false).unwrap();
+        for path in [&opts.config_path, &opts.clients_db] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_rejects_mask_directory_symlink_without_writing_target() {
+        let root = tempfile::tempdir().unwrap();
+        let (archive, mut opts, _, _) = signed_restore_fixture(root.path());
+        let original = read_generation(&opts);
+        let alias = root.path().join("mask-alias");
+        std::os::unix::fs::symlink(&opts.mask_dir, &alias).unwrap();
+        opts.mask_dir = alias;
+        assert!(import_server_with_options(&archive, &opts, false).is_err());
+        assert_eq!(read_generation(&opts), original);
+    }
+
+    #[test]
+    fn prepared_fault_completes_to_new_generation() {
+        let _gate = FAULT_TEST_GATE.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (archive, opts, old, new) = signed_restore_fixture(root.path());
+        for step in ["prepared", "committing", "commit-0", "commit-1"] {
+            std::fs::write(&opts.config_path, old.config.as_ref().unwrap()).unwrap();
+            std::fs::write(&opts.clients_db, old.clients.as_ref().unwrap()).unwrap();
+            let _ = super::with_restore_fault(step, false, || {
+                import_server_with_options(&archive, &opts, false)
+            });
+            super::recover_pending_restore(&opts).unwrap();
+            assert_eq!(
+                classify(&read_generation(&opts), &old, &new),
+                "new",
+                "{step}"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_prepared_journal_keeps_new_generation_recoverable() {
+        let _gate = FAULT_TEST_GATE.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (archive, opts, old, new) = signed_restore_fixture(root.path());
+        let result = super::with_restore_fault("journal-prepared-config", false, || {
+            import_server_with_options(&archive, &opts, false)
+        });
+        assert!(result.is_err());
+        super::recover_pending_restore(&opts).unwrap();
+        assert_eq!(classify(&read_generation(&opts), &old, &new), "new");
+    }
+
+    #[test]
+    fn overlapping_restore_destinations_leave_existing_files_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let (archive, mut opts, _, _) = signed_restore_fixture(root.path());
+        let before = std::fs::read(&opts.config_path).unwrap();
+        opts.clients_db = opts.config_path.clone();
+        assert!(import_server_with_options(&archive, &opts, false).is_err());
+        assert_eq!(std::fs::read(&opts.config_path).unwrap(), before);
+    }
+
+    #[test]
+    fn component_reader_blocks_restore_and_lock_inode_is_preserved() {
+        let root = tempfile::tempdir().unwrap();
+        let (archive, opts, old, _) = signed_restore_fixture(root.path());
+        let lock =
+            super::lock_shared_restore(Some(&opts.config_path), Some(&opts.mask_dir)).unwrap();
+        assert!(import_server_with_options(&archive, &opts, false).is_err());
+        assert_eq!(read_generation(&opts), old);
+        let path = opts
+            .config_path
+            .with_file_name("server.json.aivpn-restore.lock");
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&path).unwrap().ino()
+        };
+        drop(lock);
+        import_server_with_options(&archive, &opts, false).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        }
+    }
+
+    #[test]
+    fn oversized_or_nonregular_journal_blocks_database_read() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("clients.json");
+        let journal = root.path().join("clients.json.aivpn-restore.journal");
+        std::fs::File::create(&journal)
+            .unwrap()
+            .set_len(1024 * 1024 * 1024)
+            .unwrap();
+        assert!(super::has_clients_journal(&db).is_err());
+        std::fs::remove_file(&journal).unwrap();
+        std::fs::create_dir(&journal).unwrap();
+        assert!(super::has_clients_journal(&db).is_err());
+    }
+
+    #[test]
+    fn committed_fault_still_reports_success() {
+        let _gate = FAULT_TEST_GATE.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (archive, opts, old, new) = signed_restore_fixture(root.path());
+        let summary = super::with_restore_fault("committed", false, || {
+            import_server_with_options(&archive, &opts, false)
+        })
+        .unwrap();
+        assert!(!summary.dry_run);
+        assert_eq!(classify(&read_generation(&opts), &old, &new), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_refuses_symlink_dest_and_leaves_victim() {
+        let root = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let archive = src.path().join("backup.tar.gz");
+        make_signed_backup(src.path(), &archive);
+        let victim = root.path().join("victim");
+        std::fs::write(&victim, b"sentinel").unwrap();
+        std::os::unix::fs::symlink(&victim, root.path().join("clients.json")).unwrap();
+        std::fs::copy(
+            src.path().join(BACKUP_KEY_FILE),
+            root.path().join(BACKUP_KEY_FILE),
+        )
+        .unwrap();
+        let err = import_server(&archive, root.path(), false).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"sentinel");
+    }
+
+    #[test]
+    fn restore_does_not_delete_foreign_staging() {
+        let _gate = FAULT_TEST_GATE.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (archive, opts, old, new) = signed_restore_fixture(root.path());
+        let foreign = opts
+            .config_path
+            .parent()
+            .unwrap()
+            .join(".server.json.aivpn-restore-staging-deadbeef");
+        std::fs::write(&foreign, b"foreign").unwrap();
+        import_server_with_options(&archive, &opts, false).unwrap();
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+        assert_eq!(classify(&read_generation(&opts), &old, &new), "new");
+    }
+
+    #[test]
+    fn restore_across_separate_directories() {
+        let config_root = tempfile::TempDir::new_in("/tmp").unwrap();
+        let db_root =
+            tempfile::TempDir::new_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+        let mask_root = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let archive = src.path().join("backup.tar.gz");
+        make_signed_backup(src.path(), &archive);
+        std::fs::copy(
+            src.path().join(BACKUP_KEY_FILE),
+            config_root.path().join(BACKUP_KEY_FILE),
+        )
+        .unwrap();
+        let opts = ImportOptions {
+            config_path: config_root.path().join("server.json"),
+            clients_db: db_root.path().join("clients.json"),
+            mask_dir: mask_root.path().join("masks"),
+        };
+        std::fs::write(&opts.config_path, b"{\"listen\":\"old\"}").unwrap();
+        std::fs::write(&opts.clients_db, b"{\"clients\":[]}").unwrap();
+        import_server_with_options(&archive, &opts, false).unwrap();
+        assert!(opts.config_path.exists());
+        assert!(opts.clients_db.exists());
+        let listed = crate::client_db::ClientDatabase::load(&opts.clients_db, Default::default())
+            .unwrap()
+            .list_clients();
+        assert!(listed.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restored_files_keep_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let (archive, opts, _, _) = signed_restore_fixture(root.path());
+        import_server_with_options(&archive, &opts, false).unwrap();
+        for path in [&opts.config_path, &opts.clients_db] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn recover_rejects_journal_that_retargets_server_key() {
+        let root = tempfile::tempdir().unwrap();
+        let (archive, opts, old, new) = signed_restore_fixture(root.path());
+        let _ = (archive, new);
+        let victim = root.path().join("server.key");
+        std::fs::write(&victim, b"secret-key").unwrap();
+        let journal = serde_json::json!({
+            "version": 1,
+            "op_id": "abcd1234abcd1234",
+            "phase": "prepared",
+            "config_path": opts.config_path,
+            "clients_db": opts.clients_db,
+            "mask_dir": opts.mask_dir,
+            "files": [{
+                "role": "config",
+                "dest": victim,
+                "staging": root.path().join(".server.key.aivpn-restore-staging-abcd1234abcd1234"),
+                "backup": serde_json::Value::Null,
+                "new_hash": "00",
+                "old_hash": serde_json::Value::Null,
+                "created": true
+            }]
+        });
+        let mut journal_path = opts.config_path.as_os_str().to_os_string();
+        journal_path.push(".aivpn-restore.journal");
+        std::fs::write(journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+        let err = super::recover_pending_restore(&opts).unwrap_err();
+        assert!(
+            err.to_string().contains("ключ") || err.to_string().contains("подменил"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"secret-key");
+        assert_eq!(read_generation(&opts), old);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_unwritable_mask_dir_does_not_mix_config_and_db() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let (archive, opts, old, new) = signed_restore_fixture(root.path());
+        std::fs::set_permissions(&opts.mask_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let err = import_server_with_options(&archive, &opts, false);
+        std::fs::set_permissions(&opts.mask_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(err.is_err());
+        super::recover_pending_restore(&opts).unwrap();
+        let generation = classify(&read_generation(&opts), &old, &new);
+        assert_ne!(generation, "mixed");
     }
 }

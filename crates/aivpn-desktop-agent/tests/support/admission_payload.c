@@ -30,7 +30,15 @@ struct bpf_rb_node { struct bpf_rb_node *left, *right; };
 struct bpf_rb_root { struct bpf_rb_node *node; };
 static unsigned locked;
 static unsigned long long now = 1;
-static unsigned long long bpf_ktime_get_ns(void) { assert(!locked); return now; }
+static void (*clock_interleave)(void);
+static void (*acquire_interleave)(void);
+static unsigned long long bpf_ktime_get_ns(void) {
+    assert(!locked);
+    void (*interleave)(void) = clock_interleave;
+    clock_interleave = NULL;
+    if (interleave) interleave();
+    return now;
+}
 static void bpf_spin_lock(struct bpf_spin_lock *lock) { (void)lock; assert(!locked); locked = 1; }
 static void bpf_spin_unlock(struct bpf_spin_lock *lock) { (void)lock; assert(locked); locked = 0; }
 static void bpf_rcu_read_lock(void) {}
@@ -42,19 +50,52 @@ static void copy_process_companion(struct process_companion *to, const struct pr
     if (from) *to = *from; else memset(to, 0, sizeof(*to));
 }
 #include "../../native/linux/snapshot-socket-state.h"
+#define BPF_NOEXIST 1
+extern void *bpf_map_lookup_elem(void *, const void *);
+extern int bpf_map_update_elem(void *, const void *, const void *, unsigned long long);
+extern int bpf_map_delete_elem(void *, const void *);
+#include "../../native/linux/snapshot-cache-state.h"
 struct model_socket { unsigned long long cookie; struct ss_state state; struct process_companion mate; };
 struct allocation { unsigned refs, size; };
 static unsigned allocations, frees, fail_after;
+static unsigned model_references(const void *object) {
+    return ((const struct allocation *)object - 1)->refs;
+}
 void *bpf_obj_new_impl(__u64 type, void *meta) {
     (void)meta; assert(!locked);
     if (fail_after && --fail_after == 0) return 0;
     struct allocation *header = calloc(1, sizeof(*header) + type);
     assert(header); header->refs = 1; header->size = type; allocations++;
-    return header + 1;
+    void *object = header + 1;
+    /* Ядро инициализирует специальные поля, а обычные байты могут остаться от прошлого объекта. */
+    if (type == sizeof(struct ss_flow)) {
+        struct ss_flow *flow = object;
+        flow->references.value = 1;
+        memset(&flow->key, 0xa5, type - offsetof(struct ss_flow, key));
+    } else if (type == sizeof(struct ss_table)) {
+        struct ss_table *table = object;
+        table->references.value = 1;
+        memset(&table->epoch, 0xa5, type - offsetof(struct ss_table, epoch));
+    } else if (type == sizeof(struct ss_lifetime)) {
+        struct ss_lifetime *token = object;
+        token->references.value = 1;
+        memset(&token->alive, 0xa5, type - offsetof(struct ss_lifetime, alive));
+    } else if (type == sizeof(struct ss_node)) {
+        struct ss_node *node = object;
+        node->references.value = 1;
+        memset(&node->key, 0xa5, sizeof(node->key));
+    } else {
+        assert(!"Неизвестный тип объекта BPF в модели");
+    }
+    return object;
 }
 void *bpf_refcount_acquire_impl(void *object, void *meta) {
     (void)meta; struct allocation *header = (struct allocation *)object - 1;
-    assert(header->refs); header->refs++; return object;
+    assert(header->refs);
+    void (*interleave)(void) = acquire_interleave;
+    acquire_interleave = NULL;
+    if (interleave) interleave();
+    header->refs++; return object;
 }
 void bpf_obj_drop_impl(void *object, void *meta) {
     (void)meta; assert(!locked);
@@ -168,8 +209,196 @@ static void payload_gc(void) {
     bpf_obj_drop_impl(flow, 0);
     cleanup(&socket);
 }
+static struct ss_flow *reading_flow;
+static void admit_during_read(void) {
+    assert(sa_admit(&reading_flow->publication, reading_flow->publication));
+}
+static void retire_during_read(void) {
+    assert(sa_retire(&reading_flow->publication, reading_flow->publication));
+}
+static void admission_during_payload_read(void) {
+    struct ss_flow flow = {.key = {.protocol = 6}, .id = 1, .publication = 1ULL << 2,
+                          .route = {.decision = {.action = 2, .profile = 7}, .network_generation = 9}};
+    struct ss_record record = {};
+    reading_flow = &flow;
+    /* Второй участник допускает тот же маршрут между двумя чтениями publication. */
+    clock_interleave = admit_during_read;
+    assert(ss_flow_read(&flow, &record, 1) == 1);
+    assert(record.admitted && record.id == 1 && record.route.network_generation == 9);
+    clock_interleave = retire_during_read;
+    int result = ss_flow_read(&flow, &record, 1);
+    assert(result != 1);
+    if (result > 0) assert(!record.admitted);
+    reading_flow = NULL;
+}
+static void concurrent_cache_readers(void) {
+    struct ss_flow flow = {.key = {.cookie = 91, .protocol = 6}, .id = 1,
+                          .epoch = 4, .publication = (1ULL << 2) | SA_ADMITTED,
+                          .route = {.decision = {.action = 2, .profile = 7}, .network_generation = 9}};
+    struct ss_lifetime token = {.alive = 1, .cookie = 91, .epoch = 4};
+    struct cc_entry entry = {.lock = 1, .cookie = 91, .epoch = 4, .id = 1,
+                             .sequence = 2, .node = &flow, .lifetime = &token};
+    struct cc_snapshot snapshot = {};
+    /* Другой читатель удерживает lock, опубликованные данные не меняются. */
+    assert(cc_read(&entry, &snapshot));
+    assert(snapshot.cookie == 91 && snapshot.id == 1 && snapshot.admission == 1);
+    /* Незавершенная публикация и отозванный lifetime остаются запрещенными. */
+    entry.sequence = 3;
+    assert(!cc_read(&entry, &snapshot));
+    entry.sequence = 4;
+    token.alive = 0;
+    assert(!cc_read(&entry, &snapshot));
+    token.alive = 1;
+    entry.retired = 1;
+    assert(!cc_read(&entry, &snapshot));
+    entry.retired = 0;
+    entry.cookie = 92;
+    assert(!cc_read(&entry, &snapshot));
+    entry.cookie = 91;
+    entry.node = NULL;
+    assert(!cc_read(&entry, &snapshot));
+}
+static struct ss_node *reading_wrapper;
+static struct cc_entry reading_cache;
+static struct flow_key reading_key;
+static struct ss_lifetime *reading_token;
+static struct ss_flow *nested_payload;
+static void acquire_during_payload_read(void) {
+    nested_payload = cc_acquire_admitted_flow(&reading_cache, &reading_key, reading_token);
+}
+static void expire_during_reference_read(void) {
+    reading_token->alive = 0;
+}
+static void replace_during_reference_read(void) {
+    reading_cache.sequence += 2;
+}
+static void retire_during_proof_read(void) {
+    struct ss_flow *flow = reading_cache.node;
+    assert(sa_retire(&flow->publication, sa_read(&flow->publication)));
+}
+static void concurrent_admitted_readers(void) {
+    struct model_socket socket = {.cookie = 96};
+    struct ss_state *state = ss_initialize_cookie(&socket, socket.cookie, 0, SS_PRESERVED, 0);
+    assert(state);
+    struct flow_key key = {.cookie = 96, .protocol = 17, .family = 4, .port = 443};
+    struct cached_route route = {.binding_epoch = 11};
+    struct ss_record record = {};
+    assert(!ss_freeze_for(state, state->table, &key, &route, &record));
+    reading_wrapper = ss_wrapper_acquire(state->table, &key);
+    assert(reading_wrapper);
+    struct ss_flow *canonical = ss_payload_acquire(reading_wrapper);
+    assert(canonical && sa_admit(&canonical->publication, canonical->publication));
+    reading_key = key;
+    reading_token = state->lifetime;
+    reading_cache = (struct cc_entry){.cookie=key.cookie, .epoch=canonical->epoch,
+        .node=canonical, .lifetime=reading_token, .id=record.id, .sequence=2};
+    nested_payload = NULL;
+    acquire_interleave = acquire_during_payload_read;
+    struct ss_flow *first = cc_acquire_admitted_flow(&reading_cache, &reading_key, reading_token);
+    /* Прием и отправка одного UDP-сокета читают одну неизменную authority. */
+    assert(first && nested_payload && first == nested_payload);
+    reading_cache.sequence = 3;
+    assert(!cc_acquire_admitted_flow(&reading_cache, &reading_key, reading_token));
+    reading_cache.sequence = 4;
+    reading_cache.retired = 1;
+    assert(!cc_acquire_admitted_flow(&reading_cache, &reading_key, reading_token));
+    reading_cache.retired = 0;
+    struct ss_lifetime foreign = *reading_token;
+    assert(!cc_acquire_admitted_flow(&reading_cache, &reading_key, &foreign));
+    reading_key.port++;
+    assert(!cc_acquire_admitted_flow(&reading_cache, &reading_key, reading_token));
+    reading_key.port--;
+    struct ss_request request = {.expected_epoch=canonical->epoch,
+        .expected_id=record.id, .confirm=3};
+    struct ss_record proof = record;
+    proof.admitted = 1;
+    reading_cache.admission = (record.id << 2) | SA_ADMITTED;
+    reading_cache.route = route;
+    /* Параллельный читатель не меняет снимок и не должен мешать приему. */
+    reading_cache.lock = 1;
+    assert(cc_proof(&reading_cache, &key, &request, &proof, 0) == 1);
+    assert(proof.admitted && reading_cache.lock == 1);
+    reading_cache.lock = 0;
+    __u64 sequence = reading_cache.sequence;
+    assert(!cc_sync_proof(&reading_cache, &key, &proof, canonical->epoch));
+    assert(reading_cache.sequence == sequence);
+    reading_cache.route.network_generation++;
+    assert(!cc_sync_proof(&reading_cache, &key, &proof, canonical->epoch));
+    assert(reading_cache.sequence == sequence + 2 &&
+           reading_cache.route.network_generation == proof.route.network_generation);
+    clock_interleave = expire_during_reference_read;
+    assert(cc_proof(&reading_cache, &key, &request, &proof, 0) < 0);
+    reading_token->alive = 1;
+    clock_interleave = replace_during_reference_read;
+    assert(cc_proof(&reading_cache, &key, &request, &proof, 0) < 0);
+    reading_cache.sequence |= 1;
+    assert(cc_proof(&reading_cache, &key, &request, &proof, 0) < 0);
+    reading_cache.sequence++;
+    request.expected_id++;
+    assert(cc_proof(&reading_cache, &key, &request, &proof, 0) < 0);
+    unsigned references = model_references(canonical);
+    acquire_interleave = expire_during_reference_read;
+    assert(!cc_acquire_admitted_flow(&reading_cache, &reading_key, reading_token));
+    assert(model_references(canonical) == references);
+    reading_token->alive = 1;
+    acquire_interleave = replace_during_reference_read;
+    assert(!cc_acquire_admitted_flow(&reading_cache, &reading_key, reading_token));
+    assert(model_references(canonical) == references);
+    request.expected_id = record.id;
+    clock_interleave = retire_during_proof_read;
+    assert(cc_proof(&reading_cache, &key, &request, &proof, 0) < 0);
+    assert((canonical->publication & 3) == SA_RETIRED);
+    bpf_obj_drop_impl(canonical, 0);
+    bpf_obj_drop_impl(first, 0);
+    bpf_obj_drop_impl(nested_payload, 0);
+    bpf_obj_drop_impl(reading_wrapper, 0);
+    reading_wrapper = NULL;
+    nested_payload = NULL;
+    cleanup(&socket);
+}
+
+static void logical_parent_proof_keeps_child_lifetime_bound(void) {
+    struct ss_lifetime parent_token = {.alive=1, .cookie=97, .epoch=2};
+    struct ss_lifetime child_token = {.alive=1, .cookie=98, .epoch=3};
+    struct ss_flow parent = {.key={.cookie=97, .protocol=6, .family=4, .port=443},
+        .epoch=2, .publication=(11ULL << 2) | SA_ADMITTED};
+    struct ss_flow child = {.key={.cookie=98, .protocol=6, .family=4, .port=443},
+        .epoch=3, .parent_cookie=97, .parent_epoch=2, .parent_id=11};
+    struct cc_entry cache = {.cookie=98, .epoch=3, .sequence=2,
+        .node=&child, .lifetime=&child_token, .logical_node=&parent,
+        .logical_lifetime=&parent_token};
+    struct ss_request request = {.expected_epoch=3, .expected_id=11, .confirm=3};
+    struct ss_record record = {};
+    assert(cc_proof(&cache, &parent.key, &request, &record, 1) == 1);
+    assert(record.id == 11 && record.admitted);
+    child.parent_id++;
+    assert(cc_proof(&cache, &parent.key, &request, &record, 1) < 0);
+    child.parent_id--;
+    child.parent_cookie++;
+    assert(cc_proof(&cache, &parent.key, &request, &record, 1) < 0);
+    child.parent_cookie--;
+    child.parent_epoch++;
+    assert(cc_proof(&cache, &parent.key, &request, &record, 1) < 0);
+    child.parent_epoch--;
+    parent_token.alive = 0;
+    assert(cc_proof(&cache, &parent.key, &request, &record, 1) < 0);
+    parent_token.alive = 1;
+    child_token.alive = 0;
+    assert(cc_proof(&cache, &parent.key, &request, &record, 1) < 0);
+    child_token.alive = 1;
+    request.expected_epoch++;
+    assert(cc_proof(&cache, &parent.key, &request, &record, 1) < 0);
+    request.expected_epoch--;
+    cache.sequence |= 1;
+    assert(cc_proof(&cache, &parent.key, &request, &record, 1) < 0);
+}
+
 int main(void) {
     preserved_adoption();
     payload_gc();
+    admission_during_payload_read();
+    concurrent_cache_readers();
+    concurrent_admitted_readers();
+    logical_parent_proof_keeps_child_lifetime_bound();
     puts("PAYLOAD_MODEL_PASS preserved=same-token gc=terminal nested-kptr=model-only");
 }

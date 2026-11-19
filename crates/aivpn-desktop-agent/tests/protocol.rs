@@ -3,6 +3,23 @@ use aivpn_desktop_policy::{Owner, Platform, ProfileStatus};
 use std::num::NonZeroU64;
 
 #[test]
+fn worker_start_has_its_own_deadline_without_extending_ordinary_queries() {
+    let connection =
+        aivpn_desktop_agent::connection::ConnectionDocument::from_json(br#"{"s":"192.0.2.1:443"}"#)
+            .unwrap();
+    let start = Request::new(
+        NonZeroU64::MIN,
+        Command::StartProfile {
+            profile: "selected".into(),
+            connection,
+        },
+    );
+    assert_eq!(start.response_timeout(), std::time::Duration::from_secs(30));
+    let status = Request::new(NonZeroU64::MIN, Command::Status {});
+    assert_eq!(status.response_timeout(), std::time::Duration::from_secs(5));
+}
+
+#[test]
 fn request_roundtrip_has_a_single_version_and_nonzero_id() {
     let request = Request::new(NonZeroU64::new(42).unwrap(), Command::ListProfiles {});
     let bytes = request.to_json().unwrap();
@@ -92,6 +109,28 @@ fn control_messages_do_not_need_process_ids_or_secret_configuration() {
 }
 
 #[test]
+fn start_profile_does_not_expose_secrets_or_accept_a_server_side_file_path() {
+    use aivpn_desktop_agent::connection::{ConnectionDocument, WorkerConfiguration};
+    let connection =
+        ConnectionDocument::from_json(br#"{"s":"192.0.2.1:443","p":"private-regression-key"}"#)
+            .unwrap();
+    let request = Request::new(
+        NonZeroU64::MIN,
+        Command::StartProfile {
+            profile: "one".into(),
+            connection,
+        },
+    );
+    assert!(!format!("{request:?}").contains("private-regression-key"));
+    let parsed = Request::from_json(&request.to_json().unwrap()).unwrap();
+    let Command::StartProfile { connection, .. } = parsed.command() else {
+        panic!("Неверная команда")
+    };
+    assert!(WorkerConfiguration::from_document(connection).is_ok());
+    assert!(Request::from_json(br#"{"version":1,"id":1,"command":{"method":"start_profile","profile":"one","connection":{},"file":"/etc/shadow"}}"#).is_err());
+}
+
+#[test]
 fn profile_readiness_is_returned_without_worker_authority_or_secrets() {
     let profile = ProfileStatus {
         id: "profile".into(),
@@ -101,6 +140,10 @@ fn profile_readiness_is_returned_without_worker_authority_or_secrets() {
         ready_ipv4: true,
         ready_ipv6: false,
         assignment_generation: 7,
+        session_id: None,
+        registration_key: None,
+        ipv4: Some("10.67.0.2".parse().unwrap()),
+        ipv6: None,
     };
     let response = Response::success(
         NonZeroU64::MIN,
@@ -119,6 +162,49 @@ fn profile_readiness_is_returned_without_worker_authority_or_secrets() {
 }
 
 #[test]
+fn desktop_management_preserves_the_existing_maximum_management_body() {
+    use aivpn_desktop_agent::administration::{CommandText, ReplyText, SessionQuery};
+    use base64::Engine;
+    let body = base64::engine::general_purpose::STANDARD.encode(vec![7; 512 * 1024]);
+    let line = format!("mgmt:1:/api/v1/fixture:{body}");
+    let request = Request::new(
+        NonZeroU64::MIN,
+        Command::SessionAdmin {
+            profile: "selected".into(),
+            assignment_generation: NonZeroU64::MIN,
+            session_id: [1; 16],
+            query: SessionQuery::Execute {
+                command: CommandText::new(line.clone()).unwrap(),
+            },
+        },
+    );
+    let encoded = request
+        .to_json()
+        .expect("Полный объем управления должен проходить через службу");
+    let decoded = Request::from_json(&encoded).unwrap();
+    let Command::SessionAdmin {
+        query: SessionQuery::Execute { command },
+        ..
+    } = decoded.command()
+    else {
+        panic!("Неверная команда")
+    };
+    assert_eq!(command.as_str(), line);
+    assert!(!format!("{request:?}").contains("mgmt:1:/api/v1/fixture:"));
+    let response = Response::success(
+        request.id(),
+        Reply::SessionReply {
+            output: ReplyText::new(format!("200:{body}")).unwrap(),
+        },
+    );
+    let decoded = Response::from_json(&response.to_json().unwrap()).unwrap();
+    assert!(
+        matches!(decoded.result(), Outcome::Ok { reply: Reply::SessionReply { output } } if output.as_str() == format!("200:{body}"))
+    );
+    assert!(!format!("{response:?}").contains("200:"));
+}
+
+#[test]
 fn a_maximum_size_policy_fits_inside_its_control_envelope() {
     use aivpn_desktop_policy::*;
     let authority = Authority {
@@ -126,6 +212,7 @@ fn a_maximum_size_policy_fits_inside_its_control_envelope() {
         machine_admin: false,
     };
     let mut document = PolicyDocument {
+        split_enabled: true,
         version: 1,
         id: "maximum".into(),
         generation: 1,

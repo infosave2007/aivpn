@@ -59,13 +59,13 @@ int record_incoming_datagram(struct __sk_buff *packet) {
         }
 #endif
         __builtin_memset(&work->resolution.proposed, 0, sizeof(work->resolution.proposed));
-        int allowed = !ar_desired(state, &work->key, &work->resolution.proposed, &work->resolution.companion) &&
+        int allowed = !ar_desired(state, &work->key, &work->resolution.proposed, route_companion(state, socket)) &&
                       work->resolution.proposed.decision.action == 0 && !slot;
         __sync_lock_test_and_set(&work->busy, 0);
         return allowed;
     }
     int allowed = 0;
-    if (route_evaluate(state, work, 0) || !work->resolved.flow.id)
+    if (route_evaluate(state, work, 0, route_companion(state, socket)) || !work->resolved.flow.id)
         goto done;
     struct cached_route *route = &work->resolved.flow.route;
     if (route->decision.action == 0) {
@@ -90,7 +90,10 @@ int record_incoming_datagram(struct __sk_buff *packet) {
     }
 done:
 #ifdef AP_BINDING_SNAPSHOT
-    if (allowed)
+    /* У SYSTEM-ответа исходящий адрес и интерфейс определяет первая отправка. */
+    if (allowed && (state->kind == SS_PRESERVED ||
+                    work->resolved.flow.route.decision.action != 0 ||
+                    work->resolved.flow.route.system_device))
         allowed = ar_admit(&work->key, &work->resolved, &work->request);
 #endif
     if (allowed)

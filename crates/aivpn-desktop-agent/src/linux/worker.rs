@@ -1,19 +1,31 @@
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 
 mod filter;
 
 /// Доверенный код вызывает это до чтения профиля и пакетов, после снятия UID и capabilities.
-/// Единственный Unix-сокет остается соединенным с root-службой. Ограничения необратимы.
+/// Единственный внешний Unix-канал остается соединенным с root-службой. Ограничения необратимы.
 pub fn restrict_packet_worker(control: BorrowedFd<'_>) -> io::Result<()> {
+    initialize_packet_worker(control, || Ok(()))
+}
+
+/// Доверенная инициализация runtime завершается до seccomp и до чтения профиля.
+/// Новые внутренние stream-пары не имеют имени и принадлежат этому же процессу.
+pub fn initialize_packet_worker<T>(
+    control: BorrowedFd<'_>,
+    initialize: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
     require_unprivileged_identity()?;
     require_root_control(control)?;
     set_process_flag(libc::PR_SET_DUMPABLE, 0)?;
     set_process_flag(libc::PR_SET_NO_NEW_PRIVS, 1)?;
-    require_safe_descriptors(control.as_raw_fd())?;
-    filter::install()
+    require_safe_descriptors(control.as_raw_fd(), false)?;
+    let runtime = initialize()?;
+    require_safe_descriptors(control.as_raw_fd(), true)?;
+    filter::install()?;
+    Ok(runtime)
 }
 
 fn require_unprivileged_identity() -> io::Result<()> {
@@ -74,6 +86,27 @@ fn require_root_control(descriptor: BorrowedFd<'_>) -> io::Result<()> {
     Ok(())
 }
 
+/// Дополнительный канал должен принадлежать той же службе, что и начальный control.
+pub fn administration_stream(
+    descriptor: OwnedFd,
+    service_pid: std::num::NonZeroU32,
+) -> io::Result<UnixStream> {
+    require_root_control(descriptor.as_fd())?;
+    let stream = UnixStream::from(descriptor);
+    let credentials = crate::unix::LocalStream::new(stream.try_clone()?).peer_credentials()?;
+    if credentials.pid != service_pid {
+        return Err(denied("Канал управления принадлежит другой службе"));
+    }
+    // std включает O_NONBLOCK через ioctl, который запрещен фильтром работника.
+    let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stream)
+}
+
 fn set_process_flag(option: libc::c_int, value: libc::c_ulong) -> io::Result<()> {
     if unsafe { libc::prctl(option, value, 0, 0, 0) } < 0 {
         return Err(io::Error::last_os_error());
@@ -81,7 +114,7 @@ fn set_process_flag(option: libc::c_int, value: libc::c_ulong) -> io::Result<()>
     Ok(())
 }
 
-fn require_safe_descriptors(control: RawFd) -> io::Result<()> {
+fn require_safe_descriptors(control: RawFd, runtime_initialized: bool) -> io::Result<()> {
     for entry in fs::read_dir("/proc/thread-self/fd")? {
         let descriptor = entry?
             .file_name()
@@ -89,7 +122,59 @@ fn require_safe_descriptors(control: RawFd) -> io::Result<()> {
             .and_then(|name| name.parse::<RawFd>().ok())
             .ok_or_else(|| denied("Не удалось проверить дескриптор работника"))?;
         if descriptor != control {
-            require_safe_descriptor(descriptor)?;
+            if runtime_initialized && socket_domain(descriptor)? == Some(libc::AF_UNIX) {
+                require_private_wakeup(descriptor)?;
+            } else {
+                require_safe_descriptor(descriptor)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_private_wakeup(descriptor: RawFd) -> io::Result<()> {
+    if socket_property(descriptor, libc::SO_TYPE)? != libc::SOCK_STREAM {
+        return Err(denied("Недопустимый внутренний сокет runtime"));
+    }
+    let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of_val(&peer) as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            descriptor,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut peer as *mut libc::ucred).cast(),
+            &mut length,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if length as usize != std::mem::size_of_val(&peer)
+        || peer.pid != unsafe { libc::getpid() }
+        || peer.uid != unsafe { libc::geteuid() }
+        || peer.gid != unsafe { libc::getegid() }
+    {
+        return Err(denied("Внутренний сокет runtime связан с другим процессом"));
+    }
+    for remote in [false, true] {
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        let mut length = std::mem::size_of_val(&address) as libc::socklen_t;
+        let pointer = (&mut address as *mut libc::sockaddr_un).cast();
+        let status = unsafe {
+            if remote {
+                libc::getpeername(descriptor, pointer, &mut length)
+            } else {
+                libc::getsockname(descriptor, pointer, &mut length)
+            }
+        };
+        if status < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if address.sun_family as libc::c_int != libc::AF_UNIX
+            || length as usize != std::mem::offset_of!(libc::sockaddr_un, sun_path)
+        {
+            return Err(denied("Внутренний сокет runtime имеет внешний адрес"));
         }
     }
     Ok(())
@@ -151,6 +236,19 @@ fn denied(message: &'static str) -> io::Error {
 mod tests {
     use super::*;
     use std::os::fd::AsFd;
+
+    #[test]
+    fn anonymous_runtime_wakeup_does_not_authorize_inherited_or_named_unix_sockets() {
+        let (first, _second) = UnixStream::pair().unwrap();
+        assert!(require_private_wakeup(first.as_raw_fd()).is_ok());
+        assert!(require_safe_descriptor(first.as_raw_fd()).is_err());
+        let listener = std::os::unix::net::UnixListener::bind("").unwrap();
+        assert!(require_private_wakeup(listener.as_raw_fd()).is_err());
+        let client = UnixStream::connect_addr(&listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        assert!(require_private_wakeup(client.as_raw_fd()).is_err());
+        assert!(require_private_wakeup(server.as_raw_fd()).is_err());
+    }
     #[test]
     fn identity_must_be_nonroot_and_fully_dropped() {
         assert!(require_uniform_identity(1000, 1000, 1000).is_ok());

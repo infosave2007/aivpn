@@ -164,6 +164,7 @@ fn inputs(path: &Path, namespace: [u8; 16]) -> (ProfileCatalog, PolicyRegistry, 
     catalog.set_global_dns(&profile, &authority).unwrap();
     let mut registry = PolicyRegistry::new(Platform::Linux);
     let document = PolicyDocument {
+        split_enabled: true,
         version: 1,
         id: "prepared-executable".into(),
         generation: 1,

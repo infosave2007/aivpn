@@ -1,46 +1,28 @@
 #pragma once
-#include "route-version.h"
-
-struct cc_entry {
-    __u32 lock, retired;
-    struct cached_route route;
-    __u64 cookie, epoch, id;
-    struct ss_lifetime __kptr *lifetime;
-    __u64 admission, sequence;
-    struct ss_flow __kptr *node;
-    struct ss_flow __kptr *logical_node;
-    struct ss_lifetime __kptr *logical_lifetime;
-    struct flow_key logical_key;
-    __u32 kind, reserved;
-};
-struct cc_snapshot {
-    struct cached_route route;
-    __u64 cookie, epoch, id;
-    __u32 alive, admission;
-};
+#include "snapshot-cache-read.h"
 
 static __noinline int cc_proof(struct cc_entry *entry, const struct flow_key *key,
                                const struct ss_request *request, struct ss_record *out, int logical) {
-    if (__sync_val_compare_and_swap(&entry->lock, 0, 1)) return -1;
+    bpf_rcu_read_lock();
+    int result = -1;
+    __u64 version = route_version_read(&entry->sequence);
+    if (version & 1) goto done;
     struct ss_lifetime *token = logical ? entry->logical_lifetime : entry->lifetime;
     struct ss_flow *node = logical ? entry->logical_node : entry->node;
     __u64 epoch = entry->epoch;
     struct ss_lifetime *child = entry->lifetime;
     struct ss_flow *child_flow = entry->node;
-    struct flow_key exact_key;
-    ss_copy_key(&exact_key, key);
     int retired = entry->retired;
-    __sync_lock_test_and_set(&entry->lock, 0);
     if (retired || epoch != request->expected_epoch ||
         !child || !child->alive || child->epoch != epoch ||
         !token || !node || !token->alive ||
-        token->cookie != exact_key.cookie ||
+        token->cookie != key->cookie ||
         node->epoch != token->epoch || (!logical && token->epoch != epoch) ||
-        ss_key_order(&node->key, &exact_key)) return -1;
+        ss_key_order(&node->key, key)) goto done;
     if (logical && (!child_flow || child_flow->parent_cookie != token->cookie ||
-        child_flow->parent_epoch != token->epoch || (child_flow->parent_id != request->expected_id && request->confirm == 3))) return -1;
+        child_flow->parent_epoch != token->epoch || (child_flow->parent_id != request->expected_id && request->confirm == 3))) goto done;
     __u64 word = sa_read(&node->publication);
-    if (!sa_stable(word)) return 2;
+    if (!sa_stable(word)) { result = 2; goto done; }
     struct cached_route expected = {};
     if (request->confirm == 3) ss_copy_route(&expected, &out->route);
     ss_copy_route(&out->route, &node->route);
@@ -50,32 +32,37 @@ static __noinline int cc_proof(struct cc_entry *entry, const struct flow_key *ke
     out->parent_cookie = node->parent_cookie;
     out->source_port = node->source_port;
     __builtin_memcpy(out->system_source, node->system_source, 16);
-    if (word != sa_read(&node->publication)) return -1;
+    if (word != sa_read(&node->publication) || version != route_version_read(&entry->sequence)) goto done;
     if (request->confirm == 3) {
         if (out->id != request->expected_id || !route_choice_equal(&expected, &out->route) ||
             expected.network_generation != out->route.network_generation ||
             expected.system_device != out->route.system_device ||
-            !sa_admit(&node->publication, word)) return -1;
+            !sa_admit(&node->publication, word)) goto done;
         word |= SA_ADMITTED;
     }
-    if (!token->alive || !child->alive) return -1;
+    if (!token->alive || !child->alive) goto done;
     out->admitted = (word & 3) == SA_ADMITTED;
     if (out->admitted) ss_touch(node, SS_NOW());
-    return 1;
-}
-
-static __always_inline int cc_parent_admitted(struct ss_flow *parent, struct ss_lifetime *token,
-                                               const struct ss_flow *child, const struct cached_route *route) {
-    if (!parent || !token || !token->alive || parent->epoch != token->epoch ||
-        parent->key.cookie != token->cookie || child->parent_cookie != token->cookie || child->parent_epoch != token->epoch) return 0;
-    __u64 word = sa_read(&parent->publication);
-    return word == ((child->parent_id << 2) | SA_ADMITTED) &&
-           route_choice_equal(&parent->route, route) &&
-           word == sa_read(&parent->publication) && token->alive;
+    if (token->alive && child->alive && word == sa_read(&node->publication) &&
+        version == route_version_read(&entry->sequence)) result = 1;
+done:
+    bpf_rcu_read_unlock();
+    return result;
 }
 
 static __noinline int cc_sync_proof(struct cc_entry *entry, const struct flow_key *key,
                                     const struct ss_record *record, __u64 epoch) {
+    __u64 version = route_version_read(&entry->sequence);
+    __u64 admission = __sync_fetch_and_add(&entry->admission, 0);
+    /* Подтвержденный снимок не требует новой публикации на каждом пакете. */
+    if (!(version & 1) && !entry->retired && entry->cookie == key->cookie &&
+        entry->epoch == epoch && entry->id == record->id &&
+        (admission >> 2) == record->id && (admission & 3) < SA_RETIRED &&
+        (!record->admitted || (admission & 3) == SA_ADMITTED) &&
+        route_choice_equal(&entry->route, &record->route) &&
+        entry->route.network_generation == record->route.network_generation &&
+        entry->route.system_device == record->route.system_device &&
+        version == route_version_read(&entry->sequence)) return 0;
     if (__sync_val_compare_and_swap(&entry->lock, 0, 1)) return -1;
     int result = -1;
     if (!entry->retired && entry->cookie == key->cookie && entry->epoch == epoch &&
@@ -90,30 +77,6 @@ static __noinline int cc_sync_proof(struct cc_entry *entry, const struct flow_ke
     }
     __sync_lock_test_and_set(&entry->lock, 0);
     return result;
-}
-
-static __noinline int cc_read(struct cc_entry *entry, struct cc_snapshot *out) {
-    if (__sync_val_compare_and_swap(&entry->lock, 0, 1)) return 0;
-    struct ss_flow *node = entry->node;
-    struct ss_lifetime *token = entry->lifetime;
-    out->cookie = entry->cookie;
-    out->epoch = entry->epoch;
-    struct ss_flow *parent = entry->logical_node;
-    struct ss_lifetime *parent_token = entry->logical_lifetime;
-    int retired = entry->retired;
-    __sync_lock_test_and_set(&entry->lock, 0);
-    if (retired || !node || !token || !token->alive ||
-        token->cookie != out->cookie || node->key.cookie != out->cookie ||
-        token->epoch != out->epoch || node->epoch != out->epoch)
-        return 0;
-    __u64 word = sa_read(&node->publication);
-    if (!sa_stable(word)) return 0;
-    ss_copy_route(&out->route, &node->route);
-    out->id = word >> 2;
-    out->admission = (word & 3) == SA_ADMITTED ||
-                     (node->parent_id && cc_parent_admitted(parent, parent_token, node, &out->route));
-    out->alive = token->alive;
-    return word == sa_read(&node->publication) && out->alive;
 }
 
 static __noinline int cc_unchanged(struct cc_entry *entry, const struct flow_key *key,

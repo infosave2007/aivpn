@@ -20,6 +20,31 @@ use std::{
 };
 
 const CAPTURE: &[&CStr] = &[
+    c"release_lookup_task",
+    c"lookup_file_free",
+    c"lookup_fs_free",
+    c"lookup_context_sys_exit",
+    c"lookup_fdget",
+    c"lookup_socket_clone",
+    c"lookup_exec_open",
+    c"lookup_walk_begin",
+    c"lookup_directory_begin",
+    c"lookup_directory_walk",
+    c"lookup_directory_end",
+    c"lookup_pwd_begin",
+    c"lookup_pwd_end",
+    c"lookup_root_begin",
+    c"lookup_root_end",
+    c"lookup_fs_copy_begin",
+    c"lookup_fs_copy_end",
+    c"lookup_walk_segment",
+    c"lookup_fast_component",
+    c"lookup_open_component",
+    c"lookup_follow_link",
+    c"lookup_magic_link",
+    c"lookup_walk_end",
+    c"lookup_exec_opened",
+    c"lookup_exec_finished",
     c"prepare_socket",
     c"inherit_process",
     c"capture_exec_begin",
@@ -31,6 +56,8 @@ const CAPTURE: &[&CStr] = &[
 #[derive(Clone, Copy)]
 enum Role {
     Trace,
+    SysExit,
+    FdSession,
     Cgroup(u32),
     Netfilter(u32, u32, i32),
 }
@@ -45,7 +72,13 @@ fn hooks() -> Vec<Hook> {
         .iter()
         .map(|&name| Hook {
             name,
-            role: Role::Trace,
+            role: if name == c"lookup_fdget" {
+                Role::FdSession
+            } else if name == c"lookup_context_sys_exit" {
+                Role::SysExit
+            } else {
+                Role::Trace
+            },
         })
         .collect();
     for name in [
@@ -239,6 +272,41 @@ pub struct InitializingKernel {
     core: [u8; 32],
 }
 impl InitializingKernel {
+    pub(super) fn retirement_pins(&self) -> io::Result<Vec<super::retirement::Pin>> {
+        use super::retirement::{Base, Kind, Pin};
+        let journal = self.pins.journal()?;
+        journal.available()?;
+        if journal.record.phase != Phase::Completed {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let mut pins = Vec::new();
+        for (name, expected) in &journal.record.claims {
+            let relative = CString::new(name.as_str()).map_err(|_| invalid_object())?;
+            let info = ObjectInfo::read(&open_pin(self.pins.directory(), &relative)?)?;
+            if fingerprint(&relative, &info)? != *expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Изменена идентичность pin {name}"),
+                ));
+            }
+            let kind = if name.starts_with("links/") {
+                Kind::RootLink
+            } else if name.starts_with("programs/") {
+                Kind::Program
+            } else {
+                Kind::Map
+            };
+            pins.push(Pin::capture(
+                Base::Routes,
+                journal.record.namespace,
+                name.clone(),
+                kind,
+                info.words[1],
+            )?);
+        }
+        Ok(pins)
+    }
+
     pub(super) fn create(namespace: [u8; 16], store: StateDirectory) -> io::Result<Self> {
         let journal = Journal::reserve(store, namespace)?;
         let mut pins = PinTransaction::create_initializing(namespace, journal)?;
@@ -402,8 +470,11 @@ impl InitializingKernel {
     }
     fn resources_digest(&self, core: bool) -> io::Result<[u8; 32]> {
         let mut info = BTreeMap::new();
+        let first_consumer = format!("links/root_{:02}", CAPTURE.len());
         for (name, fd) in &self.resources {
-            if core && name.to_bytes().starts_with(b"links/") && name.to_bytes() >= b"links/root_06"
+            if core
+                && name.to_bytes().starts_with(b"links/")
+                && name.to_bytes() >= first_consumer.as_bytes()
             {
                 continue;
             }
@@ -489,6 +560,7 @@ impl InitializingKernel {
 
 unsafe extern "C" {
     fn ar_attach_capture(program: i32) -> i32;
+    fn ar_attach_fd_session(program: i32) -> i32;
     fn ar_attach_cgroup(program: i32, cgroup: i32, role: u32) -> i32;
     fn ar_attach_netfilter(program: i32, family: u32, hook: u32, priority: i32) -> i32;
     fn ar_verify_root_link(
@@ -506,7 +578,8 @@ impl Hook {
     fn attach(self, program: i32, cgroup: i32) -> i32 {
         unsafe {
             match self.role {
-                Role::Trace => ar_attach_capture(program),
+                Role::Trace | Role::SysExit => ar_attach_capture(program),
+                Role::FdSession => ar_attach_fd_session(program),
                 Role::Cgroup(role) => ar_attach_cgroup(program, cgroup, role),
                 Role::Netfilter(family, hook, priority) => {
                     ar_attach_netfilter(program, family, hook, priority)
@@ -517,6 +590,8 @@ impl Hook {
     fn verify(self, link: i32, program: u32, cgroup: u64) -> io::Result<()> {
         let (kind, arg, family, hook, priority) = match self.role {
             Role::Trace => (0, 0, 0, 0, 0),
+            Role::SysExit => (4, 0, 0, 0, 0),
+            Role::FdSession => (3, 0, 0, 0, 0),
             Role::Cgroup(role) => (1, role, 0, 0, 0),
             Role::Netfilter(f, h, p) => (2, 0, f, h, p),
         };

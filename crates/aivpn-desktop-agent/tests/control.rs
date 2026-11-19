@@ -11,6 +11,7 @@ use std::rc::Rc;
 struct Records {
     committed: Option<Vec<u8>>,
     pending: Option<Vec<u8>>,
+    dns: Option<Vec<u8>>,
     fault: Option<&'static str>,
     events: Vec<String>,
 }
@@ -22,6 +23,172 @@ fn key() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     format!("local-profile-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+#[test]
+fn machine_decommission_is_authorized_durable_and_terminal_for_all_users() {
+    let store = Store::default();
+    let mut service = open(store.clone(), true);
+    let reply = call(
+        &mut service,
+        0,
+        Command::RegisterProfile {
+            owner: user(1000).user,
+            registration_key: key(),
+            consumers: vec![user(1001).user],
+        },
+    );
+    let profile = match reply.into_result() {
+        Outcome::Ok {
+            reply: Reply::Registered { profile },
+        } => profile,
+        other => panic!("{other:?}"),
+    };
+    assert!(matches!(
+        call(
+            &mut service,
+            0,
+            Command::SetGlobalDns {
+                profile: profile.clone(),
+                acknowledge_outage: true,
+            }
+        )
+        .result(),
+        Outcome::Ok { .. }
+    ));
+    for uid in [1000, 1001] {
+        assert!(matches!(
+            call(
+                &mut service,
+                uid,
+                Command::ApplyPolicy {
+                    document: policy(uid, &profile),
+                    expected_generation: None,
+                }
+            )
+            .result(),
+            Outcome::Ok { .. }
+        ));
+    }
+    let decommission = || {
+        Request::from_json(br#"{"version":1,"id":1,"command":{"method":"decommission"}}"#).unwrap()
+    };
+    let before = store.0.borrow().committed.clone();
+    assert!(
+        !serde_json::from_slice::<serde_json::Value>(before.as_ref().unwrap())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("decommissioned")
+    );
+    let serial = service.state().serial();
+    store.0.borrow_mut().events.clear();
+    expect_error(
+        service.handle(&user(1000), decommission()),
+        ErrorCode::AccessDenied,
+    );
+    assert_eq!(service.state().serial(), serial);
+    assert_eq!(store.0.borrow().committed, before);
+    assert!(store.0.borrow().events.is_empty());
+    assert!(matches!(
+        service.handle(&user(0), decommission()).result(),
+        Outcome::Ok {
+            reply: Reply::Done {}
+        }
+    ));
+    assert!(service.state().policies().policies().next().is_none());
+    assert!(service
+        .state()
+        .profiles()
+        .list(&user(0))
+        .unwrap()
+        .is_empty());
+    assert_eq!(service.state().profiles().global_dns_profile(), None);
+    let serial = service.state().serial();
+    store.0.borrow_mut().events.clear();
+    assert!(matches!(
+        service.handle(&user(0), decommission()).result(),
+        Outcome::Ok { .. }
+    ));
+    assert_eq!(service.state().serial(), serial);
+    assert!(store.0.borrow().events.is_empty());
+    drop(service);
+    let mut service = open(store.clone(), true);
+    let forbidden = Command::RegisterProfile {
+        owner: user(1001).user,
+        registration_key: key(),
+        consumers: vec![],
+    };
+    expect_error(call(&mut service, 1001, forbidden), ErrorCode::Conflict);
+    let committed = store.0.borrow().committed.clone().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&committed).unwrap();
+    assert_eq!(value["decommissioned"], true);
+}
+
+#[test]
+fn decommission_cannot_skip_a_live_session_or_claim_success_after_a_storage_fault() {
+    let decommission = || {
+        Request::from_json(br#"{"version":1,"id":1,"command":{"method":"decommission"}}"#).unwrap()
+    };
+    let store = Store::default();
+    let mut service = open(store.clone(), true);
+    let profile = registered(&mut service, 1000);
+    let lease = service
+        .begin_profile_session(&profile, &user(1000))
+        .unwrap();
+    let serial = service.state().serial();
+    expect_error(
+        service.handle(&user(0), decommission()),
+        ErrorCode::Conflict,
+    );
+    assert_eq!(service.state().serial(), serial);
+    service.disconnect_profile_session(&lease).unwrap();
+    store.0.borrow_mut().fault = Some("committed");
+    expect_error(service.handle(&user(0), decommission()), ErrorCode::Storage);
+    assert!(store
+        .0
+        .borrow()
+        .events
+        .last()
+        .is_some_and(|event| event == "block"));
+    drop(service);
+    store.0.borrow_mut().fault = None;
+    let mut recovered = open(store.clone(), true);
+    assert!(matches!(
+        recovered.handle(&user(0), decommission()).result(),
+        Outcome::Ok { .. }
+    ));
+    assert!(recovered
+        .state()
+        .profiles()
+        .list(&user(0))
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn decommission_marker_cannot_hide_remaining_profiles() {
+    let store = Store::default();
+    let mut service = open(store.clone(), true);
+    registered(&mut service, 1000);
+    drop(service);
+    let mut value: serde_json::Value =
+        serde_json::from_slice(store.0.borrow().committed.as_ref().unwrap()).unwrap();
+    value["decommissioned"] = serde_json::json!(true);
+    store.0.borrow_mut().committed = Some(serde_json::to_vec(&value).unwrap());
+    store.0.borrow_mut().events.clear();
+    assert!(Control::open(
+        Platform::Linux,
+        [2; 16],
+        store.clone(),
+        Backend {
+            records: store.clone(),
+            fail: Rc::default(),
+            supported: true,
+        }
+    )
+    .is_err());
+    assert_eq!(store.0.borrow().events, ["block"]);
 }
 
 #[test]
@@ -209,6 +376,7 @@ impl ControlStore for Store {
         Ok(match file {
             StateFile::Committed => &state.committed,
             StateFile::Pending => &state.pending,
+            StateFile::DnsJournal => &state.dns,
         }
         .clone())
     }
@@ -217,6 +385,7 @@ impl ControlStore for Store {
         let name = match file {
             StateFile::Committed => "committed",
             StateFile::Pending => "pending",
+            StateFile::DnsJournal => "dns",
         };
         state.events.push(name.into());
         if state.fault == Some("before_pending") && name == "pending" {
@@ -225,6 +394,7 @@ impl ControlStore for Store {
         match file {
             StateFile::Committed => state.committed = Some(bytes.into()),
             StateFile::Pending => state.pending = Some(bytes.into()),
+            StateFile::DnsJournal => state.dns = Some(bytes.into()),
         }
         if state.fault == Some(name) {
             return Err(io::Error::other("fault after rename"));
@@ -491,7 +661,7 @@ impl<S: aivpn_desktop_agent::control::ControlStore> RoutingBackend<S> for Backen
     }
     fn install(
         &mut self,
-        _store: &S,
+        _store: &mut S,
         desired: &ControlState,
         _live_profiles: &ProfileCatalog,
     ) -> io::Result<()> {
@@ -809,6 +979,7 @@ fn registered(service: &mut Control<Store, Backend>, uid: u32) -> String {
 
 fn policy(uid: u32, profile: &str) -> PolicyDocument {
     PolicyDocument {
+        split_enabled: true,
         version: 1,
         id: "apps".into(),
         generation: 1,
@@ -1071,4 +1242,89 @@ fn broken_or_unrelated_metadata_is_rejected_without_reset() {
         supported: true,
     };
     assert!(Control::open(Platform::Linux, [2; 16], store, backend).is_err());
+}
+
+#[test]
+fn split_switch_survives_service_reload_without_losing_saved_rules() {
+    let store = Store::default();
+    let mut service = open(store.clone(), true);
+    let profile = match call(
+        &mut service,
+        1000,
+        Command::RegisterProfile {
+            owner: user(1000).user,
+            registration_key: key(),
+            consumers: vec![],
+        },
+    )
+    .into_result()
+    {
+        Outcome::Ok {
+            reply: Reply::Registered { profile },
+        } => profile,
+        other => panic!("{other:?}"),
+    };
+    assert!(matches!(
+        call(
+            &mut service,
+            0,
+            Command::SetGlobalDns {
+                profile: profile.clone(),
+                acknowledge_outage: true
+            }
+        )
+        .result(),
+        Outcome::Ok { .. }
+    ));
+    let original = policy(1000, &profile);
+    let mut doc = original.clone();
+    for (generation, enabled) in [(1, true), (2, false), (3, true)] {
+        doc.generation = generation;
+        doc.split_enabled = enabled;
+        assert!(matches!(
+            call(
+                &mut service,
+                1000,
+                Command::ApplyPolicy {
+                    document: doc.clone(),
+                    expected_generation: (generation > 1).then_some(generation - 1)
+                }
+            )
+            .result(),
+            Outcome::Ok { .. }
+        ));
+        drop(service);
+        service = open(store.clone(), true);
+        match call(
+            &mut service,
+            1000,
+            Command::GetPolicy {
+                owner: user(1000).user,
+            },
+        )
+        .into_result()
+        {
+            Outcome::Ok {
+                reply:
+                    Reply::Policy {
+                        document: Some(restored),
+                    },
+            } => {
+                assert_eq!(restored.split_enabled, enabled);
+                assert_eq!(restored.rules, original.rules);
+                assert_eq!(restored.default_action, original.default_action);
+            }
+            other => panic!("{other:?}"),
+        }
+        let restored = service.state().policies().get(&user(1000).user).unwrap();
+        if !enabled {
+            assert!(restored.effective_document().rules.is_empty());
+            assert_eq!(
+                restored.effective_document().default_action,
+                Action::Vpn {
+                    profile: profile.clone()
+                }
+            );
+        }
+    }
 }

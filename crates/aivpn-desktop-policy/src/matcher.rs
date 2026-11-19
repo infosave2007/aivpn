@@ -27,7 +27,7 @@ pub(crate) fn unresolved_identity(
 }
 
 fn requires_identity(policy: &Policy, destination: IpAddr, inherited: bool) -> bool {
-    for (index, rule) in policy.document.rules.iter().enumerate() {
+    for (index, rule) in policy.effective_document.rules.iter().enumerate() {
         if !network_matches(policy, index, destination) {
             continue;
         }
@@ -48,7 +48,7 @@ fn origin_matches(
     destination: IpAddr,
 ) -> bool {
     policy
-        .document
+        .effective_document
         .rules
         .iter()
         .enumerate()
@@ -97,7 +97,7 @@ pub(crate) fn select(
 ) -> Result<Option<(usize, usize)>, ()> {
     let origin = nearest_origin(policy, process, ancestors, destination)?;
     Ok(policy
-        .document
+        .effective_document
         .rules
         .iter()
         .enumerate()

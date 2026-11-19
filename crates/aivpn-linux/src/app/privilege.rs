@@ -65,6 +65,48 @@ fn is_trusted_system_binary(path: &std::path::Path) -> bool {
             })
         })
 }
+
+/// Общий DNS меняет администратор. Передаем только аргументы CLI, без оболочки.
+pub(super) async fn set_shared_dns(
+    profile: Option<&str>,
+    acknowledge_outage: bool,
+) -> Result<(), String> {
+    let control = [
+        "/usr/bin/aivpn-app-control",
+        "/usr/local/bin/aivpn-app-control",
+    ]
+    .into_iter()
+    .map(std::path::Path::new)
+    .find(|path| is_trusted_system_binary(path))
+    .ok_or("Для общего DNS нужен установленный системный aivpn-app-control")?;
+    let pkexec = std::path::Path::new("/usr/bin/pkexec");
+    if !is_trusted_system_binary(pkexec) {
+        return Err("Не найден системный запрос административных прав pkexec".into());
+    }
+    let mut command = tokio::process::Command::new(pkexec);
+    command.kill_on_drop(true);
+    command.arg(control).arg("dns");
+    match profile {
+        Some(profile) if acknowledge_outage => {
+            command.arg("set").arg(profile).arg("--acknowledge-outage");
+        }
+        Some(_) => return Err("Подтвердите ограничение общего DNS".into()),
+        None => {
+            command.arg("clear");
+        }
+    }
+    let result = tokio::time::timeout(std::time::Duration::from_secs(120), command.output())
+        .await
+        .map_err(|_| {
+            "Ожидание авторизации или ответа службы истекло. Перечитайте состояние общего DNS."
+                .to_string()
+        })?
+        .map_err(|error| format!("Не удалось запросить права администратора: {error}"))?;
+    if !result.status.success() {
+        return Err("Не удалось подтвердить изменение общего DNS. Перечитайте состояние службы: авторизация могла быть отменена или запрос отклонен.".into());
+    }
+    Ok(())
+}
 #[cfg(not(unix))]
 fn is_trusted_system_binary(_path: &std::path::Path) -> bool {
     false

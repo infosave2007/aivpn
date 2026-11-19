@@ -1,7 +1,7 @@
 #pragma once
 #include "kernel-policy/view.h"
 
-#define BS_CAPACITY 270336
+#define BS_CAPACITY 401408
 #define BS_HEADER 1
 #define BS_RULE 2
 #define BS_FILE 3
@@ -10,6 +10,9 @@
 #define BS_LOGICAL 6
 #define BS_META 7
 #define BS_IDENTITY 8
+#define BS_SOURCE_PHYSICAL 9
+#define BS_SOURCE_LOGICAL 10
+#define BS_SOURCE_META 11
 struct bs_key { __u64 kind, owner, payload[3]; };
 struct bs_value { __u64 words[8]; };
 struct bs_inner {
@@ -34,13 +37,17 @@ static __always_inline const struct bs_value *bs_lookup(void *inner, __u64 kind,
 static __always_inline const struct ap_rule *bs_rule(const struct ap_policy_view *view, unsigned index) {
     if (!view->binding)
         return &view->policy->rules[index];
-    const struct bs_value *value = bs_lookup(view->binding, BS_RULE, view->owner, index, 0, 0);
+    if (!view->lookup)
+        return 0;
+    *view->lookup = (struct bs_key){BS_RULE, view->owner, {index, 0, 0}};
+    const struct bs_value *value = bpf_map_lookup_elem(view->binding, view->lookup);
     return value && !value->words[7] ? (const struct ap_rule *)value : 0;
 }
 static __always_inline int bs_member(const struct ap_policy_view *view, __u32 selector, __u32 group) {
-    if (!group || !selector)
+    if (!group || !selector || !view->lookup)
         return 0;
-    const struct bs_value *value = bs_lookup(view->binding, BS_MEMBERSHIP, view->owner, selector, group, 0);
+    *view->lookup = (struct bs_key){BS_MEMBERSHIP, view->owner, {selector, group, 0}};
+    const struct bs_value *value = bpf_map_lookup_elem(view->binding, view->lookup);
     return value && value->words[0] == 1;
 }
 static __always_inline int bs_application(const struct ap_policy_view *view,
@@ -62,7 +69,7 @@ static __noinline int bs_begin(struct ap_policy_view *view, __u32 uid) {
     if (!inner)
         return -1;
     const struct bs_value *meta = bs_lookup(inner, BS_META, 0, 0, 0, 0);
-    if (!meta || meta->words[0] != 1 || !meta->words[1] || !meta->words[2] || !meta->words[3])
+    if (!meta || meta->words[0] != 2 || !meta->words[1] || !meta->words[2] || !meta->words[3])
         return -1;
     if (!bs_lookup(inner, BS_IDENTITY, 0, 0, 0, 0))
         return -1;

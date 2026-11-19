@@ -81,7 +81,7 @@ pub(in crate::linux::kernel) fn verify_active_root(root: &OwnedFd) -> io::Result
     let identity = records
         .get(&schema::key(schema::IDENTITY, 0, [0; 3]))
         .ok_or_else(invalid)?;
-    if u32::from_ne_bytes(meta[..4].try_into().unwrap()) != 1
+    if u32::from_ne_bytes(meta[..4].try_into().unwrap()) != 2
         || u64::from_ne_bytes(meta[8..16].try_into().unwrap()) == 0
         || identity[..32] == [0; 32]
     {

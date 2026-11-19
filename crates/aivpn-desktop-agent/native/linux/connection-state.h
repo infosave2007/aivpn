@@ -122,7 +122,8 @@ static __noinline int observe_connection(struct __sk_buff *packet, __u64 action,
         found = ar_read(&work->key, &work->cached);
     if (found != 1 || !work->cached.alive) {
         if (action ||
-            ar_resolve(state, &work->key, &work->request, &work->resolved, &work->resolution))
+            ar_resolve(state, &work->key, &work->request, &work->resolved, &work->resolution,
+                       route_companion(state, socket)))
             goto done;
         ss_copy_route(&work->cached.route, &work->resolved.flow.route);
         work->cached.cookie = work->key.cookie;

@@ -120,6 +120,7 @@ fn policy_selected(
         },
     };
     let document = PolicyDocument {
+        split_enabled: true,
         version: 1,
         id: "identity-unit".into(),
         generation,

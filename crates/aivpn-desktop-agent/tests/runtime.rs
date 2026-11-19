@@ -11,6 +11,7 @@ use std::rc::Rc;
 struct Records {
     committed: Option<Vec<u8>>,
     pending: Option<Vec<u8>>,
+    dns: Option<Vec<u8>>,
     events: Vec<&'static str>,
     fault: Option<&'static str>,
     block_fault: bool,
@@ -25,6 +26,7 @@ impl ControlStore for Store {
         Ok(match file {
             StateFile::Committed => &records.committed,
             StateFile::Pending => &records.pending,
+            StateFile::DnsJournal => &records.dns,
         }
         .clone())
     }
@@ -33,6 +35,7 @@ impl ControlStore for Store {
         let mut records = self.0.borrow_mut();
         let name = match file {
             StateFile::Pending => "pending",
+            StateFile::DnsJournal => "dns",
             StateFile::Committed => "committed",
         };
         records.events.push(name);
@@ -41,6 +44,7 @@ impl ControlStore for Store {
         }
         *match file {
             StateFile::Pending => &mut records.pending,
+            StateFile::DnsJournal => &mut records.dns,
             StateFile::Committed => &mut records.committed,
         } = Some(bytes.to_vec());
         Ok(())
@@ -73,7 +77,7 @@ impl<S: aivpn_desktop_agent::control::ControlStore> RoutingBackend<S> for Backen
 
     fn install(
         &mut self,
-        _store: &S,
+        _store: &mut S,
         desired: &ControlState,
         live: &ProfileCatalog,
     ) -> io::Result<()> {

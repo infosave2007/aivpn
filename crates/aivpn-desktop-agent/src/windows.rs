@@ -3,12 +3,28 @@
 //! Два постоянных экземпляра pipe ограничивают admission без очереди потоков.
 //! Готовые user/admin соединения чередуются; первый выбор отдан admin.
 mod api;
+mod backend;
+mod coordinator;
+mod deferred;
 pub mod driver;
+mod filters;
+mod retirement;
+pub use retirement::{purge_owned_routing, remove_owned_routing};
+mod provenance_volume;
 mod security;
+pub mod worker;
+pub use provenance_volume::ProvenanceVolume;
+pub(crate) mod dns;
+pub use backend::WindowsRoutingBackend;
+pub use coordinator::{WindowsCoordinator, WorkerConfiguration, WorkerProgress};
+
+pub(crate) fn current_owner() -> std::io::Result<aivpn_desktop_policy::Owner> {
+    security::process_owner()
+}
 
 use crate::{
     control::{Control, ControlStore, RoutingBackend},
-    protocol::{Request, Response},
+    protocol::{ErrorCode, PreparedResponse, Request, Response},
     state::StateDirectory,
 };
 use aivpn_desktop_policy::Platform;
@@ -64,7 +80,7 @@ impl<S: ControlStore, B: RoutingBackend<S>> ControlServer<S, B> {
         })
     }
 
-    /// Один запрос и один ответ на соединение, общий срок обмена две секунды.
+    /// Один запрос и один ответ на соединение, каждый кадр ожидается не дольше двух секунд.
     /// stop прерывает ожидания I/O; начатая транзакция Control заканчивается синхронно.
     pub fn run(&mut self, stop: &AtomicBool) -> io::Result<()> {
         security::service_authority()?;
@@ -141,14 +157,162 @@ fn request_response<S: ControlStore, B: RoutingBackend<S>>(
     control: &mut Control<S, B>,
     stop: &AtomicBool,
 ) -> io::Result<()> {
+    request_response_with(pipe, stop, |authority, request| {
+        control.handle(authority, request)
+    })
+}
+
+fn request_response_with(
+    pipe: &Handle,
+    stop: &AtomicBool,
+    handle: impl FnOnce(&aivpn_desktop_policy::Authority, Request) -> Response,
+) -> io::Result<()> {
     let deadline = Instant::now() + TIMEOUT;
     let payload = api::receive(pipe, deadline, stop)?;
     let authority = security::client_authority(pipe.raw())?;
     let request = Request::from_json(&payload).map_err(|_| invalid())?;
     api::remaining(deadline, stop)?;
     security::service_authority()?;
-    let response = control.handle(&authority, request);
-    send_response(pipe, &response, deadline, stop)
+    let response = handle(&authority, request);
+    send_response(pipe, &response, Instant::now() + TIMEOUT, stop)
+}
+
+/// Control endpoint и worker runtime обслуживают один экземпляр Control.
+pub struct WindowsService {
+    name: String,
+    ordinary: Handle,
+    admin: Handle,
+    coordinator: WindowsCoordinator,
+}
+impl WindowsService {
+    pub fn bind(
+        name: &str,
+        create: impl FnOnce() -> io::Result<WindowsCoordinator>,
+    ) -> io::Result<Self> {
+        security::service_authority()?;
+        let ordinary = create_pipe_instance(name, false, true, deferred::MAX_INSTANCES)?;
+        let admin = create_pipe_instance(name, true, true, deferred::MAX_INSTANCES)?;
+        let coordinator = create()?;
+        security::service_authority()?;
+        Ok(Self {
+            name: name.into(),
+            ordinary,
+            admin,
+            coordinator,
+        })
+    }
+    pub fn coordinator(&mut self) -> &mut WindowsCoordinator {
+        &mut self.coordinator
+    }
+    pub fn run(
+        &mut self,
+        stop: &AtomicBool,
+        mut observe: impl FnMut(WorkerProgress, &mut WindowsCoordinator) -> io::Result<()>,
+    ) -> io::Result<()> {
+        security::service_authority()?;
+        let mut replies = deferred::DeferredReplies::default();
+        let result = self.run_prepared(stop, &mut observe, &mut replies);
+        let stopped = self.coordinator.stop_profile();
+        let completed = replies.finish();
+        result.and(stopped).and(completed)
+    }
+    fn run_prepared(
+        &mut self,
+        stop: &AtomicBool,
+        observe: &mut impl FnMut(WorkerProgress, &mut WindowsCoordinator) -> io::Result<()>,
+        replies: &mut deferred::DeferredReplies,
+    ) -> io::Result<()> {
+        let mut ordinary_pipe = self.ordinary.try_clone()?;
+        let mut admin_pipe = self.admin.try_clone()?;
+        let mut ordinary = accept(&ordinary_pipe)?;
+        let mut admin = accept(&admin_pipe)?;
+        let mut previous_admin = false;
+        while !stop.load(Ordering::Acquire) {
+            self.coordinator.begin_progress()?;
+            replies
+                .reap()
+                .map_err(|error| service_error("Завершение ответа", error))?;
+            if let Some(is_admin) = ready_endpoint(&ordinary, &admin, previous_admin)
+                .map_err(|error| service_error("Выбор IPC", error))?
+            {
+                previous_admin = is_admin;
+                if is_admin {
+                    let replacement = self.prepare_reply(&admin_pipe, true, stop, replies);
+                    drop(admin);
+                    match replacement {
+                        Ok(Some(pipe)) => admin_pipe = pipe,
+                        _ => check(unsafe { DisconnectNamedPipe(admin_pipe.raw()) })
+                            .map_err(|error| service_error("Закрытие admin IPC", error))?,
+                    }
+                    admin = accept(&admin_pipe)
+                        .map_err(|error| service_error("Ожидание admin IPC", error))?;
+                } else {
+                    let replacement = self.prepare_reply(&ordinary_pipe, false, stop, replies);
+                    drop(ordinary);
+                    match replacement {
+                        Ok(Some(pipe)) => ordinary_pipe = pipe,
+                        _ => check(unsafe { DisconnectNamedPipe(ordinary_pipe.raw()) })
+                            .map_err(|error| service_error("Закрытие user IPC", error))?,
+                    }
+                    ordinary = accept(&ordinary_pipe)
+                        .map_err(|error| service_error("Ожидание user IPC", error))?;
+                }
+            }
+            let progress = self
+                .coordinator
+                .step(std::time::Duration::ZERO)
+                .map_err(|error| service_error("Обработка работника и пакетов", error))?;
+            let idle = matches!(progress, WorkerProgress::Idle);
+            observe(progress, &mut self.coordinator)
+                .map_err(|error| service_error("Обновление DNS", error))?;
+            if idle {
+                self.coordinator
+                    .wait_for_activity(&[ordinary.event(), admin.event()])?;
+            }
+        }
+        Ok(())
+    }
+    fn prepare_reply(
+        &mut self,
+        pipe: &Handle,
+        admin: bool,
+        stop: &AtomicBool,
+        replies: &mut deferred::DeferredReplies,
+    ) -> io::Result<Option<Handle>> {
+        let deadline = Instant::now() + TIMEOUT;
+        let payload = api::receive(pipe, deadline, stop)?;
+        let authority = security::client_authority(pipe.raw())?;
+        let request = Request::from_json(&payload).map_err(|_| invalid())?;
+        let id = request.id();
+        api::remaining(deadline, stop)?;
+        security::service_authority()?;
+        match self.coordinator.prepare(&authority, request) {
+            PreparedResponse::Ready(response) => {
+                send_response(pipe, &response, Instant::now() + TIMEOUT, stop)?;
+                Ok(None)
+            }
+            PreparedResponse::Deferred(work) => {
+                if !replies.admits(&authority) {
+                    send_response(
+                        pipe,
+                        &Response::failure(id, ErrorCode::Capacity),
+                        deadline,
+                        stop,
+                    )?;
+                    return Ok(None);
+                }
+                // Старый SYSTEM handle сохраняет имя до создания нового защищенного экземпляра.
+                let replacement =
+                    create_pipe_instance(&self.name, admin, false, deferred::MAX_INSTANCES)?;
+                replies.spawn(pipe.try_clone()?, &authority, work)?;
+                Ok(Some(replacement))
+            }
+        }
+    }
+}
+
+fn service_error(stage: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{stage}: {error}"))
 }
 
 fn send_response(
@@ -185,6 +349,15 @@ fn pipe_name(name: &str, admin: bool) -> io::Result<Vec<u16>> {
 }
 
 fn create_pipe(name: &str, admin: bool) -> io::Result<Handle> {
+    create_pipe_instance(name, admin, true, 1)
+}
+
+fn create_pipe_instance(
+    name: &str,
+    admin: bool,
+    first: bool,
+    max_instances: u32,
+) -> io::Result<Handle> {
     let name = pipe_name(name, admin)?;
     let descriptor = security::Descriptor::new(admin)?;
     let attributes = SECURITY_ATTRIBUTES {
@@ -195,9 +368,15 @@ fn create_pipe(name: &str, admin: bool) -> io::Result<Handle> {
     Handle::new(unsafe {
         CreateNamedPipeW(
             name.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_ACCESS_DUPLEX
+                | FILE_FLAG_OVERLAPPED
+                | if first {
+                    FILE_FLAG_FIRST_PIPE_INSTANCE
+                } else {
+                    0
+                },
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1,
+            max_instances,
             4096,
             4096,
             0,
@@ -228,7 +407,7 @@ pub struct ControlClient;
 impl ControlClient {
     /// Проверка защищенного SYSTEM endpoint завершается до передачи JSON.
     pub fn call(name: &str, request: &Request) -> io::Result<Response> {
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + request.response_timeout();
         let stop = AtomicBool::new(false);
         let admin = security::is_admin()?;
         let pipe = connect(name, admin, deadline, &stop)?;

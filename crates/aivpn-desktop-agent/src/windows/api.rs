@@ -22,6 +22,12 @@ impl Handle {
     pub fn raw(&self) -> HANDLE {
         self.0.as_raw_handle()
     }
+    pub fn try_clone(&self) -> io::Result<Self> {
+        self.0.try_clone().map(Self)
+    }
+    pub fn into_owned(self) -> OwnedHandle {
+        self.0
+    }
 }
 pub(super) fn check(value: i32) -> io::Result<()> {
     if value == 0 {
@@ -87,6 +93,9 @@ impl<'a> Operation<'a> {
             _ => Err(io::Error::last_os_error()),
         }
     }
+    pub fn event(&self) -> HANDLE {
+        self.event.raw()
+    }
     pub fn finish(&mut self, deadline: Instant, stop: &AtomicBool) -> io::Result<usize> {
         loop {
             let timeout = remaining(deadline, stop)?;
@@ -101,6 +110,21 @@ impl<'a> Operation<'a> {
         self.pending = false;
         check(result)?;
         Ok(count as usize)
+    }
+    pub fn finish_idle(&mut self, stop: &Handle) -> io::Result<usize> {
+        let events = [self.event.raw(), stop.raw()];
+        match unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, INFINITE) } {
+            WAIT_OBJECT_0 => {
+                let mut count = 0;
+                let result =
+                    unsafe { GetOverlappedResult(self.pipe.raw(), self.pointer(), &mut count, 0) };
+                self.pending = false;
+                check(result)?;
+                Ok(count as usize)
+            }
+            value if value == WAIT_OBJECT_0 + 1 => Err(stopped()),
+            _ => Err(io::Error::last_os_error()),
+        }
     }
 }
 impl Drop for Operation<'_> {
@@ -172,7 +196,10 @@ pub(super) fn write(
 }
 pub(super) fn receive(pipe: &Handle, deadline: Instant, stop: &AtomicBool) -> io::Result<Vec<u8>> {
     let mut length = [0; 4];
-    read(pipe, &mut length, deadline, stop)?;
+    read(pipe, &mut length[..1], deadline, stop)?;
+    // Ожидание операции отдельно от времени передачи уже начатого кадра.
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+    read(pipe, &mut length[1..], deadline, stop)?;
     let length = u32::from_be_bytes(length) as usize;
     if length == 0 || length > crate::MAX_FRAME_BYTES {
         return Err(invalid());

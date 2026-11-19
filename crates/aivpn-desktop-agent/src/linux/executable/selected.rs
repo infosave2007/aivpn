@@ -16,6 +16,7 @@ const MAX_LINKS: usize = 40;
 
 pub(super) struct ChainProof {
     steps: Vec<Step>,
+    source_anchor: Option<(usize, Vec<u8>)>,
 }
 
 struct Step {
@@ -69,7 +70,7 @@ impl ChainProof {
 
     pub(super) fn verify(&self, source: &Path) -> io::Result<File> {
         let (current, descriptor) = Self::capture(source)?;
-        if self.steps.len() != current.steps.len() {
+        if self.steps.len() != current.steps.len() || self.source_anchor != current.source_anchor {
             return Err(invalid_executable());
         }
         for (held, now) in self.steps.iter().zip(&current.steps) {
@@ -77,6 +78,14 @@ impl ChainProof {
             held.same_as(now)?;
         }
         Ok(descriptor)
+    }
+
+    #[cfg(feature = "linux-kernel")]
+    pub(super) fn source_anchor(&self) -> io::Result<(File, Vec<u8>)> {
+        let (index, suffix) = self.source_anchor.as_ref().ok_or_else(invalid_executable)?;
+        let parent = self.steps.get(*index).ok_or_else(invalid_executable)?;
+        parent.verify()?;
+        Ok((parent.descriptor.try_clone()?, suffix.clone()))
     }
 }
 
@@ -120,7 +129,10 @@ impl Walk {
             libc::O_PATH | libc::O_DIRECTORY,
         )?)?;
         let mut walk = Self {
-            proof: ChainProof { steps: vec![root] },
+            proof: ChainProof {
+                steps: vec![root],
+                source_anchor: None,
+            },
             pending: VecDeque::new(),
             directory: 0,
             links: 0,
@@ -155,6 +167,19 @@ impl Walk {
         let directory = self.proof.steps[self.directory].descriptor.as_raw_fd();
         let descriptor = open_at(directory, name, libc::O_PATH | libc::O_NOFOLLOW)?;
         let metadata = descriptor.metadata()?;
+        if self.proof.source_anchor.is_none()
+            && (metadata.file_type().is_symlink() || self.pending.is_empty())
+        {
+            let mut suffix = name.to_vec();
+            for component in &self.pending {
+                suffix.push(b'/');
+                suffix.extend_from_slice(component);
+            }
+            if suffix.len() > MAX_PATH {
+                return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+            }
+            self.proof.source_anchor = Some((self.directory, suffix));
+        }
         if metadata.file_type().is_symlink() {
             self.follow_link(directory, name, descriptor)?;
         } else {

@@ -9,3 +9,4 @@ description = "Local application routing policy for desktop clients"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+rand.workspace = true

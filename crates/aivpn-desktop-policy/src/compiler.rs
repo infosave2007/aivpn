@@ -76,7 +76,7 @@ impl KernelPolicy {
         bindings: &KernelBindings,
     ) -> Result<Self, CompileError> {
         catalog.authorize_policy(policy, authority)?;
-        let doc = policy.document();
+        let doc = policy.effective_document();
         let (owner_kind, owner_id) = bindings.owner(&doc.owner)?;
         let (default_action, default_profile) = bindings.action(&doc.default_action)?;
         let dns_profile = bindings.profile(doc.dns.profile())?;

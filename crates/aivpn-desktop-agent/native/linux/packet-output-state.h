@@ -60,7 +60,7 @@ static __noinline __u64 packet_route(struct __sk_buff *packet, struct admission_
         }
 #endif
         __builtin_memset(&work->resolution.proposed, 0, sizeof(work->resolution.proposed));
-        if (!ar_desired(state, &work->key, &work->resolution.proposed, &work->resolution.companion) &&
+        if (!ar_desired(state, &work->key, &work->resolution.proposed, route_companion(state, socket)) &&
             work->resolution.proposed.decision.action == 0 &&
             !owned_interface_profile(bpf_get_netns_cookie(packet), packet_device(packet)))
             action = 0;
@@ -95,7 +95,7 @@ static __noinline __u64 packet_route(struct __sk_buff *packet, struct admission_
     work->request.set_device = 1;
     work->request.system_device = device_identity(packet_device(packet));
     work->resolution.retry_rejected = 2;
-    if (route_evaluate(state, work, 0))
+    if (route_evaluate(state, work, 0, route_companion(state, socket)))
         goto done;
     action = ar_result(&work->resolved.flow.route, work->key.family);
 #ifdef AP_BINDING_SNAPSHOT

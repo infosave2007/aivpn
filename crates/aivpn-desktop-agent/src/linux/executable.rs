@@ -104,6 +104,19 @@ impl ExecutableFile {
         &self.source
     }
 
+    #[cfg(feature = "linux-kernel")]
+    pub(crate) fn source_anchor(&self) -> io::Result<(File, Vec<u8>)> {
+        self.verify()?;
+        match &self.source_proof {
+            SourceProof::Resolved(proof) => proof.source_anchor(),
+            SourceProof::Direct => {
+                let (proof, descriptor) = ChainProof::capture(&self.source)?;
+                self.stamp.verify(descriptor.metadata())?;
+                proof.source_anchor()
+            }
+        }
+    }
+
     /// Проверяется и удерживаемый inode, и текущее имя. Замена не становится
     /// доверенной только потому, что путь совпал с прежним.
     pub fn verify(&self) -> io::Result<()> {

@@ -21,6 +21,8 @@ struct dentry {
     struct dentry *d_parent;
     struct qstr d_name;
     struct super_block *d_sb;
+    struct inode *d_inode;
+    unsigned int d_flags;
 } __attribute__((preserve_access_index));
 
 /* У символа нет BTF VAR на части ядер. Смещение поля всегда задает CO-RE. */
@@ -36,19 +38,17 @@ static __always_inline void physical_read_barrier(struct working_buffer *work) {
     __sync_val_compare_and_swap(&work->busy, 1, 1);
 }
 
-__noinline int physical_file_path(struct file *file __arg_trusted,
-                                  struct working_buffer *work __arg_nonnull,
-                                  __u64 *device __arg_nonnull) {
+__noinline int physical_dentry_path(__u64 address,
+                                   struct working_buffer *work __arg_nonnull,
+                                   __u64 *device __arg_nonnull) {
     __u32 before = 0, after = 0, offset = 4095, dev = 0;
     int length = 0;
-    struct dentry *cursor = 0, *root = 0;
+    struct dentry *cursor = (void *)(unsigned long)address, *root = 0;
     struct super_block *super = 0;
-    bpf_rcu_read_lock();
     if (physical_rename_sequence(&before) || (before & 1))
         goto done;
     physical_read_barrier(work);
-    if (bpf_core_read(&cursor, sizeof(cursor), &file->f_path.dentry) || !cursor ||
-        bpf_core_read(&super, sizeof(super), &cursor->d_sb) || !super ||
+    if (!cursor || bpf_core_read(&super, sizeof(super), &cursor->d_sb) || !super ||
         bpf_core_read(&root, sizeof(root), &super->s_root) || !root ||
         bpf_core_read(&dev, sizeof(dev), &super->s_dev))
         goto done;
@@ -95,6 +95,15 @@ __noinline int physical_file_path(struct file *file __arg_trusted,
             *device = dev;
     }
 done:
+    return length;
+}
+
+static __always_inline int physical_file_path(struct file *file,
+                                               struct working_buffer *work, __u64 *device) {
+    struct dentry *cursor = 0;
+    bpf_rcu_read_lock();
+    int length = bpf_core_read(&cursor, sizeof(cursor), &file->f_path.dentry) ? 0 :
+        physical_dentry_path((unsigned long)cursor, work, device);
     bpf_rcu_read_unlock();
     return length;
 }

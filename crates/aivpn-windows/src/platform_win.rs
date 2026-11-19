@@ -226,18 +226,26 @@ pub(crate) fn set_autostart(enable: bool) {
 pub(crate) fn set_autostart(_enable: bool) {}
 
 pub(crate) fn choose_mtls_file(lang: crate::localization::Lang) -> Option<String> {
+    choose_file(
+        crate::appearance::text(lang, "Выбрать сертификат mTLS", "Select mTLS certificate"),
+        "PEM / CRT\0*.pem;*.crt;*.cer\0All files\0*.*\0\0",
+    )
+}
+
+pub(crate) fn choose_application(lang: crate::localization::Lang) -> Option<String> {
+    choose_file(
+        crate::appearance::text(lang, "Выбрать приложение", "Select application"),
+        "EXE\0*.exe\0All files\0*.*\0\0",
+    )
+}
+
+fn choose_file(title: &str, filter: &str) -> Option<String> {
     use winapi::um::commdlg::{
         GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
         OPENFILENAMEW,
     };
-    let title: Vec<u16> =
-        crate::appearance::text(lang, "Выбрать сертификат mTLS", "Select mTLS certificate")
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
-    let filter: Vec<u16> = "PEM / CRT\0*.pem;*.crt;*.cer\0All files\0*.*\0\0"
-        .encode_utf16()
-        .collect();
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let filter: Vec<u16> = filter.encode_utf16().collect();
     let mut path = vec![0u16; 32768];
     let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;

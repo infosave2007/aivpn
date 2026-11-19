@@ -1,9 +1,11 @@
 use super::rpc::{IncomingControl, OutgoingControl};
 use super::LocalStream;
 use crate::control::{Control, ControlStore, RoutingBackend};
+use crate::protocol::{Request, Response};
+use aivpn_desktop_policy::Authority;
 use std::collections::BTreeMap;
-use std::io;
-use std::os::fd::AsRawFd;
+use std::io::{self, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -20,11 +22,13 @@ const REPLY_BUFFER_BYTES: libc::c_int = 32 * 1024;
 pub struct ControlServer {
     listener: Arc<UnixListener>,
     stop: ControlStop,
+    wake: UnixStream,
 }
 
 #[derive(Clone)]
 pub struct ControlStop {
-    listener: Arc<UnixListener>,
+    wake: Arc<UnixStream>,
+    progress: Arc<OwnedFd>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -56,6 +60,51 @@ struct Pending {
 
 type Inbox = Arc<Mutex<Receiver<Job>>>;
 
+/// IPC и наблюдение за работником меняют состояние на одном потоке службы.
+pub trait ControlHandler {
+    fn handle(&mut self, authority: &Authority, request: Request) -> Response;
+    fn prepare(
+        &mut self,
+        authority: &Authority,
+        request: Request,
+    ) -> crate::protocol::PreparedResponse {
+        crate::protocol::PreparedResponse::Ready(self.handle(authority, request))
+    }
+    fn stopping(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn progress(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn poll_interval(&self) -> Duration {
+        Duration::from_millis(250)
+    }
+    fn wait_for_activity(&mut self, pending: BorrowedFd<'_>, timeout: Duration) -> io::Result<()> {
+        let mut event = libc::pollfd {
+            fd: pending.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut event, 1, timeout.as_millis() as i32) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        if event.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(())
+    }
+}
+
+impl<S: ControlStore, B: RoutingBackend<S>> ControlHandler for Control<S, B> {
+    fn handle(&mut self, authority: &Authority, request: Request) -> Response {
+        Control::handle(self, authority, request)
+    }
+}
+
 struct StartFailure {
     error: io::Error,
     workers: Vec<JoinHandle<()>>,
@@ -70,16 +119,25 @@ impl Drop for StopOnExit {
 
 impl ControlServer {
     pub fn new(listener: UnixListener) -> io::Result<(Self, ControlStop)> {
-        listener.set_nonblocking(false)?;
+        listener.set_nonblocking(true)?;
         let listener = Arc::new(listener);
+        let (wake, reader) = UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        reader.set_nonblocking(true)?;
+        let progress = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if progress < 0 {
+            return Err(io::Error::last_os_error());
+        }
         let stop = ControlStop {
-            listener: listener.clone(),
+            wake: Arc::new(wake),
+            progress: Arc::new(unsafe { OwnedFd::from_raw_fd(progress) }),
             stopped: Arc::new(AtomicBool::new(false)),
         };
         Ok((
             Self {
                 listener,
                 stop: stop.clone(),
+                wake: reader,
             },
             stop,
         ))
@@ -89,6 +147,10 @@ impl ControlServer {
         self,
         control: &mut Control<S, B>,
     ) -> io::Result<()> {
+        self.run_handler(control)
+    }
+
+    pub fn run_handler(self, handler: &mut impl ControlHandler) -> io::Result<()> {
         let _stop_on_exit = StopOnExit(self.stop.clone());
         let (jobs, inbox) = mpsc::sync_channel(MAX_INFLIGHT);
         let (events, receiver) = mpsc::sync_channel(MAX_INFLIGHT);
@@ -107,9 +169,10 @@ impl ControlServer {
         };
         let listener = self.listener.clone();
         let stop = self.stop.clone();
+        let wake = self.wake;
         let acceptor = thread::Builder::new()
             .name("aivpn-control-accept".into())
-            .spawn(move || accept_connections(listener, stop, quota, jobs));
+            .spawn(move || accept_connections(listener, wake, stop, quota, jobs));
         let acceptor = match acceptor {
             Ok(acceptor) => acceptor,
             Err(error) => {
@@ -118,23 +181,72 @@ impl ControlServer {
                 return Err(error);
             }
         };
-        let written = write_state(control, &receiver, &self.stop, &acceptor, &workers);
+        let written = write_state(handler, &receiver, &self.stop, &acceptor, &workers);
         self.stop.stop();
+        let stopped = handler.stopping();
         drop(receiver);
         let accepted = acceptor
             .join()
             .map_err(|_| worker_failure())
             .and_then(|result| result);
         let handled = join_workers(workers);
-        accepted.and(handled).and(written)
+        accepted.and(handled).and(written).and(stopped)
     }
 }
 
 impl ControlStop {
     pub fn stop(&self) {
-        self.stopped.store(true, Ordering::Release);
-        // shutdown будит accept, сохраняя владение клонированным listener.
-        unsafe { libc::shutdown(self.listener.as_raw_fd(), libc::SHUT_RDWR) };
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Listener принадлежит также systemd. Будим только собственный поток приемки.
+        let mut wake = self.wake.as_ref();
+        loop {
+            match wake.write(&[1]) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                _ => break,
+            }
+        }
+        let _ = self.notify_progress();
+    }
+
+    fn notify_progress(&self) -> io::Result<()> {
+        let value = 1u64;
+        loop {
+            let result =
+                unsafe { libc::write(self.progress.as_raw_fd(), (&value as *const u64).cast(), 8) };
+            if result == 8 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::WouldBlock => return Ok(()),
+                io::ErrorKind::Interrupted => continue,
+                _ => return Err(error),
+            }
+        }
+    }
+
+    fn drain_progress(&self) -> io::Result<()> {
+        let mut value = 0u64;
+        loop {
+            let result = unsafe {
+                libc::read(
+                    self.progress.as_raw_fd(),
+                    (&mut value as *mut u64).cast(),
+                    8,
+                )
+            };
+            if result == 8 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::WouldBlock => return Ok(()),
+                io::ErrorKind::Interrupted => continue,
+                _ => return Err(error),
+            }
+        }
     }
 
     fn requested(&self) -> bool {
@@ -186,11 +298,43 @@ impl Drop for Permit {
 
 fn accept_connections(
     listener: Arc<UnixListener>,
+    wake: UnixStream,
     stop: ControlStop,
     quota: Arc<Quota>,
     jobs: SyncSender<Job>,
 ) -> io::Result<()> {
     while !stop.requested() {
+        let mut descriptors = [
+            libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        if unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, -1) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if stop.requested() {
+            break;
+        }
+        if descriptors
+            .iter()
+            .any(|fd| fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0)
+        {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if descriptors[0].revents & libc::POLLIN == 0 {
+            continue;
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 if let Some(job) = admit(stream, &quota) {
@@ -199,7 +343,14 @@ fn accept_connections(
                     }
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue
+            }
             Err(_) if stop.requested() => break,
             Err(error) => return Err(error),
         }
@@ -251,11 +402,11 @@ fn read_requests(inbox: Inbox, events: SyncSender<Pending>, stop: ControlStop) {
         if stop.requested() {
             return;
         }
-        handle_connection(job, &events);
+        handle_connection(job, &events, &stop);
     }
 }
 
-fn handle_connection(job: Job, events: &SyncSender<Pending>) {
+fn handle_connection(job: Job, events: &SyncSender<Pending>, stop: &ControlStop) {
     if reply_buffer(&job.stream).is_err() {
         return;
     }
@@ -264,6 +415,10 @@ fn handle_connection(job: Job, events: &SyncSender<Pending>) {
     };
     let (reply, response) = mpsc::sync_channel(1);
     if events.send(Pending { incoming, reply }).is_err() {
+        return;
+    }
+    if stop.notify_progress().is_err() {
+        stop.stop();
         return;
     }
     if let Ok(outgoing) = response.recv() {
@@ -288,8 +443,8 @@ fn reply_buffer(stream: &UnixStream) -> io::Result<()> {
     }
 }
 
-fn write_state<S: ControlStore, B: RoutingBackend<S>>(
-    control: &mut Control<S, B>,
+fn write_state(
+    handler: &mut impl ControlHandler,
     receiver: &Receiver<Pending>,
     stop: &ControlStop,
     acceptor: &JoinHandle<io::Result<()>>,
@@ -299,12 +454,24 @@ fn write_state<S: ControlStore, B: RoutingBackend<S>>(
         && !acceptor.is_finished()
         && !workers.iter().any(JoinHandle::is_finished)
     {
-        match receiver.recv_timeout(Duration::from_millis(250)) {
+        // Сбрасываем уведомление до чтения очередей, чтобы не потерять новое событие.
+        stop.drain_progress()?;
+        handler.progress()?;
+        let interval = handler.poll_interval();
+        if interval.is_zero() || interval > Duration::from_millis(250) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        match receiver.try_recv() {
             Ok(pending) => {
-                let _ = pending.reply.send(pending.incoming.execute(control));
+                let response = pending
+                    .incoming
+                    .prepare_with(|authority, request| handler.prepare(authority, request));
+                let _ = pending.reply.send(response);
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::TryRecvError::Empty) => {
+                handler.wait_for_activity(stop.progress.as_fd(), interval)?;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => break,
         }
     }
     if stop.requested() {

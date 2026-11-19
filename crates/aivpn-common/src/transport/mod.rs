@@ -39,6 +39,8 @@
 //! `io::Error` keeps that classification byte-identical instead of flattening
 //! it into a stringly-typed crate error.
 
+pub mod server_pool;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -49,6 +51,8 @@ use crate::error::{Error, Result};
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 mod guarded_dns;
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+pub use guarded_dns::resolve_with_route as resolve_dns_with_route;
 #[cfg(windows)]
 mod windows_guard;
 #[cfg(windows)]
@@ -327,6 +331,13 @@ pub trait SocketGuard: Send + Sync {
     #[cfg(unix)]
     fn protect(&self, _fd: RawFd) -> Result<()> {
         Ok(())
+    }
+
+    /// Служба может создать и удержать точный UDP endpoint до первого send.
+    /// None сохраняет обычное создание сокета внутри клиента.
+    #[cfg(windows)]
+    fn create_udp_socket(&self, _peer: SocketAddr) -> Result<Option<std::net::UdpSocket>> {
+        Ok(None)
     }
 
     /// Windows counterpart. Split by `cfg` rather than unified behind a newtype

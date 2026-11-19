@@ -34,6 +34,7 @@ fn add_policy(
     path: &str,
 ) {
     let doc = PolicyDocument {
+        split_enabled: true,
         version: 1,
         id: format!("policy-{uid}"),
         generation: 1,
@@ -188,6 +189,7 @@ fn windows_owner_package_and_executable_have_distinct_number_spaces() {
     catalog.set_global_dns(&profile, &authority).unwrap();
     let mut registry = PolicyRegistry::new(Platform::Windows);
     let doc = PolicyDocument {
+        split_enabled: true,
         version: 1,
         id: "windows".into(),
         generation: 1,

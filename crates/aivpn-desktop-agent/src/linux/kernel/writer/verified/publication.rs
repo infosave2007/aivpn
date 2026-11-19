@@ -180,7 +180,7 @@ impl Publication {
                 || record.source.transaction == 0
                 || record.source.transaction >= state.next
                 || record.source.serial == 0
-                || record.records > 266498
+                || record.records > 397826
                 || !state.transactions.iter().any(|tx| {
                     tx.id == record.source.transaction
                         && tx.serial == record.source.serial
@@ -243,6 +243,70 @@ impl KernelWriter {
 }
 
 impl Registry {
+    pub(super) fn retirement_pins(
+        &mut self,
+        writer: &mut KernelWriter,
+    ) -> io::Result<Vec<crate::linux::kernel::retirement::Pin>> {
+        use crate::linux::kernel::retirement::{Base, Kind, Pin};
+        self.recover_publication(writer)?;
+        self.recover(writer)?;
+        let namespace = self.state.instance.namespace;
+        let mut pins = Vec::new();
+        let mut expected_groups = std::collections::BTreeSet::new();
+        let instance = map_id(writer.kernel.map(c"path_key")?)?;
+        for group in &self.state.groups {
+            let Some(evidence) = &group.evidence else {
+                continue;
+            };
+            GroupRetention::verify(writer, evidence)?;
+            let directory = format!("link_{:08x}", evidence.link);
+            expected_groups.insert(CString::new(directory.as_str()).map_err(|_| invalid())?);
+            for (name, kind, id) in [
+                ("link", Kind::RetainerLink, evidence.link),
+                ("record", Kind::Map, evidence.record),
+                ("instance", Kind::Map, instance),
+            ] {
+                pins.push(Pin::capture(
+                    Base::Groups,
+                    namespace,
+                    format!("{directory}/{name}"),
+                    kind,
+                    id,
+                )?);
+            }
+        }
+        let actual_groups: std::collections::BTreeSet<_> =
+            GroupRetention::inventory(writer)?.into_iter().collect();
+        if actual_groups != expected_groups {
+            return Err(invalid());
+        }
+        let snapshots = SnapshotPins::open(namespace)?;
+        let mut expected_snapshots = std::collections::BTreeSet::new();
+        for record in self
+            .state
+            .publication
+            .active
+            .iter()
+            .chain(self.state.publication.previous.iter())
+        {
+            self.verify_record(writer, &snapshots, record)?;
+            let name = SnapshotPins::name(record);
+            expected_snapshots.insert(name.clone());
+            pins.push(Pin::capture(
+                Base::Snapshots,
+                namespace,
+                name.to_str().map_err(|_| invalid())?.into(),
+                Kind::Map,
+                record.inner,
+            )?);
+        }
+        let actual_snapshots = crate::linux::kernel::retirement::names(&snapshots.directory)?;
+        if actual_snapshots != expected_snapshots {
+            return Err(invalid());
+        }
+        Ok(pins)
+    }
+
     fn publish(
         &mut self,
         writer: &mut KernelWriter,

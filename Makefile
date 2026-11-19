@@ -34,7 +34,7 @@ endif
 REMOTE ?= /opt/aivpn
 
 .PHONY: help setup check test clippy fmt mask-gate hygiene-gate version-gate selfcontained swift-parse \
-        linux \
+        linux desktop-routing \
         server server-tiny client server-docker \
         server-arm64 client-arm64 \
         server-musl-armv7 server-musl-mipsel server-musl-aarch64 server-musl-aarch64-full \
@@ -85,6 +85,7 @@ help:
 	@printf "    %-40s %s\n" "make ios [TEAM_ID=XX]"    "iOS IPA            (macOS + Xcode only)"
 	@printf "    %-40s %s\n" "make macos"               "macOS .app + .pkg + .dmg (macOS only)"
 	@printf "    %-40s %s\n" "make linux-appimage"      "Linux AppImage"
+	@printf "    %-40s %s\n" "make desktop-routing"     "Служба, worker и CLI для split по приложениям"
 	@printf "\n  Kernel module (совместимые Rust-for-Linux API и headers)\n"
 	@printf "    %-40s %s\n" "make kernel"              "Build aivpn-linux-kernel .ko (+ XDP BPF if clang)"
 	@printf "    %-40s %s\n" "make kernel-install"      "Install kernel module + depmod (root)"
@@ -175,9 +176,8 @@ server: releases/
 	chmod +x releases/aivpn-server-linux-x86_64
 	@echo "→ releases/aivpn-server-linux-x86_64  [management-api,metrics,neural]  ($$(du -h releases/aivpn-server-linux-x86_64 | cut -f1))"
 
-# Minimal server: default features only (no management-api/metrics/neural) — a
-# lean pure VPN gateway. The web panel and metrics dashboard will NOT work
-# against this build; use `make server` for those.
+# Минимальный сервер без management-api, metrics и GBDT (фича neural).
+# Для веб-панели и метрик нужна полная сборка `make server`.
 server-tiny: releases/
 	cargo build --release --bin aivpn-server -p aivpn-server
 	cp target/release/aivpn-server releases/aivpn-server-linux-x86_64-tiny
@@ -341,19 +341,30 @@ windows: releases/
 	    rustup target add "$$TARGET"; \
 	fi; \
 	echo "Building aivpn-client.exe..."; \
-	cargo build --release --target "$$TARGET" -p aivpn-client --features ssh-install; \
+	cargo build --release --target "$$TARGET" -p aivpn-client -p aivpn-desktop-agent \
+	  --features aivpn-client/ssh-install,aivpn-client/desktop-service,aivpn-desktop-agent/cli \
+	  --bin aivpn-client --bin aivpn-routing-service --bin aivpn-packet-worker --bin aivpn-app-control; \
 	echo "Building aivpn.exe (GUI)..."; \
 	cargo build --release --target "$$TARGET" -p aivpn-windows; \
 	rm -rf "$$PACKAGE_DIR"; \
 	mkdir -p "$$PACKAGE_DIR"; \
 	cp "$$RELEASE_DIR/aivpn.exe" "$$PACKAGE_DIR/"; \
 	cp "$$RELEASE_DIR/aivpn-client.exe" "$$PACKAGE_DIR/"; \
+	cp "$$RELEASE_DIR/aivpn-routing-service.exe" "$$PACKAGE_DIR/"; \
+	cp "$$RELEASE_DIR/aivpn-packet-worker.exe" "$$PACKAGE_DIR/"; \
+	cp "$$RELEASE_DIR/aivpn-app-control.exe" "$$PACKAGE_DIR/"; \
 	WINTUN_DLL="$$PACKAGE_DIR/wintun.dll"; \
 	if [ ! -f "$$WINTUN_DLL" ]; then \
 	    echo "Downloading wintun.dll..."; \
 	    sh deploy/ci/fetch-wintun.sh "$$WINTUN_DLL"; \
 	fi; \
 	cp assets/brand/win/aivpn.ico "$$PACKAGE_DIR/aivpn.ico"; \
+	if [ -n "$(AIVPN_ROUTING_DRIVER)" ] || [ -n "$(AIVPN_ROUTING_ALTITUDE)" ]; then \
+	    python3 deploy/ci/prepare-windows-routing.py "$$PACKAGE_DIR" \
+	      --driver "$(AIVPN_ROUTING_DRIVER)" --altitude "$(AIVPN_ROUTING_ALTITUDE)"; \
+	else \
+	    python3 deploy/ci/prepare-windows-routing.py "$$PACKAGE_DIR"; \
+	fi; \
 	if command -v zip >/dev/null 2>&1; then \
 	    rm -f "$$ZIP_NAME"; \
 	    (cd "$$PACKAGE_DIR" && zip -r "../aivpn-windows-gui.zip" ./*); \
@@ -484,7 +495,21 @@ macos:
 # ─────────────────────────────────────────────────────────────────────────────
 # Linux GUI binary (no extra tools required)
 # ─────────────────────────────────────────────────────────────────────────────
-linux: releases/
+# Привилегированные компоненты устанавливаются отдельно в системный каталог.
+desktop-routing: releases/
+	cargo build --release -p aivpn-client -p aivpn-desktop-agent \
+	  --features aivpn-client/desktop-service,aivpn-desktop-agent/cli \
+	  --bin aivpn-routing-service --bin aivpn-packet-worker --bin aivpn-app-control
+	cp target/release/aivpn-routing-service releases/aivpn-routing-service-linux-x86_64
+	cp target/release/aivpn-packet-worker releases/aivpn-packet-worker-linux-x86_64
+	cp target/release/aivpn-app-control releases/aivpn-app-control-linux-x86_64
+	cp deploy/systemd/aivpn-app-routing.service releases/aivpn-app-routing.service
+	cp deploy/systemd/aivpn-app-routing.socket releases/aivpn-app-routing.socket
+	cp deploy/install-app-routing.sh releases/install-app-routing-linux.sh
+	chmod +x releases/install-app-routing-linux.sh
+	chmod +x releases/aivpn-routing-service-linux-x86_64 releases/aivpn-packet-worker-linux-x86_64 releases/aivpn-app-control-linux-x86_64
+
+linux: desktop-routing releases/
 	cargo build --release -p aivpn-linux
 	cargo build --release -p aivpn-client --features ssh-install --bin aivpn-client --bin aivpn-ip-helper
 	cp target/release/aivpn-linux      releases/aivpn-linux-x86_64
@@ -497,7 +522,7 @@ linux: releases/
 # Linux AppImage
 # Requires: appimagetool (https://github.com/AppImage/AppImageKit/releases)
 # ─────────────────────────────────────────────────────────────────────────────
-linux-appimage:
+linux-appimage: desktop-routing
 	@set -e; \
 	ARCH=$${ARCH:-x86_64}; \
 	APPDIR=AppDir-aivpn-linux; \
@@ -512,6 +537,12 @@ linux-appimage:
 	cp target/release/aivpn-linux     "$$APPDIR/usr/bin/"; \
 	cp target/release/aivpn-client    "$$APPDIR/usr/bin/"; \
 	cp target/release/aivpn-ip-helper "$$APPDIR/usr/bin/"; \
+	cp target/release/aivpn-app-control "$$APPDIR/usr/bin/"; \
+	mkdir -p "$$APPDIR/usr/share/aivpn/app-routing"; \
+	cp releases/aivpn-routing-service-linux-x86_64 releases/aivpn-packet-worker-linux-x86_64 \
+	   releases/aivpn-app-control-linux-x86_64 releases/install-app-routing-linux.sh \
+	   releases/aivpn-app-routing.service releases/aivpn-app-routing.socket \
+	   "$$APPDIR/usr/share/aivpn/app-routing/"; \
 	printf '[Desktop Entry]\nName=AIVPN\nComment=AI-powered VPN\nExec=aivpn-linux\nIcon=aivpn\nType=Application\nCategories=Network;\n' \
 	    > "$$APPDIR/usr/share/applications/aivpn.desktop"; \
 	cp "$$APPDIR/usr/share/applications/aivpn.desktop" "$$APPDIR/"; \

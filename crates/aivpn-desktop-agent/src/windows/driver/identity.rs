@@ -17,6 +17,7 @@ pub enum DiagnosticAction {
     System,
     Block,
     VpnNotReady,
+    Vpn,
 }
 
 /// Снимок для проверки policy. Не подтверждает фильтрацию или допуск соединения.
@@ -57,21 +58,7 @@ impl DriverSession {
         if selected.len() > 4096 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let path: Vec<u16> = format!("\\\\?\\GLOBALROOT{path}")
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        let file = Handle::new(unsafe {
-            CreateFileW(
-                path.as_ptr(),
-                FILE_READ_DATA | FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_DELETE,
-                ptr::null(),
-                OPEN_EXISTING,
-                0,
-                ptr::null_mut(),
-            )
-        })?;
+        let file = super::local_image::open(path)?;
         self.bind(1, slot.get(), file.raw(), &[], &selected)
     }
 
@@ -312,6 +299,7 @@ fn diagnostic_action(bytes: &[u8; DIAGNOSTIC_BYTES]) -> io::Result<DiagnosticAct
         (0, 0) => Ok(DiagnosticAction::System),
         (1, 0) => Ok(DiagnosticAction::Block),
         (1, _) => Ok(DiagnosticAction::VpnNotReady),
+        (2, profile) if profile != 0 => Ok(DiagnosticAction::Vpn),
         _ => Err(invalid()),
     }
 }
@@ -385,6 +373,13 @@ mod tests {
             DiagnosticAction::VpnNotReady
         );
         vpn[24] = 2;
+        assert_eq!(
+            decode_diagnostic(&vpn, session).unwrap().action,
+            DiagnosticAction::Vpn
+        );
+        vpn[28] = 0;
+        assert!(decode_diagnostic(&vpn, session).is_err());
+        vpn[24] = 3;
         assert!(decode_diagnostic(&vpn, session).is_err());
     }
 }

@@ -9,7 +9,7 @@ pub use filesystem::{LocatedExecutable, MountSnapshot};
 
 mod worker;
 pub mod worker_protocol;
-pub use worker::restrict_packet_worker;
+pub use worker::{administration_stream, initialize_packet_worker, restrict_packet_worker};
 
 #[cfg(feature = "linux-kernel")]
 mod backend;
@@ -21,5 +21,7 @@ pub use backend::LinuxRoutingBackend;
 mod coordinator;
 #[cfg(feature = "linux-kernel")]
 pub use coordinator::{LinuxCoordinator, WorkerConfiguration, WorkerProgress};
+#[cfg(feature = "linux-kernel")]
+pub(crate) mod dns;
 #[cfg(feature = "linux-kernel")]
 mod transport;

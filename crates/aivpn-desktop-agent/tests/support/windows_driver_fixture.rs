@@ -98,6 +98,7 @@ pub fn policy(generation: u64) -> aivpn_desktop_policy::KernelPolicy {
     catalog.set_global_dns(&id, &authority).unwrap();
     let policy = Policy::validate(
         PolicyDocument {
+            split_enabled: true,
             version: 1,
             id: "driver-check".into(),
             generation,

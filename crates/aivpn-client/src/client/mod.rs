@@ -383,7 +383,12 @@ pub struct AivpnClient {
     /// session, so it can keep pushing payloads (pool DB-sync beacons/
     /// snapshots) through the masked session while `run()` is executing.
     preset_control_rx: Option<mpsc::Receiver<ControlPayload>>,
+    preset_administration: Option<(
+        mpsc::Sender<crate::session_admin::ClientRequest>,
+        mpsc::Receiver<crate::session_admin::ClientRequest>,
+    )>,
     pending_mask: Arc<Mutex<Option<aivpn_common::mask::MaskProfile>>>,
+    mask_receiver: aivpn_common::mask_transition::MaskReceiver,
     session_keys: Option<SessionKeys>,
     upload_state: Option<Arc<Mutex<UploadCryptoState>>>,
     transition_recv_keys: Option<SessionKeys>,
@@ -628,7 +633,9 @@ impl AivpnClient {
 
     pub fn set_admin_listen(&mut self, addr: std::net::SocketAddrV4) {
         self.admin_listen = addr;
-        self.recording_status = crate::record_cmd::RecordingStatusStore::for_endpoint(addr);
+        if !self.tunnel.is_managed() {
+            self.recording_status = crate::record_cmd::RecordingStatusStore::for_endpoint(addr);
+        }
     }
 
     /// Create new client
@@ -637,11 +644,37 @@ impl AivpnClient {
         Self::with_endpoint(config, tunnel)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn new_managed(
         config: ClientConfig,
         endpoint: crate::ManagedEndpoint,
         guard: aivpn_common::transport::SharedGuard,
+    ) -> Result<Self> {
+        Self::managed_with_identity(config, endpoint, guard, None)
+    }
+
+    /// Постоянную идентичность передает пользовательский процесс по каналу службы.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub fn new_managed_with_device_identity(
+        config: ClientConfig,
+        endpoint: crate::ManagedEndpoint,
+        guard: aivpn_common::transport::SharedGuard,
+        device_secret: [u8; 32],
+    ) -> Result<Self> {
+        Self::managed_with_identity(
+            config,
+            endpoint,
+            guard,
+            Some(KeyPair::from_private_key(device_secret)),
+        )
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn managed_with_identity(
+        config: ClientConfig,
+        endpoint: crate::ManagedEndpoint,
+        guard: aivpn_common::transport::SharedGuard,
+        identity: Option<KeyPair>,
     ) -> Result<Self> {
         if config.proxy_listen.is_some()
             || config.control_only
@@ -657,12 +690,21 @@ impl AivpnClient {
                 "Некорректный профиль управляемого работника",
             ));
         }
-        let mut client = Self::with_endpoint(config, PacketEndpoint::Managed(endpoint))?;
+        let mut client =
+            Self::with_endpoint_identity(config, PacketEndpoint::Managed(endpoint), identity)?;
         client.socket_guard = guard;
         Ok(client)
     }
 
     fn with_endpoint(config: ClientConfig, tunnel: PacketEndpoint) -> Result<Self> {
+        Self::with_endpoint_identity(config, tunnel, None)
+    }
+
+    fn with_endpoint_identity(
+        config: ClientConfig,
+        tunnel: PacketEndpoint,
+        identity: Option<KeyPair>,
+    ) -> Result<Self> {
         let keypair = KeyPair::generate();
         let recv_mdh_len = packet_mdh_len_for_mask(&config.initial_mask);
         let bytes_sent = Arc::new(AtomicU64::new(0));
@@ -673,6 +715,8 @@ impl AivpnClient {
         let recv_tag_offsets = vec![config.initial_mask.tag_offset];
         let static_keypair = if config.control_only {
             None
+        } else if identity.is_some() {
+            identity
         } else {
             load_or_generate_static_keypair()?
         };
@@ -684,6 +728,13 @@ impl AivpnClient {
         let initial_adaptive_level = config.initial_adaptive_level;
         let initial_keepalive =
             keepalive_with_nat_cap(Duration::from_secs(initial_adaptive_level.keepalive_secs()));
+        let recording_status = if tunnel.is_managed() {
+            crate::record_cmd::RecordingStatusStore::in_memory()
+        } else {
+            crate::record_cmd::RecordingStatusStore::for_endpoint(
+                crate::record_cmd::DEFAULT_ADMIN_ADDR,
+            )
+        };
 
         Ok(Self {
             config,
@@ -696,7 +747,9 @@ impl AivpnClient {
             control_mask: None,
             control_tx: None,
             preset_control_rx: None,
+            preset_administration: None,
             pending_mask: Arc::new(Mutex::new(None)),
+            mask_receiver: Default::default(),
             session_keys: None,
             #[cfg(target_os = "linux")]
             kernel_accel: None,
@@ -760,9 +813,7 @@ impl AivpnClient {
             proxy_handle: None,
             dns_proxy_gate: None,
             admin_listen: crate::record_cmd::DEFAULT_ADMIN_ADDR,
-            recording_status: crate::record_cmd::RecordingStatusStore::for_endpoint(
-                crate::record_cmd::DEFAULT_ADMIN_ADDR,
-            ),
+            recording_status,
             active_recording_session: None,
             keepalive_interval: initial_keepalive,
             upload_shaping,
@@ -989,6 +1040,17 @@ impl AivpnClient {
         } else {
             socket2::Domain::IPV6
         };
+        #[cfg(windows)]
+        let supplied = self.socket_guard.create_udp_socket(server_addr)?;
+        #[cfg(windows)]
+        let socket2_sock = match supplied {
+            Some(socket) => socket2::Socket::from(socket),
+            None => {
+                socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+                    .map_err(Error::Io)?
+            }
+        };
+        #[cfg(not(windows))]
         let socket2_sock =
             socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
                 .map_err(Error::Io)?;
@@ -1281,8 +1343,13 @@ impl AivpnClient {
 
     async fn apply_server_network_override(
         &mut self,
-        network_config: ClientNetworkConfig,
+        mut network_config: ClientNetworkConfig,
     ) -> Result<()> {
+        // Keepalive уже применен обработчиком CONTROL и не меняет адреса TUN.
+        network_config.keepalive_secs = None;
+        network_config.mtu = network_config
+            .mtu
+            .min(aivpn_common::network_config::MAX_MASK_TUN_MTU);
         let current_config = self.config.tun_config.client_network_config()?;
         if current_config == network_config && !self.tunnel.is_managed() {
             return Ok(());
@@ -1296,8 +1363,6 @@ impl AivpnClient {
             network_config.mtu,
         );
 
-        let tun_name = self.config.tun_config.tun_name.clone();
-        let full_tunnel = self.config.tun_config.full_tunnel;
         if self.config.proxy_listen.is_none() {
             self.tunnel
                 .apply_network_config(network_config.clone())
@@ -1312,11 +1377,10 @@ impl AivpnClient {
                 .await
                 .map_err(Error::Io)?;
         }
-        // Ipv4Addr is Copy — capture before `network_config` moves into
-        // `from_network_config` below.
         let new_client_ip = network_config.client_ip;
-        self.config.tun_config =
-            TunnelConfig::from_network_config(tun_name, network_config, full_tunnel);
+        self.config
+            .tun_config
+            .apply_network_assignment(&network_config)?;
 
         // Обновляем IP в статистике. Событие connected отправляет обработчик
         // ServerHello после успешного ratchet, независимо от смены сети.
@@ -1525,8 +1589,32 @@ impl AivpnClient {
         (self.mgmt.clone(), tx)
     }
 
+    /// Только работник службы получает этот канал, обычный клиент сохраняет прежний IPC.
+    pub fn session_administration(
+        &mut self,
+    ) -> Result<crate::session_admin::SessionAdministration> {
+        if !self.tunnel.is_managed() {
+            return Err(Error::InvalidPacket(
+                "Канал предназначен для работника службы",
+            ));
+        }
+        let (mgmt, control) = self.management_handle();
+        let requests = self
+            .preset_administration
+            .get_or_insert_with(|| mpsc::channel(16))
+            .0
+            .clone();
+        Ok(crate::session_admin::SessionAdministration {
+            mgmt,
+            control,
+            requests,
+            status: self.recording_status.clone(),
+        })
+    }
+
     /// Update mask profile
     pub fn update_mask(&mut self, new_mask: MaskProfile) {
+        self.quality_tracker.mask_assessment.reset();
         self.control_mask = Some(new_mask.clone());
         if !self.recv_tag_offsets.contains(&new_mask.tag_offset) {
             self.recv_tag_offsets.push(new_mask.tag_offset);
@@ -1759,11 +1847,25 @@ impl AivpnClient {
         self.bytes_received.load(Ordering::Relaxed)
     }
 
+    fn quality_snapshot(
+        &self,
+        score: u8,
+        rtt_ms: u16,
+        jitter_ms: u16,
+        adaptive_level: u8,
+    ) -> serde_json::Value {
+        serde_json::json!({"quality":score, "rtt_ms":rtt_ms, "jitter_ms":jitter_ms,
+            "adaptive":adaptive_level, "fec_group":self.fec_group.load(Ordering::Relaxed),
+            "mask_assessment":self.quality_tracker.mask_assessment.current(Instant::now())})
+    }
+
     fn write_quality_file(&self, score: u8, rtt_ms: u16, jitter_ms: u16, adaptive_level: u8) {
-        let content = format!(
-            r#"{{"quality":{},"rtt_ms":{},"jitter_ms":{},"adaptive":{}}}"#,
-            score, rtt_ms, jitter_ms, adaptive_level
-        );
+        if self.tunnel.is_managed() {
+            return;
+        }
+        let content = self
+            .quality_snapshot(score, rtt_ms, jitter_ms, adaptive_level)
+            .to_string();
         for path in crate::record_cmd::local_status_paths(self.admin_listen, "quality.json") {
             if !crate::secure_write::write_status_best_effort(&path, content.as_bytes()) {
                 debug!("quality file write failed: {}", path.display());
@@ -1819,6 +1921,91 @@ mod tests {
     use aivpn_common::mask::preset_masks;
 
     mod management_lifecycle_tests;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_worker_keeps_provided_identity_without_a_home_directory() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "client::tests::managed_identity_without_home_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env_remove("HOME")
+            .env_remove("USERPROFILE")
+            .env("AIVPN_TEST_MANAGED_IDENTITY", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "Запускается родительской проверкой в отдельном окружении"]
+    async fn managed_identity_without_home_child() {
+        assert_eq!(
+            std::env::var("AIVPN_TEST_MANAGED_IDENTITY").as_deref(),
+            Ok("1")
+        );
+        struct Assignment;
+        impl crate::ConfirmedAssignment for Assignment {
+            fn confirmed_assignment(&self, _: &ClientNetworkConfig) -> Result<()> {
+                panic!("Конструктор не должен публиковать назначение");
+            }
+        }
+        let secret = [17; 32];
+        let expected = KeyPair::from_private_key(secret).public_key_bytes();
+        for _ in 0..2 {
+            let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let endpoint = crate::ManagedEndpoint::new(
+                socket.into(),
+                "managed-test".into(),
+                Arc::new(Assignment),
+            )
+            .unwrap();
+            let mut config = make_test_config();
+            config.server_signing_key = Some([9; 32]);
+            let client = AivpnClient::new_managed_with_device_identity(
+                config,
+                endpoint,
+                aivpn_common::transport::no_socket_guard(),
+                secret,
+            )
+            .unwrap();
+            assert_eq!(
+                client
+                    .static_keypair
+                    .as_ref()
+                    .map(KeyPair::public_key_bytes),
+                Some(expected)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_certificate_stops_the_session_and_reconnect_loop() {
+        let mut client = AivpnClient::new(make_test_config()).unwrap();
+        client.state = ClientState::Connected;
+        let result = client
+            .handle_server_control(ControlPayload::CertRejected {})
+            .await;
+        assert!(
+            result.is_err(),
+            "Отклоненный сертификат должен завершать сессию"
+        );
+        assert!(
+            client.terminal_rejected(),
+            "Повтор с тем же сертификатом бесполезен"
+        );
+        assert_eq!(client.state, ClientState::Disconnected);
+    }
 
     fn make_test_config() -> ClientConfig {
         let mask = preset_masks::bootstrap_default();
@@ -2102,7 +2289,12 @@ mod tests {
         }
         assert_eq!(
             announced,
-            Some((0, aivpn_common::protocol::CLIENT_PACKET_FEATURES))
+            Some((
+                0,
+                aivpn_common::protocol::CLIENT_PACKET_FEATURES
+                    | aivpn_common::mask_transition::FEATURE
+                    | aivpn_common::mask_assessment::FEATURE
+            ))
         );
         client.disconnect().await;
     }
@@ -2778,6 +2970,28 @@ mod tests {
 
     // ── FIX A: §2 attribution to the correct mask family ─────────────────────
 
+    #[tokio::test]
+    async fn server_network_override_preserves_local_route_policy() {
+        let mut config = make_test_config();
+        config.tun_config.include_routes = vec!["198.18.0.0/15".into()];
+        config.tun_config.exclude_routes = vec!["192.0.2.0/24".into()];
+        config.tun_config.kill_switch = true;
+        let mut client = AivpnClient::new(config).unwrap();
+        let mut network = client.config.tun_config.client_network_config().unwrap();
+        network.client_ip = "10.0.0.9".parse().unwrap();
+        network.keepalive_secs = Some(2);
+        client
+            .apply_server_network_override(network.clone())
+            .await
+            .unwrap();
+        assert_eq!(client.config.tun_config.include_routes, ["198.18.0.0/15"]);
+        assert_eq!(client.config.tun_config.exclude_routes, ["192.0.2.0/24"]);
+        assert!(client.config.tun_config.kill_switch);
+        assert_eq!(client.config.tun_config.tun_addr, "10.0.0.9");
+        client.apply_server_network_override(network).await.unwrap();
+        assert_eq!(client.config.tun_config.include_routes, ["198.18.0.0/15"]);
+    }
+
     #[test]
     fn test_active_feedback_family_prefers_polymorphic_base() {
         // A polymorphic session actually runs a variant of `polymorphic_base`,
@@ -3226,30 +3440,15 @@ mod tests {
     // ── write_quality_file ────────────────────────────────────────────────────
 
     #[test]
-    fn test_write_quality_file_produces_valid_json() {
-        // Override the write path via TMPDIR so this doesn't need /var/run/aivpn.
-        // write_quality_file() uses a hardcoded path on non-Windows; we test the
-        // JSON content by writing to /tmp directly (the function is private, called
-        // via a thin wrapper here).
-        let tmp = std::env::temp_dir().join("aivpn_quality_test.json");
-
-        // Replicate the exact format string from write_quality_file().
-        let content = format!(
-            r#"{{"quality":{},"rtt_ms":{},"jitter_ms":{},"adaptive":{}}}"#,
-            85u8, 32u16, 5u16, 2u8
-        );
-        std::fs::write(&tmp, &content).expect("write must succeed");
-
-        let read_back = std::fs::read_to_string(&tmp).expect("read must succeed");
-        let parsed: serde_json::Value =
-            serde_json::from_str(&read_back).expect("must be valid JSON");
-
-        assert_eq!(parsed["quality"], 85);
-        assert_eq!(parsed["rtt_ms"], 32);
-        assert_eq!(parsed["jitter_ms"], 5);
-        assert_eq!(parsed["adaptive"], 2);
-
-        let _ = std::fs::remove_file(tmp);
+    fn quality_snapshot_reports_actual_fec_independently_of_level() {
+        let client = AivpnClient::new(make_test_config()).unwrap();
+        for (level, fec) in [(0, 16), (2, 0), (1, 8)] {
+            client.fec_group.store(fec, Ordering::Relaxed);
+            let parsed = client.quality_snapshot(85, 32, 5, level);
+            assert_eq!(parsed["quality"], 85);
+            assert_eq!(parsed["adaptive"], level);
+            assert_eq!(parsed["fec_group"], fec);
+        }
     }
 
     // ── dirs_home ─────────────────────────────────────────────────────────────

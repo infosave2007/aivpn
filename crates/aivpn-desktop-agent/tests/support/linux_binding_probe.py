@@ -2,6 +2,7 @@
 
 import base64
 import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -112,9 +113,15 @@ class Capture:
                 data, meta = sock.recvfrom(65535)
             except TimeoutError:
                 continue
+            except OSError as error:
+                if error.errno != errno.ENETDOWN:
+                    raise
+                self.stop.wait(.05)
+                continue
+            # В PCAP нужны все кадры, включая DNS. Фильтр относится только к событиям сценария.
+            self.raw.append((time.time(), data))
             event = self.decode(data, meta)
             if event is not None:
-                self.raw.append((time.time(), data))
                 self.events.append(event)
 
     @staticmethod

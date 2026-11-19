@@ -1,10 +1,21 @@
 #include <bpf/bpf.h>
 #include <errno.h>
 #include <stdint.h>
+#include <string.h>
 
 /* Повторная установка использует проверенные program FD прежнего экземпляра. */
 int ar_attach_capture(int program) {
     return bpf_raw_tracepoint_open(NULL, program);
+}
+
+/* Session сохраняет аргумент и результат одного фактического fdget_raw. */
+int ar_attach_fd_session(int program) {
+    const char *symbols[] = {"fdget_raw"};
+    struct bpf_link_create_opts options = {
+        .sz = sizeof(options),
+        .kprobe_multi = { .cnt = 1, .syms = symbols },
+    };
+    return bpf_link_create(program, 0, BPF_TRACE_KPROBE_SESSION, &options);
 }
 
 static enum bpf_attach_type cgroup_type(unsigned role) {
@@ -39,6 +50,21 @@ int ar_verify_root_link(int link, uint32_t program, int kind, unsigned arg,
     if (!info.id || info.prog_id != program) return -EINVAL;
     if (kind == 0)
         return info.type == BPF_LINK_TYPE_TRACING ? 0 : -EINVAL;
+    if (kind == 3)
+        return info.type == BPF_LINK_TYPE_KPROBE_MULTI && info.kprobe_multi.count == 1 &&
+               !info.kprobe_multi.flags ? 0 : -EINVAL;
+    if (kind == 4) {
+        if (info.type == BPF_LINK_TYPE_TRACING)
+            return info.tracing.attach_type == BPF_TRACE_RAW_TP && info.tracing.target_btf_id ? 0 : -EINVAL;
+        if (info.type != BPF_LINK_TYPE_RAW_TRACEPOINT)
+            return -EINVAL;
+        char name[16] = {0};
+        info.raw_tracepoint.tp_name = (uint64_t)(uintptr_t)name;
+        info.raw_tracepoint.tp_name_len = sizeof(name);
+        size = sizeof(info);
+        status = bpf_obj_get_info_by_fd(link, &info, &size);
+        return !status && !strcmp(name, "sys_exit") ? 0 : -EINVAL;
+    }
     if (kind == 1) {
         if (arg >= 7 || info.type != BPF_LINK_TYPE_CGROUP ||
             info.cgroup.attach_type != cgroup_type(arg) || info.cgroup.cgroup_id != cgroup)

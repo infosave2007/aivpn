@@ -29,7 +29,7 @@ impl<S: aivpn_desktop_agent::control::ControlStore> RoutingBackend<S> for Backen
     fn supported(&self) -> bool {
         self.0
     }
-    fn install(&mut self, _store: &S, _: &ControlState, _: &ProfileCatalog) -> io::Result<()> {
+    fn install(&mut self, _store: &mut S, _: &ControlState, _: &ProfileCatalog) -> io::Result<()> {
         fixture::no_thread_token();
         Ok(())
     }

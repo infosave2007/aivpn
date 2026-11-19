@@ -50,6 +50,33 @@ fn complete_snapshots_survive_reopen_and_only_one_writer_can_open() {
 
 #[test]
 #[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
+fn nested_stores_reuse_the_verified_volume_and_keep_independent_writer_locks() {
+    let fixture = Fixture::new();
+    let root = StateDirectory::open(&fixture.0).unwrap();
+    let mut child = root.child(c"slots").unwrap();
+    child.replace(StateFile::Committed, b"child").unwrap();
+    assert!(root.child(c"slots").is_err());
+    {
+        let mut nested = child.child(c"bindings").unwrap();
+        nested.replace(StateFile::Committed, b"nested").unwrap();
+        assert_eq!(
+            nested.load(StateFile::Committed).unwrap(),
+            Some(b"nested".to_vec())
+        );
+    }
+    assert!(root.child(c"..").is_err());
+    drop(child);
+    assert_eq!(
+        root.child(c"slots")
+            .unwrap()
+            .load(StateFile::Committed)
+            .unwrap(),
+        Some(b"child".to_vec())
+    );
+}
+
+#[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
 fn separate_process_cannot_take_writer_lock_and_can_reopen_after_exit() {
     let fixture = Fixture::new();
     let store = StateDirectory::open(&fixture.0).unwrap();
@@ -552,4 +579,68 @@ fn kernel_rejects_readonly_replacement_and_original_is_preserved() {
         Some(b"keep".to_vec())
     );
     fs::set_permissions(path, original_permissions).unwrap();
+}
+
+#[test]
+#[ignore = "Требуется изолированный Windows-стенд и право сброса буферов NTFS-тома"]
+fn worker_logs_bound_history_preserve_active_unknown_and_hardlinked_files() {
+    use aivpn_desktop_agent::worker_log::{WorkerLog, WORKER_LOG_LIMIT};
+    use std::collections::BTreeSet;
+    let fixture = Fixture::new();
+    let store = StateDirectory::open(&fixture.0).unwrap();
+    let name = |n: usize| format!("worker-11111111-2222-3333-{n:016x}.log");
+    for index in 0..80 {
+        fs::write(fixture.0.join(name(index)), b"old completed worker").unwrap();
+    }
+    let unknown = fixture.0.join("manual-note.txt");
+    fs::write(&unknown, b"foreign data").unwrap();
+    let active_path = fixture.0.join(name(1000));
+    let active = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&active_path)
+        .unwrap();
+    let next = store.prepare_worker_log(&name(1001)).unwrap();
+    let names = || {
+        fs::read_dir(&fixture.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        names()
+            .iter()
+            .filter(|n| n.to_string_lossy().starts_with("worker-"))
+            .count(),
+        33
+    );
+    assert!(active_path.exists());
+    assert_eq!(fs::read(&unknown).unwrap(), b"foreign data");
+    // Права соответствуют унаследованному stdout работника: запись без чтения.
+    let output = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&next)
+        .unwrap();
+    let mut log = WorkerLog::new(output).unwrap();
+    log.write_all(&vec![b'x'; WORKER_LOG_LIMIT * 3]).unwrap();
+    let mut clone = log.clone();
+    clone.write_all(b"latest native worker failure\n").unwrap();
+    clone.flush().unwrap();
+    assert!(fs::metadata(&next).unwrap().len() <= WORKER_LOG_LIMIT as u64);
+    let bytes = fs::read(&next).unwrap();
+    assert!(bytes.ends_with(b"latest native worker failure\n"));
+    let link = fixture.0.join(name(2000));
+    fs::hard_link(&unknown, &link).unwrap();
+    let before = names();
+    assert!(store.prepare_worker_log(&name(1002)).is_err());
+    assert_eq!(names(), before, "refused scan deleted a file");
+    assert_eq!(fs::read(&unknown).unwrap(), b"foreign data");
+    assert!(store.prepare_worker_log("../escape.log").is_err());
+    drop(clone);
+    drop(log);
+    drop(active);
+    drop(store);
 }

@@ -40,12 +40,41 @@ pub trait RoutingBackend<S: ControlStore> {
     fn supported(&self) -> bool;
     fn installed_state(&self) -> InstalledState;
 
+    /// Только для фиксированных имен транспорта службы, без пользовательского DNS.
+    fn transport_dns_servers(&mut self, _store: &S) -> io::Result<Vec<std::net::SocketAddr>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    #[cfg(any(
+        all(target_os = "linux", feature = "linux-kernel"),
+        target_os = "windows"
+    ))]
+    fn begin_transport_dns(&mut self, _epoch: u64) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    #[cfg(any(
+        all(target_os = "linux", feature = "linux-kernel"),
+        target_os = "windows"
+    ))]
+    fn transport_dns_registrar(
+        &mut self,
+        _epoch: u64,
+    ) -> io::Result<crate::dns::BootstrapDnsRegistrar<'_>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    #[cfg(any(
+        all(target_os = "linux", feature = "linux-kernel"),
+        target_os = "windows"
+    ))]
+    fn end_transport_dns(&mut self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// Повторное применение должно сохранять решения старых потоков. После запуска
     /// профили не готовы, пока служба заново не проверит их интерфейсы и защиту.
     /// В desired находятся будущие права и политики, в live_profiles - текущие сеансы.
     fn install(
         &mut self,
-        store: &S,
+        store: &mut S,
         desired: &ControlState,
         live_profiles: &ProfileCatalog,
     ) -> io::Result<()>;
@@ -59,9 +88,33 @@ pub struct ControlState {
     serial: u64,
     profiles: ProfileCatalog,
     policies: PolicyRegistry,
+    decommissioned: bool,
 }
 
 impl ControlState {
+    #[cfg(any(
+        all(target_os = "linux", feature = "linux-kernel"),
+        target_os = "windows"
+    ))]
+    pub(crate) fn verify_decommissioned(
+        platform: Platform,
+        namespace: [u8; 16],
+        store: &impl ControlStore,
+    ) -> io::Result<(u64, Vec<u8>)> {
+        if store.load(StateFile::Pending)?.is_some() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let bytes = store
+            .load(StateFile::Committed)?
+            .ok_or(io::ErrorKind::NotFound)?;
+        let state = Self::decode(platform, &bytes)?;
+        if !state.decommissioned || state.profiles.namespace() != namespace {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        crate::dns::journal::require_restored(store)?;
+        Ok((state.serial, bytes))
+    }
+
     pub fn serial(&self) -> u64 {
         self.serial
     }
@@ -72,17 +125,55 @@ impl ControlState {
         &self.policies
     }
 
+    pub(crate) fn authorize_decommission(&self, authority: &Authority) -> Result<(), ErrorCode> {
+        self.profiles
+            .validate_authority(authority)
+            .map_err(profile_error)?;
+        if !authority.machine_admin {
+            return Err(ErrorCode::AccessDenied);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn authorize_profile_control(
+        &self,
+        authority: &Authority,
+        profile: &str,
+    ) -> Result<(), ErrorCode> {
+        let visible = self.profiles.list(authority).map_err(profile_error)?;
+        match visible.iter().find(|entry| entry.id == profile) {
+            Some(entry) if entry.control_allowed => Ok(()),
+            Some(_) => Err(ErrorCode::AccessDenied),
+            None => Err(ErrorCode::NotFound),
+        }
+    }
+
     fn new(platform: Platform, namespace: [u8; 16]) -> Self {
         Self {
             platform,
             serial: 0,
             profiles: ProfileCatalog::new(platform, namespace),
             policies: PolicyRegistry::new(platform),
+            decommissioned: false,
         }
     }
 
     fn apply(&mut self, authority: &Authority, command: &Command) -> Result<Reply, ErrorCode> {
+        if self.decommissioned && !matches!(command, Command::Decommission {}) {
+            return Err(ErrorCode::Conflict);
+        }
         match command {
+            Command::Decommission {} => {
+                self.authorize_decommission(authority)?;
+                self.profiles
+                    .clear_for_decommission(authority)
+                    .map_err(profile_error)?;
+                self.policies
+                    .clear_for_decommission(authority)
+                    .map_err(registry_error)?;
+                self.decommissioned = true;
+                Ok(Reply::Done {})
+            }
             Command::RegisterProfile {
                 owner,
                 registration_key,
@@ -162,6 +253,9 @@ impl ControlState {
         document: &PolicyDocument,
         expected_generation: Option<u64>,
     ) -> Result<aivpn_desktop_policy::PreparedPolicy, ErrorCode> {
+        if self.decommissioned {
+            return Err(ErrorCode::Conflict);
+        }
         authorize_target(&document.owner, authority)?;
         let prepared = self
             .policies
@@ -234,6 +328,14 @@ pub struct Control<S, B> {
     store: S,
     backend: B,
     backend_state: BackendState,
+    #[cfg(all(
+        feature = "local-profile",
+        any(
+            all(target_os = "linux", feature = "linux-kernel"),
+            target_os = "windows"
+        )
+    ))]
+    transport_dns_epoch: u64,
 }
 
 impl<S: ControlStore, B: RoutingBackend<S>> Control<S, B> {
@@ -256,6 +358,14 @@ impl<S: ControlStore, B: RoutingBackend<S>> Control<S, B> {
             store,
             backend,
             backend_state: BackendState::Unavailable,
+            #[cfg(all(
+                feature = "local-profile",
+                any(
+                    all(target_os = "linux", feature = "linux-kernel"),
+                    target_os = "windows"
+                )
+            ))]
+            transport_dns_epoch: 0,
         };
         if control.backend.supported() {
             control.recover(pending);
@@ -271,7 +381,17 @@ impl<S: ControlStore, B: RoutingBackend<S>> Control<S, B> {
     pub fn backend_state(&self) -> BackendState {
         self.backend_state
     }
-    #[cfg(all(target_os = "linux", feature = "linux-kernel"))]
+    #[cfg(any(
+        all(target_os = "linux", feature = "linux-kernel"),
+        target_os = "windows"
+    ))]
+    pub(crate) fn transport_dns_servers(&mut self) -> io::Result<Vec<std::net::SocketAddr>> {
+        self.backend.transport_dns_servers(&self.store)
+    }
+    #[cfg(any(
+        all(target_os = "linux", feature = "linux-kernel"),
+        target_os = "windows"
+    ))]
     pub(crate) fn backend_and_state(&mut self) -> (&ControlState, &mut B) {
         (&self.state, &mut self.backend)
     }
@@ -286,7 +406,7 @@ impl<S: ControlStore, B: RoutingBackend<S>> Control<S, B> {
     fn recover(&mut self, pending: bool) {
         let result = self
             .backend
-            .install(&self.store, &self.state, &self.state.profiles)
+            .install(&mut self.store, &self.state, &self.state.profiles)
             .and_then(|()| {
                 if pending {
                     let bytes = self.state.encode()?;
@@ -326,6 +446,19 @@ impl<S: ControlStore, B: RoutingBackend<S>> Control<S, B> {
         self.require_active_backend()?;
         if let Command::DeleteProfile { profile } = command {
             self.state.check_profile_delete(authority, profile)?;
+        }
+        if let Command::Decommission {} = command {
+            self.state.authorize_decommission(authority)?;
+            if self
+                .state
+                .profiles
+                .list(authority)
+                .map_err(profile_error)?
+                .iter()
+                .any(|profile| profile.session_active)
+            {
+                return Err(ErrorCode::Conflict);
+            }
         }
         let (candidate, reply) = self.prepare_change(authority, command)?;
         let Some(candidate) = candidate else {
@@ -426,7 +559,7 @@ impl<S: ControlStore, B: RoutingBackend<S>> Control<S, B> {
     fn install_staged(&mut self, candidate: &ControlState, bytes: &[u8]) -> Result<(), ErrorCode> {
         if self
             .backend
-            .install(&self.store, candidate, &self.state.profiles)
+            .install(&mut self.store, candidate, &self.state.profiles)
             .is_err()
         {
             self.fail_closed();
@@ -471,6 +604,7 @@ fn uses_profile(document: &PolicyDocument, profile: &str) -> bool {
 fn profile_error(error: ProfileError) -> ErrorCode {
     match error {
         ProfileError::NotFound => ErrorCode::NotFound,
+        ProfileError::SessionIdentityUnavailable => ErrorCode::BackendUnavailable,
         ProfileError::AccessDenied => ErrorCode::AccessDenied,
         ProfileError::Capacity | ProfileError::GenerationExhausted => ErrorCode::Capacity,
         ProfileError::GlobalDnsMismatch

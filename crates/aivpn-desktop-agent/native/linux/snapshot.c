@@ -15,5 +15,5 @@ int aivpn_snapshot_create(void) {
         .sz = sizeof(options),
         .map_flags = BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC,
     };
-    return bpf_map_create(BPF_MAP_TYPE_HASH, "binding_bundle", 40, 64, 270336, &options);
+    return bpf_map_create(BPF_MAP_TYPE_HASH, "binding_bundle", 40, 64, 401408, &options);
 }

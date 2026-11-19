@@ -13,7 +13,9 @@ struct ar_record {
     __u64 epoch;
 };
 struct ar_resolution_work {
+#ifndef AP_BINDING_SNAPSHOT
     struct process_companion companion;
+#endif
     struct ss_request lookup;
     struct cached_route proposed;
     __u32 incoming, retry_rejected, proposal_ready, publish;
@@ -62,10 +64,21 @@ static __always_inline int ar_choose(const struct process_state *state,
                                      const struct process_companion *companion, const struct flow_key *key,
                                      struct cached_route *out) {
 #ifdef AP_BINDING_SNAPSHOT
-    return choose_snapshot_policy(state, companion, key, out);
+    if (!companion) {
+        struct ap_policy_view view = {0};
+        int selected = bs_begin(&view, state->self.source.uid);
+        if (selected)
+            return -1;
+        out->decision.rule = AP_NO_RULE;
+        dns_socket_choice(state, key, out);
+        return 0;
+    }
+    int result = choose_snapshot_policy(state, companion, key, out);
 #else
-    return choose_flow_policy(state, companion, key, ar_policy(state->self.source.uid), out);
+    int result = choose_flow_policy(state, companion, key, ar_policy(state->self.source.uid), out);
 #endif
+    if (!result) dns_socket_choice(state, key, out);
+    return result;
 }
 
 static __always_inline __u64 ar_generation(const struct cached_route *route, __u32 family) {
@@ -148,9 +161,10 @@ static __noinline int ar_publish_flow(struct ss_state *state, const struct flow_
                                       const struct ar_record *record,
                                       const struct process_companion *companion, struct ss_flow *flow);
 /* Один owned payload остается authority через resolve и publish, без повторного поиска. */
-static __noinline int ar_snapshot_resolve(struct ss_state *state, const struct flow_key *key,
+static __always_inline int ar_snapshot_resolve(struct ss_state *state, const struct flow_key *key,
                                           struct ss_request *request, struct ar_record *out,
-                                          struct ar_resolution_work *work) {
+                                          struct ar_resolution_work *work,
+                                          const struct process_companion *companion) {
     struct ss_table *table = ss_table_acquire(state);
     if (!table) return -1;
     struct ss_lifetime *token = ss_lifetime_acquire(state, key->cookie, table->epoch);
@@ -158,6 +172,19 @@ static __noinline int ar_snapshot_resolve(struct ss_state *state, const struct f
     int error = 1, proposed = work->proposal_ready;
     if (!token) goto done;
     out->epoch = table->epoch;
+    ss_clear_request(&work->lookup);
+    struct cc_entry *cached = bpf_map_lookup_elem(&routing_overrides, key);
+    if (cached) flow = cc_acquire_admitted_flow(cached, key, token);
+    if (!flow) {
+        cached = bpf_map_lookup_elem(&routing_system, key);
+        if (cached) flow = cc_acquire_admitted_flow(cached, key, token);
+    }
+    if (flow) {
+        int current = ss_flow_read(flow, &out->flow, 1);
+        if (current == 1 && out->flow.admitted) goto cached_ready;
+        bpf_obj_drop_impl(flow, 0);
+        flow = 0;
+    }
     struct ss_node *wrapper = ss_wrapper_acquire(table, key);
     if (wrapper) {
         flow = ss_payload_acquire(wrapper);
@@ -166,7 +193,7 @@ static __noinline int ar_snapshot_resolve(struct ss_state *state, const struct f
     } else {
         if (!proposed) {
             __builtin_memset(&work->proposed, 0, sizeof(work->proposed));
-            if (ar_desired(state, key, &work->proposed, &work->companion)) goto done;
+            if (ar_desired(state, key, &work->proposed, companion)) goto done;
             proposed = 1;
         }
         if (ar_pending(&work->proposed) || (work->incoming && work->proposed.decision.action != 0)) {
@@ -189,7 +216,7 @@ static __noinline int ar_snapshot_resolve(struct ss_state *state, const struct f
     if (found != 1 || !out->flow.admitted) {
         if (!proposed) {
             __builtin_memset(&work->proposed, 0, sizeof(work->proposed));
-            if (ar_desired(state, key, &work->proposed, &work->companion)) goto done;
+            if (ar_desired(state, key, &work->proposed, companion)) goto done;
         }
         found = ss_flow_read(flow, &out->flow, 1);
         if (found < 0) goto done;
@@ -212,11 +239,12 @@ static __noinline int ar_snapshot_resolve(struct ss_state *state, const struct f
             }
         }
     }
+cached_ready:
     if (out->flow.id && ar_bind_flow(flow, token, request, &out->flow)) goto done;
     if (ss_logical_admitted(state, &out->flow)) out->flow.admitted = 1;
     error = !token->alive;
     if (!error && work->publish && out->flow.id)
-        error = ar_publish_flow(state, key, out, &work->companion, flow);
+        error = ar_publish_flow(state, key, out, companion, flow);
 done:
     if (flow) bpf_obj_drop_impl(flow, 0);
     if (token) bpf_obj_drop_impl(token, 0);
@@ -226,15 +254,17 @@ done:
 #endif
 
 /* Источник решения принадлежит сокету. Кеш публикуется отдельным вызовом. */
-static __noinline int ar_resolve(struct ss_state *state, const struct flow_key *key,
+static __always_inline int ar_resolve(struct ss_state *state, const struct flow_key *key,
                                  struct ss_request *request, struct ar_record *out,
-                                 struct ar_resolution_work *work) {
+                                 struct ar_resolution_work *work,
+                                 const struct process_companion *companion) {
     if (!state || state->cookie != key->cookie ||
         (state->kind != SS_CLASSIFIED && state->kind != SS_PRESERVED))
         return -1;
 #ifdef AP_BINDING_SNAPSHOT
-    return ar_snapshot_resolve(state, key, request, out, work);
+    return ar_snapshot_resolve(state, key, request, out, work, companion);
 #else
+    (void)companion;
     if (key->protocol == 17) {
         const struct cached_route *desired = 0;
         if ((work->retry_rejected & 2) && cc_prepared(&routing_overrides, key)) {
@@ -288,6 +318,33 @@ static __noinline int ar_resolve(struct ss_state *state, const struct flow_key *
 #ifndef AR_BEFORE_PUBLISH
 #define AR_BEFORE_PUBLISH(state, key, record) ((void)(state), (void)(key), (void)(record))
 #endif
+#ifdef AP_BINDING_SNAPSHOT
+/* map_update не копирует владение kptr. Сначала создается пустая запись. */
+static const __u64 ar_empty_companion[sizeof(struct process_companion) / sizeof(__u64)] = {0};
+static const __u64 ar_empty_subject[sizeof(struct process_state) / sizeof(__u64)] = {0};
+static __always_inline int ar_remember_creator(const struct ss_state *state, __u64 cookie,
+                                               const struct process_companion *companion) {
+    if (!process_pair_valid(&state->creator, companion))
+        return -1;
+    int inserted = !bpf_map_update_elem(&routing_companions, &cookie, ar_empty_companion,
+                                        BPF_NOEXIST);
+    struct process_companion *mate = bpf_map_lookup_elem(&routing_companions, &cookie);
+    if (!mate)
+        return -1;
+    if (inserted)
+        copy_process_companion(mate, companion);
+    if (mate->snapshot_identity != companion->snapshot_identity)
+        return -1;
+    inserted = !bpf_map_update_elem(&routing_subjects, &cookie, ar_empty_subject, BPF_NOEXIST);
+    struct process_state *subject = bpf_map_lookup_elem(&routing_subjects, &cookie);
+    if (!subject)
+        return -1;
+    if (inserted)
+        copy_process_state(subject, &state->creator);
+    return process_pair_valid(subject, mate) &&
+           subject->snapshot_identity == state->creator.snapshot_identity ? 0 : -1;
+}
+#endif
 struct ss_flow;
 #ifdef AP_BINDING_SNAPSHOT
 static __noinline int ar_publish_flow(struct ss_state *state, const struct flow_key *key,
@@ -312,6 +369,10 @@ static __noinline int ar_publish(struct ss_state *state, const struct flow_key *
         ) {
             if (state->kind != SS_CLASSIFIED)
                 return -1;
+#ifdef AP_BINDING_SNAPSHOT
+            if (ar_remember_creator(state, key->cookie, companion))
+                return -1;
+#else
             int inserted = !bpf_map_update_elem(&routing_companions, &key->cookie, companion, BPF_NOEXIST);
             const struct process_companion *mate = bpf_map_lookup_elem(&routing_companions, &key->cookie);
             if (!mate || mate->snapshot_identity != companion->snapshot_identity)
@@ -327,6 +388,7 @@ static __noinline int ar_publish(struct ss_state *state, const struct flow_key *
             const struct process_state *subject = bpf_map_lookup_elem(&routing_subjects, &key->cookie);
             if (!subject || subject->snapshot_identity != state->creator.snapshot_identity)
                 return -1;
+#endif
         }
         if (record->flow.route.decision.action == 2)
             return

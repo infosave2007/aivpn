@@ -2,7 +2,7 @@ use super::invalid;
 use aivpn_desktop_policy::Owner;
 use std::{collections::BTreeMap, io};
 
-pub(in crate::linux::kernel::writer) const CAPACITY: u32 = 270336;
+pub(in crate::linux::kernel::writer) const CAPACITY: u32 = 401408;
 pub(in crate::linux::kernel::writer) const FLAGS: u32 = (1 << 7) | 1;
 pub(in crate::linux::kernel::writer) const SHAPE: [u32; 5] = [1, 40, 64, CAPACITY, FLAGS];
 pub(in crate::linux::kernel::writer) const HEADER: u64 = 1;
@@ -13,6 +13,9 @@ pub(in crate::linux::kernel::writer) const PHYSICAL: u64 = 5;
 pub(in crate::linux::kernel::writer) const LOGICAL: u64 = 6;
 pub(in crate::linux::kernel::writer) const META: u64 = 7;
 pub(in crate::linux::kernel::writer) const IDENTITY: u64 = 8;
+pub(in crate::linux::kernel::writer) const SOURCE_PHYSICAL: u64 = 9;
+pub(in crate::linux::kernel::writer) const SOURCE_LOGICAL: u64 = 10;
+pub(in crate::linux::kernel::writer) const SOURCE_META: u64 = 11;
 pub(in crate::linux::kernel::writer) type Key = [u64; 5];
 pub(in crate::linux::kernel::writer) type Value = [u8; 64];
 pub(in crate::linux::kernel::writer) type Records = BTreeMap<Key, Value>;

@@ -50,6 +50,8 @@ pub(super) struct Alias {
     pub selector: u32,
     pub group: u32,
     pub keys: [[u64; 3]; 2],
+    pub source_keys: [[u64; 3]; 2],
+    pub source_scope: [u64; 4],
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -614,6 +616,13 @@ fn validate_alias(alias: &Alias) -> io::Result<()> {
     if !Path::new(&alias.path).is_absolute() || alias.path.contains('\0') {
         return Err(invalid());
     }
+    if alias.source_scope[0] == 0
+        || alias.source_scope[2] == 0
+        || alias.source_scope[3] == 0
+        || alias.source_keys[1][2] != u64::MAX
+    {
+        return Err(invalid());
+    }
     Ok(())
 }
 
@@ -681,6 +690,8 @@ mod tests {
             selector: 10,
             group,
             keys: [[0; 3]; 2],
+            source_keys: [[0; 3], [0, 0, u64::MAX]],
+            source_scope: [1, 0, 1, 1],
         }
     }
     #[test]

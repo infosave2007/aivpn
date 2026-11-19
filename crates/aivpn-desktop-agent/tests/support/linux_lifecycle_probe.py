@@ -17,6 +17,27 @@ def wait_dead(pid):
     while time.monotonic()<end and not worker_dead(pid):time.sleep(.05)
     assert worker_dead(pid),pid
 
+def start_incoming_system_udp(timeout=3):
+    listener=ordinary('/usr/bin/binding-unknown','import socket,sys; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(float(sys.argv[1])); s.bind(("127.0.0.1",0)); print(s.getsockname()[1],flush=True); data,peer=s.recvfrom(128); s.sendto(data,peer)',[str(timeout)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+    try:
+        return listener,int(listener.stdout.readline())
+    except BaseException:
+        if listener.poll() is None:listener.kill();listener.wait(timeout=3)
+        raise
+
+def incoming_system_udp(preexisting=None):
+    """Ответ UDP-слушателя, в том числе открытого до установки правил."""
+    listener,port=preexisting if preexisting is not None else start_incoming_system_udp()
+    client=None
+    try:
+        client=ordinary('/usr/bin/binding-unknown','import socket,sys; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(2); s.sendto(b"incoming-system",("127.0.0.1",int(sys.argv[1]))); assert s.recv(128)==b"incoming-system"',[str(port)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        _,error=client.communicate(timeout=4);assert client.returncode==0,error
+        _,error=listener.communicate(timeout=4);assert listener.returncode==0,error
+        print('INCOMING_SYSTEM_UDP '+json.dumps({'reply':True,'preexisting':preexisting is not None}),flush=True)
+    finally:
+        for process in [client,listener]:
+            if process is not None and process.poll() is None:process.kill();process.wait(timeout=3)
+
 class Service:
     count=0
     core=None
@@ -119,11 +140,14 @@ def run():
     def start():
         service=Service();services.append(service);transport,ready=service.ready();cookies.append(transport['cookie']);publications.append(ready['publication']);return service
     live=None
+    preexisting=start_incoming_system_udp(timeout=30)
     try:
         first=start()
+        incoming_system_udp(preexisting)
         for kind in [1,2]:
             probe('initial-selected-'+str(kind),kind=kind)
             probe('initial-system-'+str(kind),False,kind,'192.0.3.2')
+        incoming_system_udp()
         for uid,port in [(1000,29991),(65532,29992)]:probe('same-peer-'+str(uid),expected=None,uid=uid,peer='192.0.2.1',port=port)
         live_code='''import socket,sys,json,struct
 s=socket.socket();s.settimeout(3);s.connect(('198.18.0.53',9999))
@@ -171,6 +195,7 @@ for line in sys.stdin:
         summary={'foreign_vpn_source':'192.0.3.2','preserved_mark_counters':marked,'pass':True,'rows':len(rows),'outer_packets':len([event for event in capture.events if event.get('outer')]),'forbidden_selected':forbidden,'same_peer_uids_denied':[1000,65532],'status':'guarded','public_active':False,'publications':publications,'transport_cookies':cookies,'live_system_survived':True,'cache_before':before,'cache_after':after,'core_unchanged':True,'final_attachments_unchanged':True,'exact_retry_reused_root':True,'spawn_failure_cleanup':True,'kernel_registration':True,'worker_kill':True,'writer_kill_reopen':True,'service_eof':True,'shared_backoff_reconnect':True,'assignment_changed':'10.77.0.3'}
         print('VERTICAL_SUMMARY '+json.dumps(summary),flush=True)
     finally:
+        if preexisting[0].poll() is None:preexisting[0].kill();preexisting[0].wait(timeout=3)
         if live is not None:live.kill();live.wait(timeout=3)
         for service in services:
             if service.process.poll() is None:service.finish()

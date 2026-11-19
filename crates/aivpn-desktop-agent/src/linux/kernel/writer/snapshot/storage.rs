@@ -21,7 +21,7 @@ unsafe extern "C" {
 }
 
 pub(in crate::linux::kernel::writer) fn prepare(records: &Records) -> io::Result<OwnedFd> {
-    bounded(records.len(), 266498)?;
+    bounded(records.len(), 397826)?;
     let raw = unsafe { aivpn_snapshot_create() };
     if raw < 0 {
         return Err(io::Error::from_raw_os_error(-raw));
@@ -104,7 +104,7 @@ pub(in crate::linux::kernel::writer) fn read_records(fd: &OwnedFd) -> io::Result
             break;
         }
         result(status)?;
-        bounded(records.len() + 1, 266498)?;
+        bounded(records.len() + 1, 397826)?;
         let mut value = [0; 64];
         result(unsafe {
             bpf_map_lookup_elem(

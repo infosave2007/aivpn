@@ -330,6 +330,7 @@ def dns_probes(group):
 def broker_probes(group, system_queries):
     from dns_context import start
     Path("/run/aivpn").mkdir()
+    Path("/lab/nsswitch-protected.conf").write_text("passwd: files\ngroup: files\nhosts: files resolve\n")
     listener, context = start("/run/aivpn/resolve", "/aivpn-selected")
     os.chown("/run/aivpn/resolve", 1000, 1000)
     os.chmod("/run/aivpn/resolve", 0o600)
@@ -346,6 +347,11 @@ def broker_probes(group, system_queries):
            selected=selected.split()[0], ordinary=ordinary.split()[0])
     record("caller_identity_is_from_kernel", context["requests"][0]["selected"] and context["requests"][0]["uid"] == 1000,
            peer_pid=context["requests"][0]["pid"], peer_uid=context["requests"][0]["uid"])
+    before = system_queries()
+    dbus = json.loads(command(["unshare", "-m", "python3", __file__, "--mediated-dbus", "--guarded-nss"],
+                             timeout=5, preexec_fn=enter_group(group)))
+    addresses = [item[2] for item in dbus["data"][0]]
+    record("dbus_dns_bypasses_managed_nss_context", [203, 0, 113, 7] in addresses and system_queries() > before)
     record("malformed_nss_requests_do_not_kill_broker", context["rejected"] == 2)
     before = system_queries()
     context["ready"] = False
@@ -362,7 +368,6 @@ def broker_probes(group, system_queries):
                         preexec_fn=enter_group(group))
     record("dead_broker_requires_nss_fallback_guard", "203.0.113.7" in unguarded,
            observed_answer=unguarded.split()[0])
-    Path("/lab/nsswitch-protected.conf").write_text("passwd: files\ngroup: files\nhosts: files resolve\n")
     before = system_queries()
     denied = subprocess.run(["unshare", "-m", "python3", __file__, "--mediated-dns", "--guarded-nss"],
                             timeout=5, preexec_fn=enter_group(group), capture_output=True, text=True)
@@ -380,6 +385,7 @@ if __name__ == "__main__":
     parser.add_argument("--tcp", action="store_true")
     parser.add_argument("--isolated-dns", action="store_true")
     parser.add_argument("--mediated-dns", action="store_true")
+    parser.add_argument("--mediated-dbus", action="store_true")
     parser.add_argument("--guarded-nss", action="store_true")
     args = parser.parse_args()
     require_guest(need_root=not args.client)
@@ -393,11 +399,14 @@ if __name__ == "__main__":
         command(["ip", "addr", "add", "10.88.0.2/24", "dev", "isolated0"])
         command(["ip", "link", "set", "isolated0", "up"])
         print(command(["getent", "ahostsv4", "isolated.aivpn.test"], timeout=3), end="")
-    elif args.mediated_dns:
+    elif args.mediated_dns or args.mediated_dbus:
         command(["mount", "--bind", "/run/aivpn/resolve", "/run/systemd/resolve/io.systemd.Resolve"])
         if args.guarded_nss:
             command(["mount", "--bind", "/lab/nsswitch-protected.conf", "/etc/nsswitch.conf"])
-        print(command(["getent", "ahostsv4", "same.aivpn.test"], timeout=3,
-                      preexec_fn=enter_group(None, 1000)), end="")
+        query = ["getent", "ahostsv4", "same.aivpn.test"]
+        if args.mediated_dbus:
+            query = ["busctl", "--json=short", "call", "org.freedesktop.resolve1", "/org/freedesktop/resolve1",
+                     "org.freedesktop.resolve1.Manager", "ResolveHostname", "isit", "0", "dbus.aivpn.test", "2", "0"]
+        print(command(query, timeout=3, preexec_fn=enter_group(None, 1000)), end="")
     else:
         main()

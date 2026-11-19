@@ -64,7 +64,7 @@ def line_until(process, prefix, timeout=40):
     raise TimeoutError(prefix)
 
 
-def prepare_environment(endpoint_command=None):
+def prepare_environment(endpoint_command=None, network_config=None):
     lab.require_guest()
     assert 'aivpn.vertical-path=1' in Path('/proc/cmdline').read_text().split()
     lab.prepare_network()
@@ -79,7 +79,7 @@ def prepare_environment(endpoint_command=None):
         'listen_addr': '192.0.2.1:443', 'server_ip': '192.0.2.1:443',
         'key_file': '/run/vertical-server.key', 'clients_db': '/run/vertical-clients.json',
         'audit_log': '/run/vertical-audit.jsonl', 'mask_dir': '/lab/masks',
-        'tun_name': 'vertical-server', 'network_config': {'server_vpn_ip': '10.77.0.1', 'prefix_len': 24, 'mtu': 1280},
+        'tun_name': 'vertical-server', 'network_config': {'server_vpn_ip': '10.77.0.1', 'prefix_len': 24, 'mtu': 1280, **(network_config or {})},
         'enable_nat': True, 'kernel_downlink': False, 'log_level': 'info',
     }
     private_json('/run/vertical-server.json', server_config)

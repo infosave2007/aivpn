@@ -118,7 +118,11 @@ fn impersonated_system_thread_is_denied_before_open_and_on_existing_handle() {
         ptr,
     };
     use windows_sys::Win32::{Security::*, System::Threading::*};
+    let packet_stats = (0x12 << 16) | (1 << 14) | (0x8a1 << 2);
     let device = open().unwrap();
+    let stats = ioctl(&device, packet_stats, &[], 44).unwrap();
+    assert_eq!(stats.len(), 44);
+    assert_eq!(word(&stats, 0), 1);
     let mut raw_token = ptr::null_mut();
     identity::checked(unsafe {
         OpenProcessToken(
@@ -142,11 +146,44 @@ fn impersonated_system_thread_is_denied_before_open_and_on_existing_handle() {
                 .raw_os_error(),
             Some(5)
         );
+        // Пакетный IOCTL проходит проверку ядра даже без обертки DriverSession.
+        for (function, access, method) in [
+            (0x8a0, 3, 0),
+            (0x8a1, 1, 0),
+            (0x8a2, 1, 2),
+            (0x8a3, 2, 1),
+            (0x8a4, 3, 0),
+            (0x8a5, 1, 2),
+            (0x8a6, 2, 1),
+            (0x8a7, 3, 0),
+        ] {
+            let code = (0x12 << 16) | (access << 14) | (function << 2) | method;
+            assert_eq!(
+                ioctl(&device, code, &[], 44).unwrap_err().raw_os_error(),
+                Some(5),
+                "IOCTL {code:#x}"
+            );
+        }
         assert!(aivpn_desktop_agent::windows::driver::DriverSession::open().is_err());
     });
     identity::checked(unsafe { RevertToSelf() });
     assert!(result.is_ok());
     assert_ne!(wide_word(&query(&device, 0), 8), 0);
+    assert_eq!(ioctl(&device, packet_stats, &[], 44).unwrap().len(), 44);
+    drop(device);
+
+    let session = aivpn_desktop_agent::windows::driver::DriverSession::open().unwrap();
+    session.packet_statistics().unwrap();
+    identity::checked(unsafe { SetThreadToken(ptr::null(), duplicate.as_raw_handle()) });
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_eq!(
+            session.packet_statistics().unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }));
+    identity::checked(unsafe { RevertToSelf() });
+    assert!(result.is_ok());
+    session.packet_statistics().unwrap();
 }
 
 #[test]

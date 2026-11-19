@@ -152,6 +152,7 @@ fn policy_inputs(
             Owner::LinuxUser { uid }
         };
         let doc = PolicyDocument {
+            split_enabled: true,
             version: 1,
             id: format!("owner-{uid}"),
             generation: 1,

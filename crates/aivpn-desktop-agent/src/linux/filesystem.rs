@@ -26,6 +26,18 @@ pub struct LocatedExecutable {
     filesystem_path: Vec<u8>,
     filesystem_device: u64,
     mount_id: u64,
+    #[cfg(feature = "linux-kernel")]
+    source: SourceLocation,
+}
+
+#[cfg(feature = "linux-kernel")]
+struct SourceLocation {
+    directory: File,
+    canonical: PathBuf,
+    mount_id: u64,
+    filesystem_path: Vec<u8>,
+    device: u64,
+    scope: [u64; 4],
 }
 
 struct Namespace {
@@ -62,16 +74,62 @@ impl MountSnapshot {
         let mount_id = mount_id(executable.as_fd())?;
         let mount = self.mounts.get(&mount_id).ok_or_else(invalid_location)?;
         let filesystem_path = mount.filesystem_path(executable.canonical_path())?;
+        #[cfg(feature = "linux-kernel")]
+        let source = self.source_location(&executable)?;
         let located = LocatedExecutable {
             executable,
             namespace: self.namespace.clone(),
             filesystem_path,
             filesystem_device: mount.device,
             mount_id,
+            #[cfg(feature = "linux-kernel")]
+            source,
         };
         located.verify()?;
         Ok(located)
     }
+
+    #[cfg(feature = "linux-kernel")]
+    fn source_location(&self, executable: &ExecutableFile) -> io::Result<SourceLocation> {
+        let (directory, suffix) = executable.source_anchor()?;
+        let canonical = descriptor_path(&directory)?;
+        let id = mount_id(directory.as_fd())?;
+        let mount = self.mounts.get(&id).ok_or_else(invalid_location)?;
+        let mut path = mount.filesystem_path(&canonical)?;
+        if !path.ends_with(b"/") {
+            path.push(b'/');
+        }
+        path.extend_from_slice(&suffix);
+        let root = self.namespace.root.metadata()?;
+        let device = root.dev();
+        let major = libc::major(device);
+        let minor = libc::minor(device);
+        if major >= 1 << 12 || minor >= 1 << 20 {
+            return Err(invalid_location());
+        }
+        Ok(SourceLocation {
+            directory,
+            canonical,
+            mount_id: id,
+            filesystem_path: path,
+            device: mount.device,
+            scope: [
+                self.namespace.namespace.metadata()?.ino(),
+                (u64::from(major) << 20) | u64::from(minor),
+                root.ino(),
+                mount_id(self.namespace.root.as_fd())?,
+            ],
+        })
+    }
+}
+
+#[cfg(feature = "linux-kernel")]
+fn descriptor_path(file: &File) -> io::Result<PathBuf> {
+    let path = std::fs::read_link(format!("/proc/thread-self/fd/{}", file.as_raw_fd()))?;
+    if !path.is_absolute() || file.metadata()?.nlink() == 0 {
+        return Err(invalid_location());
+    }
+    Ok(path)
 }
 
 impl LocatedExecutable {
@@ -92,10 +150,31 @@ impl LocatedExecutable {
         self.filesystem_device
     }
 
+    #[cfg(feature = "linux-kernel")]
+    pub(crate) fn source_filesystem_path(&self) -> &[u8] {
+        &self.source.filesystem_path
+    }
+
+    #[cfg(feature = "linux-kernel")]
+    pub(crate) fn source_device(&self) -> u64 {
+        self.source.device
+    }
+
+    #[cfg(feature = "linux-kernel")]
+    pub(crate) fn source_scope(&self) -> [u64; 4] {
+        self.source.scope
+    }
+
     pub fn verify(&self) -> io::Result<()> {
         self.namespace.verify()?;
         self.executable.verify()?;
         if mount_id(self.executable.as_fd())? != self.mount_id {
+            return Err(invalid_location());
+        }
+        #[cfg(feature = "linux-kernel")]
+        if mount_id(self.source.directory.as_fd())? != self.source.mount_id
+            || descriptor_path(&self.source.directory)? != self.source.canonical
+        {
             return Err(invalid_location());
         }
         self.namespace.verify()

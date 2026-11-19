@@ -1,5 +1,5 @@
 #pragma once
-#include "../linux/kernel-policy/evaluate.h"
+#include "membership.h"
 
 #define AR_PROCESS_LIMIT 512u
 #define AR_BIND_LIMIT (AP_RULE_LIMIT + 1u)
@@ -17,8 +17,12 @@ typedef struct {
     PACCESS_TOKEN opening_token;
     BOOLEAN opening_impersonation;
     PACCESS_TOKEN token;
+    UINT64 origin_token;
+    PV_STATE provenance_state;
+    PV_CAPTURE *provenance;
     UINT64 marker_session;
     UINT32 negative[(AR_BIND_LIMIT + 31u) / 32u];
+    UINT32 runtime_negative[(AR_ALIAS_LIMIT + 31u) / 32u];
     USHORT path_length;
     WCHAR path[];
 } AR_ORIGIN;
@@ -42,6 +46,7 @@ typedef struct {
 
 static AR_BINDING bindings[AR_BIND_LIMIT];
 static UINT32 binding_count;
+static void packet_process_exit(PEPROCESS process);
 #include "identity_cache.h"
 
 static USHORT image_path_length(PCUNICODE_STRING path)
@@ -62,6 +67,8 @@ static AR_ORIGIN *origin_capture(PEPROCESS process, PFILE_OBJECT image, PCUNICOD
     AR_ORIGIN *origin = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*origin) + length, AR_POOL_TAG);
     if (!origin) { InterlockedDecrement(&origin_count); return NULL; }
     origin->references = 1;
+    origin->origin_token = pv_next(&pv_origin);
+    origin->provenance_state = origin->origin_token ? PV_UNREAD : PV_ID_EXHAUSTED;
     origin->process = process;
     ObReferenceObject(process);
     origin->token = PsReferencePrimaryToken(process);
@@ -79,10 +86,25 @@ static AR_ORIGIN *origin_capture(PEPROCESS process, PFILE_OBJECT image, PCUNICOD
     return origin;
 }
 
+/* System существует до регистрации process notify. Его реальный process instance
+   нужен для пакетов ядра и системных посредников, в том числе ICMP API. */
+static NTSTATUS cache_seed_system(void)
+{
+    AR_PROCESS *record = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*record), AR_POOL_TAG);
+    if (!record) return STATUS_INSUFFICIENT_RESOURCES;
+    record->self = origin_capture(PsInitialSystemProcess, NULL, NULL);
+    if (!record->self) { ExFreePoolWithTag(record, AR_POOL_TAG); return STATUS_INSUFFICIENT_RESOURCES; }
+    InterlockedIncrement(&record_count);
+    /* Вызывается один раз до установки process notify: таблица еще пуста. */
+    InterlockedExchangePointer((PVOID volatile *)&processes[0], record);
+    return STATUS_SUCCESS;
+}
+
 static void process_notify(PEPROCESS process, HANDLE pid, PPS_CREATE_NOTIFY_INFO info)
 {
     UNREFERENCED_PARAMETER(pid);
     if (!info) {
+        packet_process_exit(process);
         InterlockedIncrement(&readers);
         for (UINT32 i = 0; i < AR_PROCESS_LIMIT; i++) {
             AR_PROCESS *record = InterlockedCompareExchangePointer((PVOID volatile *)&processes[i], NULL, NULL);
@@ -124,12 +146,6 @@ static void process_notify(PEPROCESS process, HANDLE pid, PPS_CREATE_NOTIFY_INFO
     for (UINT32 i = 0; i < AR_PROCESS_LIMIT; i++)
         if (!InterlockedCompareExchangePointer((PVOID volatile *)&processes[i], record, NULL)) return;
     record_retire(record);
-}
-
-static void identity_stop(void)
-{
-    PsSetCreateProcessNotifyRoutineEx(process_notify, TRUE);
-    cache_stop();
 }
 
 static NTSTATUS token_sid(PACCESS_TOKEN token, TOKEN_INFORMATION_CLASS kind, UCHAR *sid, UINT32 *length)
@@ -183,9 +199,9 @@ static void file_view_close(AR_FILE_VIEW *view)
     if (view->handle) ZwClose(view->handle);
 }
 
-static NTSTATUS file_view_open(WCHAR *path, UINT32 units, AR_FILE_VIEW *view)
+static NTSTATUS file_view_open(const WCHAR *path, UINT32 units, AR_FILE_VIEW *view)
 {
-    UNICODE_STRING name = {(USHORT)(units * sizeof(WCHAR)), (USHORT)(units * sizeof(WCHAR)), path};
+    UNICODE_STRING name = {(USHORT)(units * sizeof(WCHAR)), (USHORT)(units * sizeof(WCHAR)), (PWCHAR)path};
     OBJECT_ATTRIBUTES attributes;
     InitializeObjectAttributes(&attributes, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE | OBJ_FORCE_ACCESS_CHECK,
         NULL, NULL);
@@ -331,7 +347,7 @@ static NTSTATUS bind_identity(const AR_BIND *request)
     return status;
 }
 
-static UINT32 sid_slot(const UCHAR *sid, UINT32 length, UINT32 kind)
+static UINT32 sid_slot(const AR_BINDING *bindings, UINT32 binding_count, const UCHAR *sid, UINT32 length, UINT32 kind)
 {
     if (!length) return 0;
     for (UINT32 i = 0; i < binding_count; i++)
@@ -340,7 +356,7 @@ static UINT32 sid_slot(const UCHAR *sid, UINT32 length, UINT32 kind)
     return 0;
 }
 
-static UINT32 file_slot(PFILE_OBJECT image)
+static UINT32 file_slot(const AR_BINDING *bindings, UINT32 binding_count, PFILE_OBJECT image)
 {
     for (UINT32 i = 0; i < binding_count; i++)
         if (bindings[i].kind == AR_BIND_FILE && same_stream(bindings[i].image, image)) return bindings[i].slot;
@@ -374,68 +390,26 @@ static BOOLEAN file_selected(const struct ap_policy *value, UINT32 slot)
 
 typedef struct { UINT32 units; WCHAR path[AR_PATH_UNITS]; } AR_OPENED_NAME;
 
-static BOOLEAN native_name(PCUNICODE_STRING name)
+/* Вызывается только под session mutex при PASSIVE_LEVEL. Результат terminal для origin. */
+static BOOLEAN opened_name(AR_ORIGIN *source, AR_OPENED_NAME *out)
 {
-    UNICODE_STRING prefix = RTL_CONSTANT_STRING(L"\\Device\\");
-    if (!image_path_length(name) || !RtlPrefixUnicodeString(&prefix, name, TRUE)) return FALSE;
-    UINT32 units = name->Length / sizeof(WCHAR), component = 0;
-    for (UINT32 i = 0; i <= units; i++) {
-        if (i < units && name->Buffer[i] == L'/') return FALSE;
-        if (i == units || name->Buffer[i] == L'\\') {
-            UINT32 length = i - component;
-            if ((length == 1 && name->Buffer[component] == L'.') ||
-                (length == 2 && name->Buffer[component] == L'.' && name->Buffer[component + 1] == L'.')) return FALSE;
-            component = i + 1;
-        }
-    }
+    if (source->provenance_state == PV_UNREAD)
+        source->provenance_state = provenance_get_copy(source->image, source->origin_token, &source->provenance);
+    if (source->provenance_state != PV_CAPTURED_EXACT_FO || !source->provenance) return FALSE;
+    out->units = source->provenance->info.units;
+    RtlCopyMemory(out->path, source->provenance->name, out->units * sizeof(WCHAR));
     return TRUE;
 }
 
-/* Только DIAGNOSE. DOS lookup идет в сохраненном effective token контексте creator. */
-static BOOLEAN opened_name(AR_ORIGIN *source, AR_OPENED_NAME *out)
-{
-    UNICODE_STRING raw = {source->path_length, source->path_length, source->path};
-    if (native_name(&raw)) {
-        out->units = raw.Length / sizeof(WCHAR);
-        RtlCopyMemory(out->path, raw.Buffer, raw.Length);
-        return TRUE;
-    }
-    UNICODE_STRING dos = RTL_CONSTANT_STRING(L"\\??\\");
-    if (raw.Length < 7 * sizeof(WCHAR) || !RtlPrefixUnicodeString(&dos, &raw, FALSE) ||
-        !((raw.Buffer[4] >= L'A' && raw.Buffer[4] <= L'Z') || (raw.Buffer[4] >= L'a' && raw.Buffer[4] <= L'z')) ||
-        raw.Buffer[5] != L':' || raw.Buffer[6] != L'\\' || !source->opening_token) return FALSE;
-    NTSTATUS status = PsImpersonateClient(PsGetCurrentThread(), source->opening_token, TRUE, TRUE, SecurityIdentification);
-    if (!NT_SUCCESS(status)) return FALSE;
-    UNICODE_STRING root = {6 * sizeof(WCHAR), 6 * sizeof(WCHAR), raw.Buffer};
-    OBJECT_ATTRIBUTES attributes;
-    InitializeObjectAttributes(&attributes, &root, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    HANDLE link = NULL;
-    status = ZwOpenSymbolicLinkObject(&link, SYMBOLIC_LINK_QUERY, &attributes);
-    UNICODE_STRING target = {0, sizeof(out->path), out->path};
-    if (NT_SUCCESS(status)) {
-        status = ZwQuerySymbolicLinkObject(link, &target, NULL);
-        ZwClose(link);
-    }
-    PsRevertToSelf();
-    if (!NT_SUCCESS(status) || !native_name(&target)) return FALSE;
-    UINT32 tail = raw.Length / sizeof(WCHAR) - 6;
-    out->units = target.Length / sizeof(WCHAR);
-    if (out->units + tail > AR_PATH_UNITS) return FALSE;
-    RtlCopyMemory(out->path + out->units, raw.Buffer + 6, tail * sizeof(WCHAR));
-    out->units += tail;
-    target.Length = (USHORT)(out->units * sizeof(WCHAR));
-    return native_name(&target);
-}
-
 static BOOLEAN negative_path(AR_ORIGIN *source, const AR_OPENED_NAME *name,
-    const struct ap_policy *value, UINT64 session)
+    const struct ap_policy *value, UINT64 session, const AR_BINDING *bindings, UINT32 binding_count)
 {
     if (source->marker_session != session) {
         RtlZeroMemory(source->negative, sizeof(source->negative));
         source->marker_session = session;
     }
     for (UINT32 i = 0; i < binding_count; i++) {
-        AR_BINDING *binding = &bindings[i];
+        const AR_BINDING *binding = &bindings[i];
         if (binding->kind != AR_BIND_FILE) continue;
         if (same_stream(source->image, binding->image)) continue;
         UINT32 bit = 1u << (i % 32u);
@@ -458,8 +432,8 @@ static BOOLEAN negative_path(AR_ORIGIN *source, const AR_OPENED_NAME *name,
     return FALSE;
 }
 
-static NTSTATUS resolve_origin(AR_ORIGIN *source, struct ap_origin *origin, AR_DIAGNOSTIC *details,
-    const struct ap_policy *value, UINT64 session)
+static NTSTATUS resolve_origin_in(AR_ORIGIN *source, struct ap_origin *origin, AR_DIAGNOSTIC *details,
+    const struct ap_policy *value, UINT64 session, const AR_BINDING *bindings, UINT32 binding_count)
 {
     UCHAR user[AR_SID_BYTES] = {0}, package[AR_SID_BYTES] = {0};
     UINT32 user_length = 0, package_length = 0;
@@ -468,13 +442,16 @@ static NTSTATUS resolve_origin(AR_ORIGIN *source, struct ap_origin *origin, AR_D
     status = token_sid(source->token, TokenAppContainerSid, package, &package_length);
     if (!NT_SUCCESS(status)) return status;
     origin->owner_kind = 2;
-    origin->owner = sid_slot(user, user_length, AR_BIND_OWNER);
-    origin->package = sid_slot(package, package_length, AR_BIND_PACKAGE);
+    origin->owner = sid_slot(bindings, binding_count, user, user_length, AR_BIND_OWNER);
+    origin->package = sid_slot(bindings, binding_count, package, package_length, AR_BIND_PACKAGE);
+    /* Объект корневого процесса дает ядро. У него нет пользовательского образа
+     * и предков приложения; подменяемый ParentProcessId здесь не используется. */
+    origin->resolved = source->process == PsInitialSystemProcess;
     FILE_ID_INFORMATION image = {0};
     HANDLE handle = NULL;
     BOOLEAN available = source->image && source->image->DeviceObject && source->image->SectionObjectPointer;
     if (available) {
-        origin->application = file_slot(source->image);
+        origin->application = file_slot(bindings, binding_count, source->image);
         /* FileID - только метаданные. Cleanup образа может уже запретить новый handle. */
         for (UINT32 i = 0; i < binding_count; i++)
             if (bindings[i].kind == AR_BIND_FILE && same_stream(source->image, bindings[i].image)) {
@@ -487,7 +464,7 @@ static NTSTATUS resolve_origin(AR_ORIGIN *source, struct ap_origin *origin, AR_D
         }
         AR_OPENED_NAME *name = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*name), AR_POOL_TAG);
         if (name) {
-            origin->resolved = opened_name(source, name) && !negative_path(source, name, value, session);
+            origin->resolved = opened_name(source, name) && !negative_path(source, name, value, session, bindings, binding_count);
             ExFreePoolWithTag(name, AR_POOL_TAG);
         }
     }
@@ -502,6 +479,12 @@ static NTSTATUS resolve_origin(AR_ORIGIN *source, struct ap_origin *origin, AR_D
         RtlCopyMemory(details->package, package, package_length);
     }
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS resolve_origin(AR_ORIGIN *source, struct ap_origin *origin, AR_DIAGNOSTIC *details,
+    const struct ap_policy *value, UINT64 session)
+{
+    return resolve_origin_in(source, origin, details, value, session, bindings, binding_count);
 }
 
 static NTSTATUS process_snapshot(PEPROCESS process, AR_PROCESS *record)

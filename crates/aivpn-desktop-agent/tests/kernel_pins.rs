@@ -229,6 +229,7 @@ fn writer_inputs(
     catalog.set_global_dns(&profile, &authority).unwrap();
     let mut registry = PolicyRegistry::new(Platform::Linux);
     let doc = PolicyDocument {
+        split_enabled: true,
         version: 1,
         id: "writer".into(),
         generation: 1,
@@ -257,6 +258,7 @@ fn probe_machine_policy(
         .unwrap();
     catalog.set_global_dns(&profile, authority).unwrap();
     let machine = PolicyDocument {
+        split_enabled: true,
         version: 1,
         id: "machine".into(),
         generation: 1,
@@ -776,6 +778,7 @@ fn blocking_policy() -> Vec<u8> {
         .unwrap();
     let policy = Policy::validate(
         PolicyDocument {
+            split_enabled: true,
             version: 1,
             id: "crash-gate".into(),
             generation: 1,

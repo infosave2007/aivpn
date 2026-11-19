@@ -14,6 +14,12 @@ struct ph_state {
 struct ph_hash {
     PH_U64 low, high;
 };
+/* Состояние до финализации позволяет дописать относительный путь к каталогу. */
+struct ph_stream {
+    struct ph_state state;
+    PH_U64 tail;
+    volatile PH_U64 length;
+};
 static __inline PH_U64 ph_rotate(PH_U64 value, unsigned count) {
     return (value << count) | (value >> (64 - count));
 }
@@ -38,6 +44,53 @@ static __inline PH_U64 ph_word(const PH_U8 *bytes) {
     for (unsigned j = 0; j < 8; j++)
         word |= (PH_U64)bytes[j] << (j * 8);
     return word;
+}
+static __inline void ph_stream_init(struct ph_stream *stream, PH_U64 k0, PH_U64 k1) {
+    stream->state = (struct ph_state){
+        0x736f6d6570736575ULL ^ k0, 0x646f72616e646f6dULL ^ k1 ^ 0xee,
+        0x6c7967656e657261ULL ^ k0, 0x7465646279746573ULL ^ k1,
+    };
+    stream->tail = stream->length = 0;
+}
+static __inline int ph_stream_write(struct ph_stream *stream, const PH_U8 *bytes, unsigned length) {
+    if (stream->length > 4095 || length > 4095 || length > 4095 - stream->length)
+        return -1;
+#ifdef AIVPN_BPF
+    AP_FOR(offset, 4096) {
+#else
+    for (unsigned offset = 0; offset < 4096; offset++) {
+#endif
+        if ((unsigned)offset >= length)
+            break;
+        unsigned position = (unsigned)stream->length & 7U;
+        stream->tail |= (PH_U64)bytes[offset] << (position * 8);
+        stream->length++;
+        if (position == 7) {
+            stream->state.d ^= stream->tail;
+            ph_round(&stream->state);
+            ph_round(&stream->state);
+            stream->state.a ^= stream->tail;
+            stream->tail = 0;
+        }
+    }
+    return 0;
+}
+static __inline __attribute__((always_inline)) struct ph_hash ph_stream_digest(const struct ph_stream *stream) {
+    struct ph_state state = stream->state;
+    PH_U64 tail = stream->tail | (stream->length << 56);
+    state.d ^= tail;
+    ph_round(&state);
+    ph_round(&state);
+    state.a ^= tail;
+    state.c ^= 0xee;
+    for (unsigned round = 0; round < 4; round++)
+        ph_round(&state);
+    struct ph_hash hash = {state.a ^ state.b ^ state.c ^ state.d, 0};
+    state.b ^= 0xdd;
+    for (unsigned round = 0; round < 4; round++)
+        ph_round(&state);
+    hash.high = state.a ^ state.b ^ state.c ^ state.d;
+    return hash;
 }
 static __inline struct ph_hash ph_path(const PH_U8 *path, unsigned length, PH_U64 k0, PH_U64 k1) {
     struct ph_state s = {0x736f6d6570736575ULL ^ k0, 0x646f72616e646f6dULL ^ k1 ^ 0xee,

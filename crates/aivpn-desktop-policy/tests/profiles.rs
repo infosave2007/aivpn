@@ -19,6 +19,7 @@ fn assignment() -> ProfileAssignment {
 fn policy(uid: u32, profile: &str) -> Policy {
     Policy::validate(
         PolicyDocument {
+            split_enabled: true,
             version: 1,
             id: "apps".into(),
             generation: 1,
@@ -153,6 +154,43 @@ fn assignment_generation_is_stable_only_for_the_same_network() {
     assert_eq!(ready(&mut catalog, &lease, changed).unwrap(), 3);
     assert!(catalog.available(&id, "2001:db8::8".parse().unwrap()));
     assert!(catalog.available(&id, "::ffff:203.0.113.8".parse().unwrap()));
+}
+
+#[test]
+fn status_exposes_current_addresses_and_keeps_registration_lookup_with_controllers() {
+    let mut catalog = ProfileCatalog::new(Platform::Linux, [8; 16]);
+    let admin = Authority {
+        machine_admin: true,
+        ..authority(1000)
+    };
+    let id = catalog
+        .register_stable(
+            &admin,
+            admin.user.clone(),
+            "local-key",
+            vec![authority(1001).user],
+        )
+        .unwrap();
+    let initial = catalog.list(&authority(1000)).unwrap().remove(0);
+    assert_eq!(initial.registration_key.as_deref(), Some("local-key"));
+    assert_eq!(initial.ipv4, None);
+    assert_eq!(
+        catalog.list(&authority(1001)).unwrap()[0].registration_key,
+        None
+    );
+    assert!(catalog.list(&authority(1002)).unwrap().is_empty());
+    let lease = catalog.begin_session(&id, &authority(1000)).unwrap();
+    let mut network = assignment();
+    network.ipv6 = Some("fd67::2".parse().unwrap());
+    ready(&mut catalog, &lease, network).unwrap();
+    let active = catalog.list(&authority(1000)).unwrap().remove(0);
+    assert_eq!(active.ipv4, Some(network.ipv4));
+    assert_eq!(active.ipv6, network.ipv6);
+    catalog.disconnect(&lease).unwrap();
+    let stopped = catalog.list(&authority(1000)).unwrap().remove(0);
+    assert_eq!(stopped.ipv4, None);
+    assert_eq!(stopped.ipv6, None);
+    assert_eq!(stopped.registration_key.as_deref(), Some("local-key"));
 }
 
 #[test]
@@ -424,10 +462,51 @@ fn starting_new_session_closes_previous_readiness_before_assignment() {
         .register(&authority(1000), authority(1000).user, vec![])
         .unwrap();
     let old = catalog.begin_session(&id, &authority(1000)).unwrap();
-    ready(&mut catalog, &old, assignment()).unwrap();
+    let before = ready(&mut catalog, &old, assignment()).unwrap();
+    let old_id = catalog.list(&authority(1000)).unwrap()[0]
+        .session_id
+        .unwrap();
+    assert_eq!(old_id, old.session_id());
     let new = catalog.begin_session(&id, &authority(1000)).unwrap();
     assert!(!catalog.available(&id, "203.0.113.8".parse().unwrap()));
-    ready(&mut catalog, &new, assignment()).unwrap();
+    assert_eq!(ready(&mut catalog, &new, assignment()).unwrap(), before);
+    let new_id = catalog.list(&authority(1000)).unwrap()[0]
+        .session_id
+        .unwrap();
+    assert_eq!(new_id, new.session_id());
+    assert_ne!(
+        new_id, old_id,
+        "Одинаковый адрес не должен связывать разные сеансы управления"
+    );
     assert!(catalog.disconnect(&old).is_err());
     assert!(catalog.available(&id, "203.0.113.8".parse().unwrap()));
+}
+
+#[test]
+fn session_identity_is_hidden_from_consumers_and_changes_after_catalog_restore() {
+    let admin = Authority {
+        machine_admin: true,
+        ..authority(0)
+    };
+    let mut catalog = ProfileCatalog::new(Platform::Linux, [21; 16]);
+    let id = catalog
+        .register(&admin, authority(1000).user, vec![authority(1001).user])
+        .unwrap();
+    let lease = catalog.begin_session(&id, &authority(1000)).unwrap();
+    ready(&mut catalog, &lease, assignment()).unwrap();
+    let old = catalog.list(&authority(1000)).unwrap()[0]
+        .session_id
+        .unwrap();
+    assert_eq!(catalog.list(&authority(1001)).unwrap()[0].session_id, None);
+    let saved = catalog.store_metadata().unwrap();
+    let mut restored = ProfileCatalog::restore_metadata(Platform::Linux, &saved).unwrap();
+    assert_eq!(restored.list(&authority(1000)).unwrap()[0].session_id, None);
+    let lease = restored.begin_session(&id, &authority(1000)).unwrap();
+    ready(&mut restored, &lease, assignment()).unwrap();
+    assert_ne!(
+        restored.list(&authority(1000)).unwrap()[0]
+            .session_id
+            .unwrap(),
+        old
+    );
 }

@@ -41,7 +41,7 @@ def main():
                 "early_mark_tcp_4", "early_mark_tcp_6", "scoped_nat_tcp_4", "scoped_nat_tcp_6",
                 "missing_vpn_route_is_blocked_4", "missing_vpn_route_is_blocked_6",
                 "system_path_survives_vpn_failure_4", "system_path_survives_vpn_failure_6",
-                "malformed_nss_requests_do_not_kill_broker"}
+                "malformed_nss_requests_do_not_kill_broker", "dbus_dns_bypasses_managed_nss_context"}
     if not required.issubset({check["name"] for check in summary["checks"]}):
         raise SystemExit("Guest не выполнил обязательные проверки")
     with kernel.open("rb") as image:

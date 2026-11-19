@@ -55,6 +55,7 @@ fn map(name: &str) -> OwnedFd {
 }
 fn document(owner: Owner, profile: &str, rules: Vec<RuleDocument>) -> PolicyDocument {
     PolicyDocument {
+        split_enabled: true,
         version: 1,
         id: "snapshot-policy".into(),
         generation: 1,

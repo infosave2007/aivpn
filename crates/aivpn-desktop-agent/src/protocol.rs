@@ -29,6 +29,19 @@ pub enum Command {
     DeleteProfile {
         profile: String,
     },
+    StartProfile {
+        profile: String,
+        connection: crate::connection::ConnectionDocument,
+    },
+    StopProfile {
+        profile: String,
+    },
+    SessionAdmin {
+        profile: String,
+        assignment_generation: NonZeroU64,
+        session_id: [u8; 16],
+        query: crate::administration::SessionQuery,
+    },
     GetPolicy {
         owner: Owner,
     },
@@ -49,6 +62,7 @@ pub enum Command {
         acknowledge_outage: bool,
     },
     ClearGlobalDns {},
+    Decommission {},
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +100,9 @@ pub enum Reply {
         revision: u64,
     },
     Done {},
+    SessionReply {
+        output: crate::administration::ReplyText,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +135,21 @@ pub struct Request {
 pub struct Response {
     id: NonZeroU64,
     result: Outcome,
+}
+
+/// Отложенный I/O выполняется после проверки полномочий, вне писателя состояния.
+pub enum PreparedResponse {
+    Ready(Response),
+    Deferred(Box<dyn FnOnce() -> Response + Send>),
+}
+
+impl PreparedResponse {
+    pub(crate) fn finish(self) -> Response {
+        match self {
+            Self::Ready(response) => response,
+            Self::Deferred(work) => work(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -154,6 +186,21 @@ impl<T> Versioned for ResponseEnvelope<T> {
 }
 
 impl Request {
+    pub fn response_timeout(&self) -> std::time::Duration {
+        match &self.command {
+            Command::SessionAdmin { query, .. } => query.timeout(),
+            Command::StartProfile { .. }
+            | Command::StopProfile { .. }
+            | Command::RegisterProfile { .. }
+            | Command::DeleteProfile { .. }
+            | Command::ApplyPolicy { .. }
+            | Command::RemovePolicy { .. }
+            | Command::SetGlobalDns { .. }
+            | Command::ClearGlobalDns {}
+            | Command::Decommission {} => std::time::Duration::from_secs(30),
+            _ => std::time::Duration::from_secs(5),
+        }
+    }
     pub fn new(id: NonZeroU64, command: Command) -> Self {
         Self { id, command }
     }
@@ -194,6 +241,10 @@ impl Response {
 
     pub fn result(&self) -> &Outcome {
         &self.result
+    }
+
+    pub fn into_result(self) -> Outcome {
+        self.result
     }
 
     pub fn from_json(bytes: &[u8]) -> Result<Self, ProtocolError> {

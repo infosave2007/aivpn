@@ -1,3 +1,4 @@
+#include "../dns_ports.h"
 #include <linux/bpf.h>
 #include <linux/in6.h>
 #include <stddef.h>
@@ -35,7 +36,7 @@ static __always_inline __u32 packet_zone(struct __sk_buff *packet) {
     return connection_zone(BPF_CORE_READ(internal, _nfct));
 }
 struct path {
-    void *mnt;
+    struct vfsmount *mnt;
     struct dentry *dentry;
 } __attribute__((preserve_access_index));
 struct inode {
@@ -44,6 +45,7 @@ struct inode {
 struct file {
     struct path f_path;
     struct inode *f_inode;
+    unsigned int f_flags;
 } __attribute__((preserve_access_index));
 struct linux_binprm {
     struct file *file;
@@ -69,6 +71,8 @@ struct task_struct {
     const struct cred *real_cred;
     int tgid;
     struct nsproxy *nsproxy;
+    struct fs_struct *fs;
+    struct nameidata *nameidata;
     unsigned int in_execve : 1;
 } __attribute__((preserve_access_index));
 struct path_buffer {
@@ -80,6 +84,11 @@ struct working_buffer {
     struct ap_context context;
 #ifdef AP_BINDING_SNAPSHOT
     struct bs_key lookup_key;
+    __u64 source_markers[4];
+    struct ap_lookup_candidate prefix_physical, prefix_logical;
+    struct lookup_fs_work base_guard;
+    char lookup_suffix[4096];
+    volatile __u32 lookup_output, lookup_component;
 #endif
     __u32 busy, reserved;
 };
@@ -171,6 +180,7 @@ struct {
     __type(key, __u32);
     __type(value, __u32);
 } profile_zones SEC(".maps");
+#include "dns-state.h"
 /* Нулевой mask сохраняет прежний ABI fixtures; новый путь резервирует старшие 16 bits. */
 static __always_inline int profile_mark_matches(const struct profile *profile, __u32 mark) {
     __u32 mask = profile->mark_mask ? profile->mark_mask : ~0U;
@@ -340,6 +350,10 @@ static __noinline int owner_needs_capture(__u32 uid) {
     int found = bs_begin(&view, uid);
     if (found <= 0)
         return 0;
+    struct working_buffer *work = scratch_acquire();
+    if (!work)
+        return 0;
+    view.lookup = &work->lookup_key;
 #else
     __u64 owner = 3ULL << 32;
     view.policy = bpf_map_lookup_elem(&policies, &owner);
@@ -355,10 +369,15 @@ static __noinline int owner_needs_capture(__u32 uid) {
         if ((unsigned)index >= view.policy->count)
             break;
         const struct ap_rule *rule = AP_VIEW_RULE(&view, index);
-        if (!rule)
-            return 0;
+        if (!rule) {
+            needs_capture = 0;
+            break;
+        }
         needs_capture |= rule->selector != 0;
     }
+#ifdef AP_BINDING_SNAPSHOT
+    scratch_release(work);
+#endif
     return needs_capture;
 }
 
@@ -435,14 +454,26 @@ int BPF_PROG(inherit_process, struct task_struct *child, unsigned long flags, in
     return 0;
 }
 
+#ifdef AP_BINDING_SNAPSHOT
+#include "lookup-capture.h"
+#endif
+
 SEC("lsm/bprm_creds_for_exec")
 int BPF_PROG(capture_exec_begin, struct linux_binprm *bprm, int ret) {
     (void)ctx;
     struct task_capture *capture = capture_current(1);
-    if (capture)
+    if (capture) {
         capture->pending.active = 0;
-    if (ret || BPF_CORE_READ_BITFIELD_PROBED(bprm, is_check))
+        lookup_pending_clear(&capture->pending);
+    }
+    if (ret || BPF_CORE_READ_BITFIELD_PROBED(bprm, is_check)) {
+#ifdef AP_BINDING_SNAPSHOT
+        struct lookup_capture *lookup = lookup_current(0);
+        if (lookup)
+            lookup_clear_ready(lookup);
+#endif
         return ret;
+    }
     struct process_companion *companion = task_companion(bpf_get_current_task_btf(), 1);
     if ((!capture || !companion) && owner_needs_capture((__u32)bpf_get_current_uid_gid()))
         return -12;
@@ -456,6 +487,9 @@ int BPF_PROG(capture_exec_begin, struct linux_binprm *bprm, int ret) {
     capture->pending.source.owner_epoch = capture->committed.self.source.owner_epoch;
     capture->pending.source.exec_identity = capture->pending.attempt;
     classify(&capture->pending.source, bprm->file);
+#ifdef AP_BINDING_SNAPSHOT
+    lookup_take_source(&capture->pending, bprm->file);
+#endif
     capture->pending.active = 1;
     return 0;
 }
@@ -481,6 +515,7 @@ int BPF_PROG(classify_exec, struct linux_binprm *bprm) {
                 task_identity(bpf_get_current_task_btf(), 1));
     frame->source.exec_identity = frame->image.exec_identity = exec;
     classify(&frame->image, bprm->file);
+    lookup_pending_commit(frame, &capture->pending);
     capture->pending.active = 0;
     publish_capture(capture, companion);
     return 0;
@@ -494,6 +529,7 @@ struct sock_common {
     unsigned short skc_family, skc_dport;
     __u32 skc_daddr, skc_rcv_saddr;
     unsigned short skc_num;
+    struct sock *skc_listener;
     struct in6_addr skc_v6_daddr, skc_v6_rcv_saddr;
 } __attribute__((preserve_access_index));
 struct sock {
@@ -562,13 +598,25 @@ __noinline void fill_origin(struct ap_origin *origin __arg_nonnull,
 #include "binding-evaluate.h"
 #endif
 
+#ifdef AP_BINDING_SNAPSHOT
+static __always_inline void copy_process_state(struct process_state *target,
+                                                const struct process_state *source) {
+#else
 __noinline void copy_process_state(struct process_state *target __arg_nonnull,
-                                   const struct process_state *source __arg_nonnull) {
-    target->self = source->self;
-    target->snapshot_identity = source->snapshot_identity;
+                                    const struct process_state *source __arg_nonnull) {
+#endif
+    if (target == source)
+        return;
+    target->snapshot_identity = 0;
+    __asm__ __volatile__("" ::: "memory");
+    copy_exec_frame(&target->self, &source->self);
     target->parent_count = source->parent_count;
     target->ancestry_flags = source->ancestry_flags;
-    AP_FOR(index, AP_PARENT_LIMIT) { target->parents[index] = source->parents[index]; }
+    AP_FOR(index, AP_PARENT_LIMIT) {
+        copy_history_slot(&target->parents[index], &source->parents[index]);
+    }
+    __asm__ __volatile__("" ::: "memory");
+    target->snapshot_identity = source->snapshot_identity;
 }
 
 #include "policy-choice.h"
@@ -1743,11 +1791,46 @@ static __noinline int transport_final_output(struct bpf_nf_ctx *context, const s
     }
     return -1;
 }
+
+/* Проверяется каждый пакет, включая прежние SYSTEM-сокеты до смены DNS ОС. */
+static __noinline int dns_final_output(struct bpf_nf_ctx *context, const struct tcp_tuple *tuple) {
+    __u32 zero = 0;
+    const struct dns_guard_state *guard = bpf_map_lookup_elem(&dns_guard, &zero);
+    if (!guard || !guard->active || guard->netns != tuple->netns ||
+        (tuple->protocol != 6 && tuple->protocol != 17) ||
+        !ar_guarded_dns_destination(tuple->destination_port, tuple->family, tuple->destination))
+        return 1;
+    struct dns_listener_key endpoint = {.netns = tuple->netns, .family = tuple->family,
+                                        .protocol = tuple->protocol, .port = tuple->destination_port};
+    __builtin_memcpy(endpoint.address, tuple->destination, 16);
+    const struct dns_listener_value *listener = bpf_map_lookup_elem(&dns_listeners, &endpoint);
+    if (listener && listener->cookie && listener->device == device_identity(context->state->out)) {
+        const struct dns_listener_key *live = bpf_map_lookup_elem(&dns_listener_fds, &listener->cookie);
+        if (live && !__builtin_memcmp(live, &endpoint, sizeof(endpoint))) return 1;
+    }
+    struct sock *socket = BPF_CORE_READ((struct sk_buff___ct *)context->skb, sk);
+    if (!socket) return 0;
+    struct flow_key key = {.cookie = BPF_CORE_READ(socket, __sk_common.skc_cookie.counter),
+                           .family = tuple->family, .protocol = tuple->protocol,
+                           .port = tuple->destination_port};
+    __builtin_memcpy(key.destination, tuple->destination, 16);
+    const struct dns_registration *entry = bpf_map_lookup_elem(&dns_sockets, &key.cookie);
+    if (!entry || !dns_registration_allowed(entry, &key) || entry->netns != tuple->netns) return 0;
+    const struct profile *profile = bpf_map_lookup_elem(&profiles, &entry->slot);
+    if (!profile || profile->interface_index != (__u32)BPF_CORE_READ(context->state, out, ifindex) ||
+        profile->device_identity != device_identity(context->state->out) ||
+        !profile_mark_matches(profile, BPF_CORE_READ(context->skb, mark))) return 0;
+    for (unsigned index = 0; index < 16; index++)
+        if ((tuple->family == 6 || index < 4) &&
+            tuple->source[index] != (tuple->family == 4 ? profile->ipv4[index] : profile->ipv6[index])) return 0;
+    return 1;
+}
 SEC("netfilter") int guard_final_output(struct bpf_nf_ctx *context) {
     struct tcp_tuple tuple = {0};
     int parsed = netfilter_tcp_tuple(context, &tuple);
     int transport = parsed >= 0 ? transport_final_output(context, &tuple) : -1;
     if (transport >= 0) return transport;
+    if (parsed >= 0 && !dns_final_output(context, &tuple)) return 0;
 #ifdef AP_BINDING_SNAPSHOT
     if (parsed >= 0 && (tuple.protocol == 6 || tuple.protocol == 17)) {
         int allowed = snapshot_final_output(context, &tuple);

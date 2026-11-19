@@ -1,18 +1,19 @@
 //! Единственный вход работника - унаследованный приватный канал службы.
 
-use aivpn_client::{
-    client::ClientConfig, tunnel::TunnelConfig, AivpnClient, ConfirmedAssignment, ManagedEndpoint,
-};
+use crate::managed_worker_config::client_config;
+use aivpn_client::{AivpnClient, ConfirmedAssignment, ManagedEndpoint};
 use aivpn_common::{
     error::{Error, Result},
     network_config::ClientNetworkConfig,
     transport::SocketGuard,
 };
 use aivpn_desktop_agent::{
-    linux::{restrict_packet_worker, worker_protocol::InterfaceAssignment},
+    linux::{
+        initialize_packet_worker,
+        worker_protocol::{InterfaceAssignment, WorkerEvent},
+    },
     unix::LocalStream,
 };
-use base64::Engine;
 use std::{
     io,
     net::SocketAddr,
@@ -32,12 +33,7 @@ struct ServiceChannel {
 }
 
 impl ServiceChannel {
-    fn exchange(
-        &self,
-        mut event: serde_json::Value,
-        descriptor: Option<BorrowedFd<'_>>,
-    ) -> Result<Vec<u8>> {
-        event["generation"] = self.generation.into();
+    fn exchange(&self, event: WorkerEvent, descriptor: Option<BorrowedFd<'_>>) -> Result<Vec<u8>> {
         let mut stream = self
             .stream
             .lock()
@@ -46,7 +42,7 @@ impl ServiceChannel {
             &serde_json::to_vec(&event).map_err(io::Error::other)?,
             &descriptor.into_iter().collect::<Vec<_>>(),
         )?;
-        let response = stream.receive(Some(Duration::from_secs(5)))?;
+        let response = stream.receive(Some(event.response_timeout()))?;
         if !response.descriptors.is_empty() {
             return Err(Error::Session(
                 "Служба отказала в операции работника".into(),
@@ -54,14 +50,19 @@ impl ServiceChannel {
         }
         Ok(response.payload)
     }
-    fn call(&self, event: serde_json::Value, descriptor: Option<BorrowedFd<'_>>) -> Result<()> {
+    fn call(&self, event: WorkerEvent, descriptor: Option<BorrowedFd<'_>>) -> Result<()> {
         if self.exchange(event, descriptor)? != b"ACK" {
             return Err(Error::InvalidPacket("Нет подтверждения службы"));
         }
         Ok(())
     }
-    fn reconnect(&self) -> Result<u64> {
-        let bytes = self.exchange(serde_json::json!({"event":"reconnecting"}), None)?;
+    fn reconnect(&self) -> Result<(u64, SocketAddr)> {
+        let bytes = self.exchange(
+            WorkerEvent::Reconnecting {
+                generation: self.generation,
+            },
+            None,
+        )?;
         let reply: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
         let next = reply["next_generation"]
             .as_u64()
@@ -74,7 +75,8 @@ impl ServiceChannel {
         {
             return Err(Error::InvalidPacket("Чужое поколение службы"));
         }
-        Ok(next)
+        let peer = serde_json::from_value(reply["peer"].clone()).map_err(io::Error::other)?;
+        Ok((next, peer))
     }
 }
 
@@ -87,7 +89,10 @@ impl SocketGuard for ServiceChannel {
     }
     fn protect(&self, descriptor: i32) -> Result<()> {
         self.call(
-            serde_json::json!({"event":"transport","peer":self.peer}),
+            WorkerEvent::Transport {
+                generation: self.generation,
+                peer: self.peer,
+            },
             Some(unsafe { BorrowedFd::borrow_raw(descriptor) }),
         )
     }
@@ -110,68 +115,15 @@ impl SocketGuard for ServiceChannel {
 
 impl ConfirmedAssignment for ServiceChannel {
     fn confirmed_assignment(&self, config: &ClientNetworkConfig) -> Result<()> {
-        let assignment = InterfaceAssignment {
-            client_ip: config.client_ip,
-            server_vpn_ip: config.server_vpn_ip,
-            prefix_len: config.prefix_len,
-            mtu: config.mtu,
-            mdh_len: config.mdh_len,
-        };
+        let assignment = InterfaceAssignment::from_config(config)?;
         self.call(
-            serde_json::json!({"event":"assignment","network":assignment}),
+            WorkerEvent::Assignment {
+                generation: self.generation,
+                network: assignment,
+            },
             None,
         )
     }
-}
-
-fn key(value: &serde_json::Value, field: &str) -> io::Result<[u8; 32]> {
-    base64::engine::general_purpose::STANDARD
-        .decode(
-            value[field]
-                .as_str()
-                .ok_or_else(|| io::Error::other("Нет поля ключа профиля"))?,
-        )
-        .map_err(|_| io::Error::other("Некорректный формат ключа профиля"))?
-        .try_into()
-        .map_err(|_| io::Error::other("Некорректный размер ключа профиля"))
-}
-
-fn client_config(value: &serde_json::Value, name: String) -> io::Result<ClientConfig> {
-    let psk = key(value, "p")?;
-    let presets = aivpn_common::mask::preset_masks::all();
-    let hash = blake3::derive_key("aivpn-bootstrap-mask-v1", &psk);
-    let mask = presets[hash[0] as usize % presets.len()].clone();
-    let network = serde_json::from_value(value["n"].clone()).map_err(io::Error::other)?;
-    Ok(ClientConfig {
-        server_addr: value["s"]
-            .as_str()
-            .ok_or_else(|| io::Error::other("Нет адреса сервера"))?
-            .into(),
-        server_public_key: key(value, "k")?,
-        server_signing_key: Some(key(value, "sk")?),
-        preshared_key: Some(psk),
-        initial_mask: mask,
-        tun_config: TunnelConfig::from_network_config(name, network, false),
-        proxy_listen: None,
-        proxy_dns: Vec::new(),
-        mtls_cert: None,
-        initial_adaptive_level: aivpn_common::quality::AdaptiveLevel::Off,
-        polymorphic_base: None,
-        share_mask_feedback: false,
-        receive_mask_hints: false,
-        country_code: None,
-        mask_operator_pubkey: None,
-        mask_verify_mode: Default::default(),
-        network_change_notify: None,
-        is_bootstrap_fallback: false,
-        control_only: false,
-        inbound_control_tap: None,
-        node_identity: None,
-        pool_node_id: None,
-        remote_verified_node: None,
-        remote_enroll_hook: None,
-        transport: None,
-    })
 }
 
 pub fn run() -> Result<()> {
@@ -192,15 +144,16 @@ pub fn run() -> Result<()> {
     if unsafe { libc::geteuid() } != 65532 {
         return Err(Error::InvalidPacket("Работник запускается службой"));
     }
-    restrict_packet_worker(control.as_fd())?;
+    let runtime = initialize_packet_worker(control.as_fd(), crate::managed_worker_config::runtime)?;
     let monitor = control.try_clone()?;
     let mut stream = LocalStream::new(UnixStream::from(control));
+    let service_pid = stream.peer_credentials()?.pid;
     stream.send(b"RESTRICTED", &[])?;
     let mut start = stream.receive(Some(Duration::from_secs(5)))?;
-    if start.descriptors.len() != 1 {
+    if start.descriptors.len() != 2 {
         return Err(Error::InvalidPacket("Нет пакетного канала"));
     }
-    let profile: serde_json::Value =
+    let mut profile: serde_json::Value =
         serde_json::from_slice(&start.payload).map_err(io::Error::other)?;
     let name = profile["name"]
         .as_str()
@@ -235,29 +188,49 @@ pub fn run() -> Result<()> {
             }
         }
     });
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     let result = runtime.block_on(async {
         use aivpn_client::reconnect::{
             should_reset_backoff, wait_reconnect_backoff, INITIAL_BACKOFF, MAX_BACKOFF,
         };
+        let administration = start.descriptors.pop().unwrap();
+        let administration = aivpn_desktop_agent::linux::administration_stream(
+            administration,
+            service_pid,
+        )
+        .inspect_err(
+            |error| tracing::error!(%error, "Не удалось подготовить канал администрирования"),
+        )?;
+        let administration = crate::managed_administration::AdministrationServer::start(
+            tokio::net::UnixStream::from_std(administration)?,
+        );
         let descriptor = start.descriptors.remove(0);
         let mut backoff = INITIAL_BACKOFF;
+        let mut reconnect = crate::managed_worker_config::ReconnectState::default();
         loop {
             let endpoint =
                 ManagedEndpoint::new(descriptor.try_clone()?, name.clone(), channel.clone())?;
-            let config = client_config(&profile["connection"], name.clone())?;
-            let mut client = AivpnClient::new_managed(config, endpoint, channel.clone())?;
+            let config = reconnect.config(&profile["connection"], name.clone())?;
+            let identity = crate::managed_worker_config::device_identity(&profile["connection"])?;
+            let mut client = AivpnClient::new_managed_with_device_identity(
+                config,
+                endpoint,
+                channel.clone(),
+                identity,
+            )?;
+            crate::managed_worker_config::apply_runtime(&mut client, &profile["connection"])?;
+            administration.bind(channel.generation, client.session_administration()?)?;
             let started = std::time::Instant::now();
             let result = client.run(shutdown.clone()).await;
+            administration.clear();
+            let retry = reconnect.record(client.ever_connected(), client.terminal_rejected());
             client.disconnect().await;
             drop(client);
-            if shutdown.load(Ordering::Acquire) {
+            if shutdown.load(Ordering::Acquire) || !retry {
                 return result;
             }
             // ACK доказывает ready=0, отзыв cookie и новую service-owned lease.
-            let next = channel.reconnect()?;
+            let (next, peer) = channel.reconnect()?;
+            profile["connection"]["s"] = peer.to_string().into();
             channel = Arc::new(ServiceChannel {
                 stream: channel.stream.clone(),
                 generation: next,
@@ -275,7 +248,12 @@ pub fn run() -> Result<()> {
     });
     shutdown.store(true, Ordering::Release);
     let _ = observer.join();
-    let _ = channel.call(serde_json::json!({"event":"disconnected"}), None);
+    let _ = channel.call(
+        WorkerEvent::Disconnected {
+            generation: channel.generation,
+        },
+        None,
+    );
     result
 }
 
@@ -284,6 +262,40 @@ mod assignment_tests {
     use super::*;
     use aivpn_common::network_config::VpnNetworkConfig;
     use aivpn_desktop_agent::linux::worker_protocol::WorkerEvent;
+
+    #[test]
+    fn assignment_waits_for_service_to_finish_a_slow_policy_installation() {
+        let network = VpnNetworkConfig {
+            server_vpn_ip: "10.77.0.1".parse().unwrap(),
+            prefix_len: 24,
+            mtu: 1280,
+            ..Default::default()
+        };
+        let config = network.client_config("10.77.0.2".parse().unwrap()).unwrap();
+        let (worker, service) = UnixStream::pair().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut service = LocalStream::new(service);
+            let frame = service.receive(Some(Duration::from_secs(5))).unwrap();
+            assert!(frame.descriptors.is_empty());
+            assert!(matches!(
+                serde_json::from_slice::<WorkerEvent>(&frame.payload).unwrap(),
+                WorkerEvent::Assignment { generation: 7, .. }
+            ));
+            std::thread::sleep(Duration::from_secs(6));
+            let _ = service.send(b"ACK", &[]);
+        });
+        let channel = ServiceChannel {
+            stream: Arc::new(Mutex::new(LocalStream::new(worker))),
+            generation: 7,
+            peer: "192.0.2.1:443".parse().unwrap(),
+        };
+        let result = channel.confirmed_assignment(&config);
+        reader.join().unwrap();
+        assert!(
+            result.is_ok(),
+            "Подтвержденное назначение потеряно: {result:?}"
+        );
+    }
 
     fn round_trip(keepalive: Option<u8>) {
         let network = VpnNetworkConfig {

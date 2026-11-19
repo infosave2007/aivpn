@@ -86,6 +86,12 @@ impl VerifiedAlias {
     pub fn negative_keys(&self) -> [[u64; 3]; 2] {
         self.record.keys
     }
+    pub fn source_keys(&self) -> [[u64; 3]; 2] {
+        self.record.source_keys
+    }
+    pub fn source_scope(&self) -> [u64; 4] {
+        self.record.source_scope
+    }
 }
 #[derive(Clone)]
 pub struct VerifiedGroup {
@@ -189,6 +195,33 @@ impl BindingRecovery {
 }
 
 impl KernelWriter {
+    pub(in crate::linux::kernel) fn retirement_pins(
+        &mut self,
+    ) -> io::Result<Vec<super::super::retirement::Pin>> {
+        self.check_owner()?;
+        let mut pins = match &self.kernel {
+            super::KernelResources::Snapshot(kernel) => {
+                kernel.retirement_pins().map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("Проверка основных pins перед удалением: {error}"),
+                    )
+                })?
+            }
+            _ => return Err(io::ErrorKind::Unsupported.into()),
+        };
+        pins.extend(
+            self.with_registry(|writer, registry| registry.retirement_pins(writer))
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("Проверка pins привязок перед удалением: {error}"),
+                    )
+                })?,
+        );
+        Ok(pins)
+    }
+
     /// Порядок блокировок службы: Control, slots, bindings. Последние два каталога
     /// разные; повторное открытие того же каталога отказывает на flock.
     pub fn open_verified_bindings(&mut self, store: StateDirectory) -> io::Result<()> {
@@ -349,7 +382,7 @@ fn select_aliases(
     let mut selected = BTreeSet::new();
     for policy in registry.policies() {
         let owner = encode_owner(&policy.document().owner)?;
-        for rule in &policy.document().rules {
+        for rule in &policy.effective_document().rules {
             if let Selector::Executable { path } = &rule.application {
                 selected.insert(Selected {
                     owner,

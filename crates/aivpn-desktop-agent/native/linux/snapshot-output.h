@@ -111,6 +111,30 @@ SEC("netfilter") int ensure_local_dispatch(struct bpf_nf_ctx *context) {
     return 1;
 }
 
+static __always_inline int dispatch_needs_system_source(const struct cached_route *route) {
+    return route->decision.action == 0 && !route->system_device;
+}
+
+/* Входящий SYSTEM уже принят, но первая отправка еще не закрепила source.
+ * Дополняем только это доказательство. Решение, id и lifetime не меняются. */
+static __noinline int dispatch_bind_system_source(struct ss_flow *flow, struct ss_lifetime *token,
+                                                  const struct ss_request *request,
+                                                  struct ss_record *record) {
+    __u64 word = sa_read(&flow->publication);
+    if (!request->system_device || !request->source_port ||
+        word != ((record->id << 2) | SA_ADMITTED) || !sa_gc_claim(&flow->publication, word)) return -1;
+    int allowed = token->alive && token->cookie == flow->key.cookie && token->epoch == flow->epoch &&
+                  flow->route.decision.action == 0;
+    if (allowed && !flow->route.system_device) {
+        flow->source_port = request->source_port;
+        __builtin_memcpy(flow->system_source, request->system_source, 16);
+        flow->route.system_device = request->system_device;
+    }
+    if (__sync_val_compare_and_swap(&flow->publication, (word & ~3ULL) | SA_UPDATING, word) !=
+        ((word & ~3ULL) | SA_UPDATING)) return -1;
+    return allowed && token->alive && ss_flow_read(flow, record, 0) == 1 ? 0 : -1;
+}
+
 /* Pure payload refresh не получает ссылок на graph. */
 static __noinline int dispatch_refresh(struct ss_flow *flow, struct ss_lifetime *token,
                                         struct ar_work *work, int logical) {
@@ -120,7 +144,11 @@ static __noinline int dispatch_refresh(struct ss_flow *flow, struct ss_lifetime 
     if (!token->alive || token->cookie != flow->key.cookie || token->epoch != flow->epoch) return -1;
     int found = ss_flow_read(flow, record, 1);
     if (found < 1) return -1;
-    if (found == 1 && record->admitted) return 0;
+    if (found == 1 && record->admitted) {
+        if (!logical && dispatch_needs_system_source(&record->route))
+            return dispatch_bind_system_source(flow, token, request, record);
+        return 0;
+    }
     __u64 word = sa_read(&flow->publication);
     if ((word >> 2) != record->id) return -1;
     if ((word & 3) == SA_ADMITTED) {
@@ -156,7 +184,8 @@ static __noinline int dispatch_refresh(struct ss_flow *flow, struct ss_lifetime 
     return token->alive && ss_flow_read(flow, record, 0) == 1 ? 0 : -1;
 }
 
-static __noinline int dispatch_parent(struct ss_state *saved, struct ar_work *work) {
+static __always_inline int dispatch_parent(struct ss_state *saved, struct ar_work *work,
+                                       const struct process_companion *companion) {
     struct ss_flow *parent = saved->logical_node;
     struct ss_lifetime *token = saved->logical_lifetime;
     parent = parent ? bpf_refcount_acquire_impl(parent, 0) : 0;
@@ -167,7 +196,7 @@ static __noinline int dispatch_parent(struct ss_state *saved, struct ar_work *wo
     if (ss_flow_read(parent, &work->logical.flow, 1) != 1) goto done;
     if (!work->logical.flow.admitted) {
         __builtin_memset(&work->resolution.proposed, 0, sizeof(work->resolution.proposed));
-        if (ar_desired(saved, &saved->logical_key, &work->resolution.proposed, &work->resolution.companion) ||
+        if (ar_desired(saved, &saved->logical_key, &work->resolution.proposed, companion) ||
             dispatch_refresh(parent, token, work, 1)) goto done;
     }
     ss_copy_route(&work->resolution.proposed, &work->logical.flow.route);
@@ -181,7 +210,8 @@ done:
     return result;
 }
 
-static __noinline int dispatch_payload(struct ss_state *saved, struct ar_work *work, int post) {
+static __noinline int dispatch_payload(struct ss_state *saved, struct ar_work *work, int post,
+                                        const struct process_companion *companion) {
     struct ss_flow *flow = 0;
     struct ss_lifetime *token = saved->lifetime;
     token = token ? bpf_refcount_acquire_impl(token, 0) : 0;
@@ -202,12 +232,13 @@ static __noinline int dispatch_payload(struct ss_state *saved, struct ar_work *w
     if (!flow || !token || !token->alive || token->cookie != saved->cookie ||
         flow->epoch != token->epoch || ss_key_order(&flow->key, &work->key)) goto done;
     if (ss_flow_read(flow, &work->resolved.flow, 1) < 1) goto done;
-    if (!post && !work->resolved.flow.admitted) {
+    if (!post && (!work->resolved.flow.admitted ||
+                  dispatch_needs_system_source(&work->resolved.flow.route))) {
         if (saved->logical_cookie) {
-            if (dispatch_parent(saved, work)) goto done;
+            if (dispatch_parent(saved, work, companion)) goto done;
         } else {
             __builtin_memset(&work->resolution.proposed, 0, sizeof(work->resolution.proposed));
-            if (ar_desired(saved, &work->key, &work->resolution.proposed, &work->resolution.companion)) goto done;
+            if (ar_desired(saved, &work->key, &work->resolution.proposed, companion)) goto done;
         }
         if (dispatch_refresh(flow, token, work, 0)) goto done;
     }
@@ -245,7 +276,8 @@ int BPF_PROG(prepare_packet_dispatch, struct sk_buff *packet, const struct nf_ho
     if (saved && (saved->cookie != work->key.cookie ||
         (saved->kind != SS_CLASSIFIED && saved->kind != SS_PRESERVED && saved->kind != SS_EMPTY))) goto done;
     int found = ar_read(&work->key, &work->cached);
-    if (found == 1 && (work->cached.admission == 1 || state->hook == 4)) goto done;
+    if (found == 1 && ((work->cached.admission == 1 &&
+                       !dispatch_needs_system_source(&work->cached.route)) || state->hook == 4)) goto done;
     work->request.source_port = work->tuple.source_port;
     work->request.set_device = 1;
     work->request.system_device = device_identity(state->out);
@@ -254,7 +286,7 @@ int BPF_PROG(prepare_packet_dispatch, struct sk_buff *packet, const struct nf_ho
         saved = ss_bootstrap_preserved(socket, &work->key, &work->request);
     if (!saved || (saved->kind != SS_CLASSIFIED && saved->kind != SS_PRESERVED) ||
         saved->cookie != work->key.cookie) goto done;
-    dispatch_payload(saved, work, state->hook == 4);
+    dispatch_payload(saved, work, state->hook == 4, route_companion(saved, socket));
 done:
     __sync_lock_test_and_set(&work->busy, 0);
     return 0;
@@ -299,7 +331,7 @@ static __noinline int snapshot_final_output(struct bpf_nf_ctx *context,
         __u32 zero = 0;
         void *inner = bpf_map_lookup_elem(&binding_root, &zero);
         const struct bs_value *meta = inner ? bs_lookup(inner, BS_META, 0, 0, 0, 0) : 0;
-        if (!meta || meta->words[0] != 1 || !meta->words[1] || !meta->words[2] || !meta->words[3] ||
+        if (!meta || meta->words[0] != 2 || !meta->words[1] || !meta->words[2] || !meta->words[3] ||
             !bs_lookup(inner, BS_IDENTITY, 0, 0, 0, 0) || meta->words[1] != current->route.binding_epoch) goto done;
     }
     if (!snapshot_output_path(context, tuple, current)) goto done;

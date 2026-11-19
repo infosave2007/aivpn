@@ -101,6 +101,7 @@ fn registry(authority: &Authority, profile: &str, inherit: bool) -> PolicyRegist
             ];
         }
         let mut document = PolicyDocument {
+            split_enabled: true,
             version: 1,
             id: format!("binding-{uid}"),
             generation: 1,

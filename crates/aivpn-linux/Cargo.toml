@@ -11,6 +11,7 @@ name = "aivpn-linux"
 path = "src/main.rs"
 
 [dependencies]
+aivpn-desktop-agent = { path = "../aivpn-desktop-agent", features = ["local-profile"] }
 iced = { version = "0.14", features = ["tokio", "image", "advanced"] }
 # Neutral descriptor for extra settings sections. The GUI reads an optional
 # file and renders whatever it declares; with no file it renders nothing.

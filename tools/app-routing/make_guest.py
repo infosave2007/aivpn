@@ -45,7 +45,7 @@ def link(target, source):
 
 def copy_runtime(root):
     for program in ["/usr/lib/initcpio/busybox", "/usr/bin/ip", "/usr/bin/nft", "/usr/bin/modprobe", "/usr/bin/unshare", "/usr/bin/mount",
-                    "/usr/bin/dbus-daemon", "/usr/bin/getent", "/usr/bin/resolvectl", "/usr/lib/systemd/systemd-resolved",
+                    "/usr/bin/dbus-daemon", "/usr/bin/busctl", "/usr/bin/getent", "/usr/bin/resolvectl", "/usr/lib/systemd/systemd-resolved",
                     shutil.which("python3")]:
         copy_program(program, root)
     stdlib = Path(sysconfig.get_path("stdlib"))
@@ -79,6 +79,8 @@ def configure_guest(root, source, modules):
     # modprobe ищет модули через /lib, как и динамический загрузчик.
     (root / "lib").mkdir(exist_ok=True)
     link("../usr/lib/modules", root / "lib/modules")
+    (root / "sbin").mkdir(exist_ok=True)
+    link("../usr/bin/modprobe", root / "sbin/modprobe")
     for directory in ["proc", "sys", "dev", "run", "tmp", "etc/systemd", "var/tmp", "lab", "root"]:
         (root / directory).mkdir(parents=True, exist_ok=True)
     link("../run", root / "var/run")
@@ -101,7 +103,7 @@ def configure_guest(root, source, modules):
 
 def pack_guest(output, root, kernel):
     archive = output / "initramfs.cpio.gz"
-    files = b"\0".join(os.fsencode(str(path.relative_to(root))) for path in root.rglob("*")) + b"\0"
+    files = b".\0" + b"\0".join(os.fsencode(str(path.relative_to(root))) for path in root.rglob("*")) + b"\0"
     with archive.open("wb") as destination:
         cpio = subprocess.Popen(["cpio", "--null", "-o", "--format=newc", "--owner=0:0"],
                                 cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

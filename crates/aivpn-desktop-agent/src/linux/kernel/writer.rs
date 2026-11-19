@@ -13,6 +13,7 @@ use std::ffi::{c_int, c_void};
 use std::io;
 use std::os::fd::AsRawFd;
 
+mod dns;
 mod executable;
 pub use executable::{PinnedRetention, PreparedExecutable};
 mod verified;

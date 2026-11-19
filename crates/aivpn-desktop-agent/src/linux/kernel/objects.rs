@@ -54,6 +54,19 @@ impl ObjectInfo {
             b"maps" => Ok(self.words[..6].to_vec()),
             b"programs" => Ok(self.words[..4].to_vec()),
             b"links" => {
+                if self.words[0] == 1 {
+                    // Указатель на имя tracepoint не входит в постоянную identity link.
+                    let mut fields = self.words[..3].to_vec();
+                    fields.extend_from_slice(&self.words[6..7]);
+                    fields.extend_from_slice(&self.words[8..10]);
+                    return Ok(fields);
+                }
+                if self.words[0] == 8 {
+                    // Адрес буфера и счетчик missed не входят в постоянную identity link.
+                    let mut fields = self.words[..3].to_vec();
+                    fields.extend_from_slice(&self.words[6..8]);
+                    return Ok(fields);
+                }
                 let end = match self.words[0] {
                     2 | 3 => 7,
                     10 => 8,

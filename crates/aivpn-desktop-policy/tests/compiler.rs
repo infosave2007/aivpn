@@ -12,6 +12,7 @@ fn inputs() -> (Policy, ProfileCatalog, Authority, KernelBindings) {
         .unwrap();
     let policy = Policy::validate(
         PolicyDocument {
+            split_enabled: true,
             version: 1,
             id: "apps".into(),
             generation: 1,
@@ -227,6 +228,7 @@ fn windows_package_ipv6_and_default_vpn_keep_distinct_bindings() {
     let id = catalog.register(&authority, owner.clone(), vec![]).unwrap();
     let policy = Policy::validate(
         PolicyDocument {
+            split_enabled: true,
             version: 1,
             id: "win".into(),
             generation: u64::MAX,
@@ -319,6 +321,7 @@ fn machine_policy_and_any_network_encode_without_an_application_binding() {
         .unwrap();
     let policy = Policy::validate(
         PolicyDocument {
+            split_enabled: true,
             version: 1,
             id: "machine".into(),
             generation: 1,

@@ -93,6 +93,21 @@ impl Drop for Running {
 fn empty() -> Control<Memory, Backend> {
     Control::open(Platform::Linux, [8; 16], Memory::default(), Backend).unwrap()
 }
+
+#[test]
+fn stopping_service_keeps_socket_activators_listener_usable() {
+    let directory = Directory::new();
+    let path = directory.0.join("activated.sock");
+    let activator = UnixListener::bind(&path).unwrap();
+    let (server, stop) = ControlServer::new(activator.try_clone().unwrap()).unwrap();
+    stop.stop();
+    stop.stop();
+    drop(server);
+    let _client =
+        UnixStream::connect(&path).expect("Сокет активатора должен принимать новый запуск");
+    activator.set_nonblocking(true).unwrap();
+    let _connection = activator.accept().unwrap();
+}
 fn is_status(response: &Response) {
     assert!(matches!(
         response.result(),
@@ -110,6 +125,73 @@ fn a_slow_sender_does_not_hold_the_state_writer() {
     is_status(&service.call(Command::Status {}));
     drop(slow);
     assert_eq!(service.finish().state().serial(), 0);
+}
+
+#[test]
+fn deferred_management_does_not_hold_the_state_writer() {
+    use aivpn_desktop_agent::unix::service::ControlHandler;
+    use std::sync::mpsc;
+    struct Handler {
+        started: mpsc::Sender<std::thread::ThreadId>,
+        release: Option<mpsc::Receiver<()>>,
+    }
+    impl ControlHandler for Handler {
+        fn handle(&mut self, _: &Authority, request: Request) -> Response {
+            Response::success(request.id(), Reply::Done {})
+        }
+        fn prepare(&mut self, authority: &Authority, request: Request) -> PreparedResponse {
+            if !matches!(request.command(), Command::ListProfiles {}) {
+                return PreparedResponse::Ready(self.handle(authority, request));
+            }
+            let release = self.release.take().unwrap();
+            let started = self.started.clone();
+            let writer = std::thread::current().id();
+            PreparedResponse::Deferred(Box::new(move || {
+                assert_ne!(std::thread::current().id(), writer);
+                started.send(std::thread::current().id()).unwrap();
+                release.recv_timeout(Duration::from_secs(3)).unwrap();
+                Response::success(request.id(), Reply::Done {})
+            }))
+        }
+    }
+    fn call(path: &std::path::Path, command: Command) -> io::Result<Response> {
+        let mut stream = LocalStream::new(UnixStream::connect(path)?);
+        stream.send(
+            &Request::new(NonZeroU64::MIN, command).to_json().unwrap(),
+            &[],
+        )?;
+        Response::from_json(&stream.receive(Some(Duration::from_secs(1)))?.payload)
+            .map_err(io::Error::other)
+    }
+    let directory = Directory::new();
+    let path = directory.0.join("deferred.sock");
+    let (server, stop) = ControlServer::new(UnixListener::bind(&path).unwrap()).unwrap();
+    let (started, begin) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let server_thread = std::thread::spawn(move || {
+        server.run_handler(&mut Handler {
+            started,
+            release: Some(wait),
+        })
+    });
+    let slow_path = path.clone();
+    let slow = std::thread::spawn(move || call(&slow_path, Command::ListProfiles {}));
+    let began = begin.recv_timeout(Duration::from_secs(1));
+    let fast = began.is_ok().then(|| call(&path, Command::Status {}));
+    let _ = release.send(());
+    let slow_result = slow.join().unwrap();
+    stop.stop();
+    let server_result = server_thread.join().unwrap();
+    assert!(
+        began.is_ok(),
+        "Отложенная работа не дошла до I/O обработчика"
+    );
+    assert!(
+        fast.unwrap().is_ok(),
+        "Долгий запрос задержал чтение состояния"
+    );
+    assert!(slow_result.is_ok());
+    assert!(server_result.is_ok());
 }
 
 fn large_policy() -> Control<Memory, Backend> {
@@ -143,6 +225,7 @@ fn large_policy() -> Control<Memory, Backend> {
     );
     assert!(matches!(response.result(), Outcome::Ok { .. }));
     let document = PolicyDocument {
+        split_enabled: true,
         version: 1,
         id: "large".into(),
         generation: 1,
@@ -240,7 +323,7 @@ impl<S: aivpn_desktop_agent::control::ControlStore> RoutingBackend<S> for Panick
     }
     fn install(
         &mut self,
-        _store: &S,
+        _store: &mut S,
         _state: &ControlState,
         _profiles: &ProfileCatalog,
     ) -> io::Result<()> {
@@ -522,8 +605,6 @@ fn service_fault_probe_child() {
     let mode = std::env::var("AIVPN_SERVICE_FAULT").unwrap();
     let directory = Directory::new();
     let path = directory.0.join("control.sock");
-    let (server, stop) = ControlServer::new(UnixListener::bind(&path).unwrap()).unwrap();
-    let mut control = empty();
     let count = || {
         (
             std::fs::read_dir("/proc/self/fd").unwrap().count(),
@@ -531,6 +612,8 @@ fn service_fault_probe_child() {
         )
     };
     let before = count();
+    let (server, stop) = ControlServer::new(UnixListener::bind(&path).unwrap()).unwrap();
+    let mut control = empty();
     let assert_released = || {
         // pthread_join завершается после clear_child_tid; /proc может еще видеть
         // завершающуюся задачу. Дескрипторы при этом уже должны быть закрыты.
@@ -552,6 +635,7 @@ fn service_fault_probe_child() {
         mode.as_str(),
         "worker_spawn" | "acceptor_spawn" | "accept_denied"
     ) {
+        let pending = (mode == "accept_denied").then(|| UnixStream::connect(&path).unwrap());
         arm();
         let error = server.run(&mut control).unwrap_err();
         assert_eq!(
@@ -563,6 +647,8 @@ fn service_fault_probe_child() {
             }
         );
         assert!(UnixStream::connect(&path).is_err());
+        drop(pending);
+        drop(stop);
         assert_released();
         assert_eq!(control.state().serial(), 0);
         return;
@@ -605,5 +691,6 @@ fn service_fault_probe_child() {
     server.run(&mut control).unwrap();
     client.join().unwrap();
     assert_eq!(control.state().serial(), u64::from(expected));
+    drop(stop);
     assert_released();
 }

@@ -2,6 +2,7 @@ use aivpn_desktop_policy::*;
 
 fn draft(uid: u32, generation: u64) -> PolicyDocument {
     PolicyDocument {
+        split_enabled: true,
         version: 1,
         id: format!("user-{uid}"),
         generation,

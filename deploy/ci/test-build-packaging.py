@@ -55,12 +55,16 @@ class PackagingTest(unittest.TestCase):
             path.chmod(0o700)
         shutil.copy2(REPO / 'Cargo.toml', self.root)
         for folder in ('target/release', 'releases', 'deploy/docker',
-                       'deploy/config', 'assets/masks'):
+                       'deploy/config', 'assets/masks', 'deploy/systemd'):
             (self.root / folder).mkdir(parents=True)
-        for name in ('aivpn-linux', 'aivpn-client', 'aivpn-ip-helper'):
+        for name in ('aivpn-linux', 'aivpn-client', 'aivpn-ip-helper',
+                     'aivpn-routing-service', 'aivpn-packet-worker', 'aivpn-app-control'):
             path = self.root / 'target/release' / name
             path.write_text('#!/bin/sh\nprintf "bundled:%s\\n" "$*"\n')
             path.chmod(0o700)
+        for name in ('aivpn-app-routing.service', 'aivpn-app-routing.socket'):
+            shutil.copy2(REPO / 'deploy/systemd' / name, self.root / 'deploy/systemd')
+        shutil.copy2(REPO / 'deploy/install-app-routing.sh', self.root / 'deploy')
         (self.root / 'releases/aivpn-server-linux-x86_64').write_bytes(b'server fixture')
         for name in ('Dockerfile.prebuilt', 'docker-entrypoint.sh'):
             shutil.copy2(REPO / 'deploy/docker' / name, self.root / 'deploy/docker')
@@ -86,6 +90,11 @@ class PackagingTest(unittest.TestCase):
             [str(self.root / 'AppDir-aivpn-linux/AppRun'), 'argument with spaces'],
             text=True, timeout=5)
         self.assertEqual(output, 'bundled:argument with spaces\n')
+        bundle = self.root / 'AppDir-aivpn-linux/usr/share/aivpn/app-routing'
+        self.assertEqual(sorted(path.name for path in bundle.iterdir()), sorted([
+            'aivpn-routing-service-linux-x86_64', 'aivpn-packet-worker-linux-x86_64',
+            'aivpn-app-control-linux-x86_64', 'install-app-routing-linux.sh',
+            'aivpn-app-routing.service', 'aivpn-app-routing.socket']))
 
     def test_server_deploy_transfers_every_copy_source(self):
         remote = self.root / 'remote'

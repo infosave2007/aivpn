@@ -20,16 +20,33 @@ name = "aivpn-packet-worker"
 path = "src/bin/aivpn-packet-worker.rs"
 required-features = ["desktop-worker"]
 
+[[bin]]
+name = "aivpn-routing-service"
+path = "src/bin/aivpn-routing-service.rs"
+required-features = ["desktop-service", "cli-runtime"]
+
 [[example]]
 name = "linux_vertical_service"
 path = "examples/linux_vertical_service.rs"
+required-features = ["desktop-worker"]
+
+[[example]]
+name = "linux_dns_vertical_service"
+path = "examples/linux_dns_vertical_service.rs"
+required-features = ["desktop-service"]
+
+[[example]]
+name = "windows_vertical_service"
+path = "examples/windows_vertical_service.rs"
 required-features = ["desktop-worker"]
 
 
 [features]
 default = ["cli-runtime"]
 cli-runtime = ["tokio/signal"]
-desktop-worker = ["dep:aivpn-desktop-agent"]
+desktop-worker-lab = ["desktop-worker", "aivpn-desktop-agent/windows-lab"]
+desktop-worker = ["dep:aivpn-desktop-agent", "aivpn-desktop-agent/local-profile"]
+desktop-service = ["desktop-worker", "aivpn-desktop-agent/linux-kernel"]
 # Production secure mode: disables built-in bootstrap fallback
 # When enabled, client will fail to start if no valid descriptors are available
 production-secure = ["aivpn-common/production-secure"]
@@ -84,7 +101,8 @@ libc = "0.2"
 aivpn-desktop-agent = { path = "../aivpn-desktop-agent", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Rpc", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+aivpn-desktop-agent = { path = "../aivpn-desktop-agent", optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Rpc", "Win32_System_Services", "Win32_System_EventLog", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 winapi = { version = "0.3", features = [
     "processthreadsapi",
     "securitybaseapi",
@@ -96,6 +114,7 @@ winapi = { version = "0.3", features = [
 winres = "0.1"
 
 [dev-dependencies]
+aivpn-desktop-policy = { path = "../aivpn-desktop-policy" }
 async-trait.workspace = true
 # `test-util` is not part of the workspace `tokio` "full" feature set — needed
 # by client.rs tests that pause/advance virtual time (e.g. to deterministically

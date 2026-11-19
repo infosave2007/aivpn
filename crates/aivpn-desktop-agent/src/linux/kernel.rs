@@ -22,6 +22,15 @@ pub use writer::{
 pub(crate) use writer::{CacheSweep, ProfilePath, PROFILE_MARK_MASK};
 pub use writer::{FrozenBindingSnapshot, KernelWriter, PinnedRetention, PreparedExecutable};
 mod capabilities;
+pub(crate) mod retirement;
+
+/// Служба уже остановлена, DNS восстановлен, durable состояние запрещает новые политики.
+pub fn remove_owned_routing(
+    proof: &crate::maintenance::DecommissionProof<'_>,
+    runtime: crate::state::StateDirectory,
+) -> std::io::Result<()> {
+    retirement::remove(proof, runtime)
+}
 
 /// Встроенный объект CO-RE. Обычным клиентам и мобильным сборкам clang не нужен.
 pub fn embedded_programs() -> &'static [u8] {

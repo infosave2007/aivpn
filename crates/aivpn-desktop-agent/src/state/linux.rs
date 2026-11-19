@@ -12,6 +12,7 @@ impl StateFile {
         match self {
             Self::Committed => (c"state.json", c".new-state.json"),
             Self::Pending => (c"pending.json", c".new-pending.json"),
+            Self::DnsJournal => (c"dns-journal.json", c".new-dns-journal.json"),
         }
     }
 }
@@ -26,7 +27,7 @@ pub struct StateDirectory {
 
 impl StateDirectory {
     #[cfg(feature = "linux-kernel")]
-    pub(crate) fn child(&self, name: &CStr) -> io::Result<Self> {
+    pub fn child(&self, name: &CStr) -> io::Result<Self> {
         self.check_process()?;
         if name.to_bytes().is_empty() || !name.to_bytes().iter().all(u8::is_ascii_alphanumeric) {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -62,7 +63,11 @@ impl StateDirectory {
             lock,
             owner_pid: std::process::id(),
         };
-        for file in [StateFile::Committed, StateFile::Pending] {
+        for file in [
+            StateFile::Committed,
+            StateFile::Pending,
+            StateFile::DnsJournal,
+        ] {
             store.remove_checked(file.names().1)?;
         }
         Ok(store)

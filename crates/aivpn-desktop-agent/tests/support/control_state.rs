@@ -31,7 +31,7 @@ impl<S: crate::control::ControlStore> RoutingBackend<S> for ObservedBackend {
     }
     fn install(
         &mut self,
-        _store: &S,
+        _store: &mut S,
         _desired: &ControlState,
         profiles: &ProfileCatalog,
     ) -> io::Result<()> {

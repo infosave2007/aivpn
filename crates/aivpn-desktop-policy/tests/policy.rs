@@ -3,6 +3,7 @@ use std::net::IpAddr;
 
 fn document() -> PolicyDocument {
     PolicyDocument {
+        split_enabled: true,
         version: 1,
         id: "work".into(),
         generation: 1,
@@ -630,6 +631,7 @@ fn unresolved_parent_cannot_remove_inherited_protection() {
     };
     let policy = Policy::validate(
         PolicyDocument {
+            split_enabled: true,
             version: 1,
             id: "parents".into(),
             generation: 1,

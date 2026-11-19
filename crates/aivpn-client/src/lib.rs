@@ -29,7 +29,15 @@ pub mod mask_feedback_log;
 pub mod net_change;
 mod packet_endpoint;
 pub mod proxy;
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    feature = "desktop-service",
+    any(target_os = "linux", target_os = "windows")
+))]
+pub mod service_dns;
+pub mod session_admin;
+#[cfg(target_os = "windows")]
+pub use packet_endpoint::managed::ManagedChannel;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use packet_endpoint::managed::{ConfirmedAssignment, ManagedEndpoint};
 pub mod record_cmd;
 pub mod run;

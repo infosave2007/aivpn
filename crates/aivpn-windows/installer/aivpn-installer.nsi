@@ -14,6 +14,8 @@ Unicode True
 !error "OUTPUT_EXE is required"
 !endif
 
+!include "${STAGE_DIR}/routing-bootstrap.nsh"
+
 !define APP_NAME "AIVPN"
 !define COMPANY_NAME "AIVPN"
 !define START_MENU_DIR "$SMPROGRAMS\AIVPN"
@@ -65,8 +67,38 @@ Section "Install" SecInstall
 
   File "${STAGE_DIR}/aivpn.exe"
   File "${STAGE_DIR}/aivpn-client.exe"
+  File "${STAGE_DIR}/aivpn-routing-service.exe"
+  File "${STAGE_DIR}/aivpn-packet-worker.exe"
+  File "${STAGE_DIR}/aivpn-app-control.exe"
   File "${STAGE_DIR}/wintun.dll"
   File "${STAGE_DIR}/aivpn.ico"
+
+!if ${ROUTING_ENABLED} == 1
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File "${STAGE_DIR}/routing-setup.ps1"
+  File "${STAGE_DIR}/routing-manifest.json"
+  File "${STAGE_DIR}/aivpn-routing-service.exe"
+  File "${STAGE_DIR}/aivpn-packet-worker.exe"
+  File "${STAGE_DIR}/aivpn-app-control.exe"
+  File "${STAGE_DIR}/aivpn-app-routing.sys"
+  System::Call 'kernel32::SetEnvironmentVariableW(w "AIVPN_SETUP_SOURCE", w "$PLUGINSDIR")'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "AIVPN_SETUP_ACTION", w "Install")'
+  ClearErrors
+  ExecWait `"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "${ROUTING_BOOTSTRAP}"` $0
+  IfErrors routing_install_failed
+  StrCmp $0 0 routing_install_done
+  StrCmp $0 3010 routing_install_reboot
+routing_install_failed:
+  DetailPrint "Не удалось установить службу split. Сведения для восстановления сохранены."
+  SetErrorLevel 1
+  Abort
+routing_install_reboot:
+  SetRebootFlag true
+  SetErrorLevel 3010
+routing_install_done:
+  SetOutPath "$INSTDIR"
+!endif
 
   WriteUninstaller "${UNINSTALL_EXE}"
   WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayName" "${APP_NAME}"
@@ -88,16 +120,43 @@ Section "Uninstall"
   SetShellVarContext all
   SetRegView 64
 
-  ; Clean up kill-switch firewall rules BEFORE deleting the client binary.
-  ; If the user uninstalls while kill-switch is active the netsh blockoutbound
-  ; policy and allow rules would otherwise survive reboot with no way to remove them.
-  ExecWait '"$INSTDIR\aivpn-client.exe" kill-switch clear'
-  ; Belt-and-suspenders: remove rules and restore policy directly via netsh
-  ; in case the binary above already failed or was deleted manually.
-  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="AIVPN_KS_ALLOW_VPN"'
-  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="AIVPN_KS_ALLOW_SERVER"'
-  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="AIVPN_KS_ALLOW_LOCAL"'
-  nsExec::ExecToLog 'netsh advfirewall set currentprofile firewallpolicy allowinbound,allowoutbound'
+  ; Очистка нужна и при обновлении полного комплекта обычным клиентом.
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File "${STAGE_DIR}/routing-setup.ps1"
+  File "${STAGE_DIR}/routing-manifest.json"
+  System::Call 'kernel32::SetEnvironmentVariableW(w "AIVPN_SETUP_SOURCE", w "$PLUGINSDIR")'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "AIVPN_SETUP_ACTION", w "Uninstall")'
+  ClearErrors
+  ExecWait `"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "${ROUTING_BOOTSTRAP}"` $0
+  IfErrors routing_remove_failed
+  StrCmp $0 0 routing_remove_done
+  StrCmp $0 3010 routing_reboot_required
+routing_remove_failed:
+  DetailPrint "Не удалось удалить службу split. Файлы приложения сохранены."
+  SetErrorLevel 1
+  Abort
+routing_reboot_required:
+  DetailPrint "Перезагрузите Windows и повторите удаление для завершения очистки драйвера."
+  SetRebootFlag true
+  SetErrorLevel 3010
+  Abort
+routing_remove_done:
+
+  ; Встроенный клиент восстанавливает только сохраненные им настройки.
+  ; Удаленный или замененный файл в каталоге установки для этого не используется.
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File /oname=aivpn-cleanup.exe "${STAGE_DIR}/aivpn-client.exe"
+  ClearErrors
+  ExecWait '"$PLUGINSDIR\aivpn-cleanup.exe" kill-switch clear' $0
+  IfErrors cleanup_failed
+  StrCmp $0 0 cleanup_done
+cleanup_failed:
+  DetailPrint "Не удалось восстановить настройки защиты сети. Файлы приложения сохранены."
+  SetErrorLevel 1
+  Abort
+cleanup_done:
 
   Delete "$DESKTOP\AIVPN.lnk"
   Delete "${START_MENU_DIR}\AIVPN.lnk"
@@ -106,6 +165,9 @@ Section "Uninstall"
 
   Delete "$INSTDIR\aivpn.exe"
   Delete "$INSTDIR\aivpn-client.exe"
+  Delete "$INSTDIR\aivpn-routing-service.exe"
+  Delete "$INSTDIR\aivpn-packet-worker.exe"
+  Delete "$INSTDIR\aivpn-app-control.exe"
   Delete "$INSTDIR\wintun.dll"
   Delete "$INSTDIR\aivpn.ico"
   Delete "$INSTDIR\uninstall.cmd"

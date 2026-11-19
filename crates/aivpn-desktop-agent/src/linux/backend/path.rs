@@ -10,6 +10,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod collection;
+pub(super) use collection::DataPaths;
+pub(in crate::linux) mod retirement;
+
+#[derive(Clone)]
+struct OwnedRule {
+    priority: u32,
+    table: u32,
+    mark: u32,
+}
+impl OwnedRule {
+    fn matches(&self, rule: &Value) -> bool {
+        number(&rule["priority"]) == Some(u64::from(self.priority))
+            && number(&rule["table"]) == Some(u64::from(self.table))
+            && number(&rule["fwmark"]) == Some(u64::from(self.mark))
+            && number(&rule["fwmask"]) == Some(u64::from(PROFILE_MARK_MASK))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[derive(Clone)]
@@ -22,6 +41,7 @@ struct TunnelRecord {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[derive(Clone)]
 struct Record {
     matcher: u32,
     tunnel_intent: u64,
@@ -56,6 +76,16 @@ impl DataPath {
         self.record.slot
     }
     pub(super) fn open(namespace: [u8; 16], store: StateDirectory) -> io::Result<Self> {
+        Self::open_number(namespace, store, 1)
+    }
+    pub(super) fn open_number(
+        namespace: [u8; 16],
+        store: StateDirectory,
+        number: u16,
+    ) -> io::Result<Self> {
+        if !(1..=256).contains(&number) {
+            return Err(invalid());
+        }
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
         let record = match store.load(StateFile::Committed)? {
             Some(bytes) => {
@@ -63,10 +93,28 @@ impl DataPath {
                 if record.version != 2 || record.namespace != namespace || record.boot != boot {
                     return Err(invalid());
                 }
+                let mut suffix: String =
+                    namespace[..8].iter().map(|b| format!("{b:02x}")).collect();
+                if number != 1 {
+                    suffix.push_str(&format!("_{number}"));
+                }
+                if record.table != 42000 + u32::from(number)
+                    || record.zone != record.table
+                    || record.mark != (0xa100 + u32::from(number)) << 16
+                    || record.priority != 100
+                    || record.chain != format!("AIVPN_{suffix}")
+                    || record.nft != format!("aivpn_{suffix}")
+                {
+                    return Err(invalid());
+                }
                 record
             }
             None => {
-                let suffix: String = namespace[..8].iter().map(|b| format!("{b:02x}")).collect();
+                let mut suffix: String =
+                    namespace[..8].iter().map(|b| format!("{b:02x}")).collect();
+                if number != 1 {
+                    suffix.push_str(&format!("_{number}"));
+                }
                 Record {
                     matcher: 0,
                     tunnel_intent: 0,
@@ -76,10 +124,10 @@ impl DataPath {
                     boot,
                     profile: None,
                     slot: 0,
-                    table: 42001,
+                    table: 42000 + u32::from(number),
                     priority: 100,
-                    mark: 0xa1010000,
-                    zone: 42001,
+                    mark: (0xa100 + u32::from(number)) << 16,
+                    zone: 42000 + u32::from(number),
                     chain: format!("AIVPN_{suffix}"),
                     nft: format!("aivpn_{suffix}"),
                     phase: "new".into(),
@@ -115,12 +163,13 @@ impl DataPath {
         }
         Ok(())
     }
-    pub(super) fn begin(
+    fn begin(
         &mut self,
         writer: &KernelWriter,
         profile: &str,
         slot: u32,
         matcher: OwnedFd,
+        peers: &[OwnedRule],
     ) -> io::Result<&OwnedTunnel> {
         if self.poisoned
             || self
@@ -134,7 +183,7 @@ impl DataPath {
             ));
         }
         if self.record.phase == "new" {
-            self.preflight()?;
+            self.preflight(peers)?;
             self.record.profile = Some(profile.into());
             self.record.slot = slot;
             self.record.matcher = writer.object_id(&matcher)?;
@@ -201,15 +250,15 @@ impl DataPath {
             .as_ref()
             .ok_or_else(|| io::ErrorKind::NotConnected.into())
     }
+    fn end(&mut self) -> io::Result<()> {
+        self.network = None;
+        self.tcx = None;
+        self.tunnel = None;
+        self.record.tunnel = None;
+        self.persist()
+    }
     pub(super) fn stage_network(&mut self, network: InterfaceAssignment) -> io::Result<()> {
-        if network.prefix_len > 32
-            || !(576..=9000).contains(&network.mtu)
-            || network.client_ip.is_unspecified()
-            || network.server_vpn_ip.is_unspecified()
-            || network.mdh_len > network.mtu
-        {
-            return Err(invalid());
-        }
+        network.validate()?;
         self.network = Some(network);
         Ok(())
     }
@@ -246,7 +295,7 @@ impl DataPath {
             .ok_or_else(invalid)?;
         if assignment.interface_id != identity.device_identity.get()
             || assignment.ipv4 != network.client_ip
-            || assignment.ipv6.is_some()
+            || assignment.ipv6 != network.ipv6.map(|network| network.address)
         {
             // Первое ready=0 после reconnect еще содержит прежнее durable назначение.
             if !current.ready_ipv4
@@ -314,7 +363,61 @@ impl DataPath {
                 ],
                 None,
             )?;
-            let script=format!("flush chain inet {} ingress\nadd rule inet {} ingress iifname \"{}\" ct zone set {}\nflush chain inet {} post\nadd rule inet {} post meta mark & 0x{:x} == 0x{:x} oifname \"{}\" snat ip to {}\n",self.record.nft,self.record.nft,name,self.record.zone,self.record.nft,self.record.nft,PROFILE_MARK_MASK,self.record.mark,name,network.client_ip);
+            run(
+                "ip",
+                &["-6", "addr", "flush", "dev", &name, "scope", "global"],
+                None,
+            )?;
+            // Terminal unreachable остается в таблице при удалении прежнего IPv6 пути.
+            run(
+                "ip",
+                &[
+                    "-6",
+                    "route",
+                    "flush",
+                    "table",
+                    &self.record.table.to_string(),
+                    "type",
+                    "unicast",
+                ],
+                None,
+            )?;
+            if let Some(ipv6) = network.ipv6 {
+                run(
+                    "ip",
+                    &[
+                        "-6",
+                        "addr",
+                        "replace",
+                        &format!("{}/{}", ipv6.address, ipv6.prefix_len),
+                        "dev",
+                        &name,
+                        "noprefixroute",
+                        "nodad",
+                    ],
+                    None,
+                )?;
+                run(
+                    "ip",
+                    &[
+                        "-6",
+                        "route",
+                        "replace",
+                        "default",
+                        "dev",
+                        &name,
+                        "table",
+                        &self.record.table.to_string(),
+                        "metric",
+                        "1",
+                    ],
+                    None,
+                )?;
+            }
+            let mut script=format!("flush chain inet {} ingress\nadd rule inet {} ingress iifname \"{}\" ct zone set {}\nflush chain inet {} post\nadd rule inet {} post meta mark & 0x{:x} == 0x{:x} oifname \"{}\" snat ip to {}\n",self.record.nft,self.record.nft,name,self.record.zone,self.record.nft,self.record.nft,PROFILE_MARK_MASK,self.record.mark,name,network.client_ip);
+            if let Some(ipv6) = network.ipv6 {
+                script.push_str(&format!("add rule inet {} post meta mark & 0x{:x} == 0x{:x} oifname \"{}\" snat ip6 to {}\n", self.record.nft, PROFILE_MARK_MASK, self.record.mark, name, ipv6.address));
+            }
             run("nft", &["-f", "-"], Some(script.as_bytes()))?;
             self.verify_assignment(network)?;
             self.remember_guard()?;
@@ -356,9 +459,14 @@ impl DataPath {
             if expected.assignment != profile.assignment
                 || expected.assignment_generation != profile.assignment_generation
             {
-                return Err(invalid());
+                return Err(io::Error::other(
+                    "Готовность ссылается на другое назначение",
+                ));
             }
-            self.verify_assignment(self.network.ok_or_else(invalid)?)?;
+            self.verify_assignment(
+                self.network
+                    .ok_or_else(|| io::Error::other("Нет сети готового профиля"))?,
+            )?;
         } else if profile
             .assignment
             .is_some_and(|assignment| assignment.interface_id != identity.device_identity.get())
@@ -375,10 +483,13 @@ impl DataPath {
             },
         )))
     }
-    fn preflight(&self) -> io::Result<()> {
+    fn preflight(&self, peers: &[OwnedRule]) -> io::Result<()> {
         for family in ["-4", "-6"] {
             let rules = json("ip", &[family, "-j", "rule", "show"])?;
             for rule in rules.as_array().ok_or_else(invalid)? {
+                if peers.iter().any(|peer| peer.matches(rule)) {
+                    continue;
+                }
                 let priority = number(&rule["priority"]).ok_or_else(invalid)?;
                 if priority > 0 && priority <= self.record.priority as u64
                     || number(&rule["table"]) == Some(self.record.table as u64)
@@ -588,8 +699,7 @@ impl DataPath {
                 }
                 let saved = self.record.tunnel.as_ref().ok_or_else(invalid)?;
                 use std::os::unix::fs::MetadataExt;
-                if family != "-4"
-                    || route["dst"] != "default"
+                if route["dst"] != "default"
                     || route["metric"] != 1
                     || route["dev"] != saved.name
                     || !route["gateway"].is_null()
@@ -603,11 +713,7 @@ impl DataPath {
                 .as_array()
                 .ok_or_else(invalid)?
                 .iter()
-                .filter(|r| {
-                    number(&r["priority"])
-                        .is_some_and(|n| n > 0 && n <= self.record.priority as u64)
-                        || number(&r["table"]) == Some(self.record.table as u64)
-                })
+                .filter(|r| number(&r["table"]) == Some(self.record.table as u64))
                 .count();
             if protected != 1 {
                 return Err(invalid());
@@ -648,21 +754,54 @@ impl DataPath {
         {
             return Err(invalid());
         }
-        let routes = json(
-            "ip",
-            &[
-                "-4",
-                "-j",
-                "route",
-                "show",
-                "table",
-                &self.record.table.to_string(),
-            ],
-        )?;
-        if !routes.as_array().ok_or_else(invalid)?.iter().any(|route| {
-            route["dst"] == "default" && route["dev"] == tunnel.name() && route["metric"] == 1
-        }) {
-            return Err(invalid());
+        let ipv6: Vec<_> = link["addr_info"]
+            .as_array()
+            .ok_or_else(invalid)?
+            .iter()
+            .filter(|addr| addr["family"] == "inet6" && addr["scope"] == "global")
+            .collect();
+        match network.ipv6 {
+            Some(expected)
+                if ipv6.len() == 1
+                    && ipv6[0]["local"] == expected.address.to_string()
+                    && ipv6[0]["prefixlen"] == expected.prefix_len =>
+            {
+                ()
+            }
+            None if ipv6.is_empty() => (),
+            _ => return Err(invalid()),
+        }
+        for family in ["-4", "-6"] {
+            let routes = json(
+                "ip",
+                &[
+                    family,
+                    "-j",
+                    "route",
+                    "show",
+                    "table",
+                    &self.record.table.to_string(),
+                ],
+            )?;
+            let active: Vec<_> = routes
+                .as_array()
+                .ok_or_else(invalid)?
+                .iter()
+                .filter(|route| route["type"] != "unreachable")
+                .collect();
+            let expected = family == "-4" || network.ipv6.is_some();
+            if expected {
+                if active.len() != 1
+                    || active[0]["dst"] != "default"
+                    || active[0]["dev"] != tunnel.name()
+                    || active[0]["metric"] != 1
+                    || !active[0]["gateway"].is_null()
+                {
+                    return Err(invalid());
+                }
+            } else if !active.is_empty() {
+                return Err(invalid());
+            }
         }
         Ok(())
     }
@@ -722,7 +861,13 @@ pub(crate) fn run(program: &str, args: &[&str], input: Option<&[u8]>) -> io::Res
 }
 
 fn number(value: &Value) -> Option<u64> {
-    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+    value.as_u64().or_else(|| {
+        let text = value.as_str()?;
+        match text.strip_prefix("0x") {
+            Some(hex) => u64::from_str_radix(hex, 16).ok(),
+            None => text.parse().ok(),
+        }
+    })
 }
 
 fn mark_overlap(rule: &Value, mark: u32) -> io::Result<bool> {

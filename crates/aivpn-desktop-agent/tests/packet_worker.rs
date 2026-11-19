@@ -1,6 +1,8 @@
 #![cfg(target_os = "linux")]
 
-use aivpn_desktop_agent::linux::{restrict_packet_worker, OwnedTunnel};
+use aivpn_desktop_agent::linux::{
+    administration_stream, initialize_packet_worker, restrict_packet_worker, OwnedTunnel,
+};
 use aivpn_desktop_agent::unix::LocalStream;
 use std::fs;
 use std::io::{Read, Write};
@@ -68,6 +70,43 @@ fn worker(mode: &str) -> (LocalStream, ChildGuard) {
         .spawn()
         .unwrap();
     (LocalStream::new(parent), ChildGuard(process))
+}
+
+#[test]
+#[ignore = "Проверяет реальный seccomp в отдельной root VM"]
+fn restricted_worker_accepts_administration_without_enabling_ioctl() {
+    isolated_root();
+    let (mut channel, mut child) = worker("administration");
+    assert_eq!(
+        channel
+            .receive(Some(Duration::from_secs(5)))
+            .unwrap()
+            .payload,
+        b"sealed"
+    );
+    let (mut root, worker) = UnixStream::pair().unwrap();
+    root.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    root.write_all(b"request").unwrap();
+    channel.send(b"administration", &[worker.as_fd()]).unwrap();
+    let mut reply = [0; 5];
+    root.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"reply");
+    assert!(child.0.wait().unwrap().success());
+}
+
+#[test]
+#[ignore = "Проверяет TSYNC на уже созданном потоке в отдельной root VM"]
+fn restricted_worker_seals_threads_created_by_runtime_initialization() {
+    isolated_root();
+    let (mut channel, mut child) = worker("existing_thread");
+    assert_eq!(
+        channel
+            .receive(Some(Duration::from_secs(5)))
+            .unwrap()
+            .payload,
+        b"sealed"
+    );
+    assert!(child.0.wait().unwrap().success());
 }
 
 #[test]
@@ -222,6 +261,24 @@ fn packet_worker_child() {
         let saved = if mode == "saved_uid" { 0 } else { 1000 };
         assert_eq!(unsafe { libc::setresuid(1000, 1000, saved) }, 0);
     }
+    if mode == "existing_thread" {
+        let (release, ready) = std::sync::mpsc::sync_channel(1);
+        let thread = initialize_packet_worker(control.as_fd(), || {
+            std::thread::Builder::new().spawn(move || {
+                ready.recv().unwrap();
+                // Без TSYNC этот вызов обычного пользователя успешно меняет dumpable.
+                denied(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) } as _);
+                assert_eq!(unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) }, 2);
+            })
+        })
+        .unwrap();
+        release.send(()).unwrap();
+        thread.join().unwrap();
+        LocalStream::new(UnixStream::from(control))
+            .send(b"sealed", &[])
+            .unwrap();
+        return;
+    }
     let result = restrict_packet_worker(control.as_fd());
     std::hint::black_box(&retained);
     if mode == "root_datagram" {
@@ -236,6 +293,27 @@ fn packet_worker_child() {
         return;
     }
     let mut channel = LocalStream::new(UnixStream::from(control));
+    if mode == "administration" {
+        result.unwrap();
+        let pid = channel.peer_credentials().unwrap().pid;
+        channel.send(b"sealed", &[]).unwrap();
+        let frame = channel.receive(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(frame.payload, b"administration");
+        assert_eq!(frame.descriptors.len(), 1);
+        let mut stream = administration_stream(frame.descriptors.into_iter().next().unwrap(), pid)
+            .expect("Канал администрирования должен работать после seccomp");
+        let mut request = [0; 7];
+        stream.read_exact(&mut request).unwrap();
+        assert_eq!(&request, b"request");
+        assert_eq!(
+            stream.read(&mut request).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let mut enabled: libc::c_int = 1;
+        denied(unsafe { libc::ioctl(stream.as_raw_fd(), libc::FIONBIO, &mut enabled) } as _);
+        stream.write_all(b"reply").unwrap();
+        return;
+    }
     if mode != "packets" {
         assert_eq!(
             result.unwrap_err().kind(),

@@ -1,6 +1,13 @@
 #![cfg(all(target_os = "linux", feature = "linux-kernel"))]
 use std::{fs, path::Path};
 
+struct Temporary(std::path::PathBuf);
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
     source
         .split_once(start)
@@ -37,6 +44,7 @@ fn incomplete_known_file_cannot_confirm_missing_path_facts() {
     let temporary =
         std::env::temp_dir().join(format!("aivpn-incomplete-origin-{}", std::process::id()));
     fs::create_dir(&temporary).unwrap();
+    let _cleanup = Temporary(temporary.clone());
     fs::write(
         temporary.join("production-origin.h"),
         generated_header(root),

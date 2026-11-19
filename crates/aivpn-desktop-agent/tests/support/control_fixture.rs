@@ -7,6 +7,7 @@ use std::io;
 pub(crate) struct Memory {
     committed: Option<Vec<u8>>,
     pending: Option<Vec<u8>>,
+    dns: Option<Vec<u8>>,
 }
 
 impl ControlStore for Memory {
@@ -14,6 +15,7 @@ impl ControlStore for Memory {
         Ok(match file {
             StateFile::Committed => &self.committed,
             StateFile::Pending => &self.pending,
+            StateFile::DnsJournal => &self.dns,
         }
         .clone())
     }
@@ -21,6 +23,7 @@ impl ControlStore for Memory {
         *match file {
             StateFile::Committed => &mut self.committed,
             StateFile::Pending => &mut self.pending,
+            StateFile::DnsJournal => &mut self.dns,
         } = Some(data.into());
         Ok(())
     }
@@ -41,7 +44,7 @@ impl<S: aivpn_desktop_agent::control::ControlStore> RoutingBackend<S> for Backen
     }
     fn install(
         &mut self,
-        _store: &S,
+        _store: &mut S,
         _desired: &ControlState,
         _live: &ProfileCatalog,
     ) -> io::Result<()> {

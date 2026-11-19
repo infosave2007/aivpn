@@ -105,6 +105,20 @@ impl PolicyRegistry {
         self.policies.values().map(AsRef::as_ref)
     }
 
+    /// Удаление службы снимает политики всех владельцев одной транзакцией.
+    pub fn clear_for_decommission(&mut self, authority: &Authority) -> Result<(), RegistryError> {
+        validate::authorize(&Owner::Machine {}, authority, self.platform)?;
+        if !self.policies.is_empty() {
+            let revision = self
+                .revision
+                .checked_add(1)
+                .ok_or(RegistryError::Capacity)?;
+            self.policies.clear();
+            self.revision = revision;
+        }
+        Ok(())
+    }
+
     pub fn prepare(
         &self,
         document: PolicyDocument,

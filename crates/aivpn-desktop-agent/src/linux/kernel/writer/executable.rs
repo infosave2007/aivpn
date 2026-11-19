@@ -27,6 +27,7 @@ pub(super) struct VerifiedFile {
     pub(super) executable: LocatedExecutable,
     pub(super) instance: OwnedFd,
     keys: [PathKey; 2],
+    source_keys: [PathKey; 2],
 }
 
 impl KernelWriter {
@@ -89,11 +90,14 @@ impl VerifiedFile {
             .map(c"path_key")?
             .as_fd()
             .try_clone_to_owned()?;
-        let keys = path_keys(read_array::<16>(&instance)?, &executable)?;
+        let seed = read_array::<16>(&instance)?;
+        let keys = path_keys(seed, &executable)?;
+        let source_keys = source_keys(seed, &executable)?;
         Ok(Self {
             executable,
             instance,
             keys,
+            source_keys,
         })
     }
 
@@ -101,7 +105,10 @@ impl VerifiedFile {
         writer.check_owner()?;
         self.verify_instance(writer)?;
         self.executable.verify()?;
-        if self.keys != path_keys(read_array::<16>(&self.instance)?, &self.executable)? {
+        let seed = read_array::<16>(&self.instance)?;
+        if self.keys != path_keys(seed, &self.executable)?
+            || self.source_keys != source_keys(seed, &self.executable)?
+        {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(())
@@ -118,6 +125,24 @@ impl VerifiedFile {
     pub(super) fn keys(&self) -> [[u64; 3]; 2] {
         [self.keys[0].words(), self.keys[1].words()]
     }
+    pub(super) fn source_keys(&self) -> [[u64; 3]; 2] {
+        [self.source_keys[0].words(), self.source_keys[1].words()]
+    }
+}
+
+fn source_keys(seed: [u8; 16], executable: &LocatedExecutable) -> io::Result<[PathKey; 2]> {
+    Ok([
+        PathKey::new(
+            seed,
+            executable.source_filesystem_path(),
+            executable.source_device(),
+        )?,
+        PathKey::new(
+            seed,
+            executable.source_path().as_os_str().as_bytes(),
+            u64::MAX,
+        )?,
+    ])
 }
 
 fn path_keys(seed: [u8; 16], executable: &LocatedExecutable) -> io::Result<[PathKey; 2]> {

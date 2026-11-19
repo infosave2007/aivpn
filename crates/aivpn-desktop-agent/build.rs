@@ -4,6 +4,7 @@ use std::process::{Command, Output};
 
 fn main() {
     println!("cargo:rerun-if-changed=native/linux");
+    println!("cargo:rerun-if-changed=native/dns_ports.h");
     println!("cargo:rerun-if-env-changed=AIVPN_BPF_CLANG");
     if env::var_os("CARGO_FEATURE_LINUX_KERNEL").is_some()
         && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")

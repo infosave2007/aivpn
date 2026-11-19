@@ -54,6 +54,13 @@ fn process_token() -> io::Result<Handle> {
     Handle::new(token)
 }
 
+pub(super) fn process_owner() -> io::Result<Owner> {
+    no_impersonation()?;
+    Ok(Owner::WindowsUser {
+        sid: user_sid(process_token()?.raw())?,
+    })
+}
+
 fn token_data(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
     let mut length = 0;
     unsafe {

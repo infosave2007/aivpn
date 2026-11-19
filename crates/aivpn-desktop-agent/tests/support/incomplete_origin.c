@@ -4,6 +4,7 @@
 #include <string.h>
 #include <stddef.h>
 #include "routing.h"
+#include "lookup-evidence.h"
 #include "kernel-policy/view.h"
 typedef AP_U32 __u32;
 typedef AP_U64 __u64;
@@ -11,12 +12,21 @@ typedef AP_U64 __u64;
 #define __arg_nonnull
 struct bs_value { __u64 words[8]; };
 struct bs_key { __u64 kind, owner, payload[3]; };
-struct working_buffer { struct ap_context context; struct bs_key lookup_key; };
+struct working_buffer { struct ap_context context; struct bs_key lookup_key; __u64 source_markers[4]; };
 #define BS_RULE 2
 #define BS_FILE 3
 #define BS_MEMBERSHIP 4
 #define BS_PHYSICAL 5
 #define BS_LOGICAL 6
+#define BS_SOURCE_PHYSICAL 9
+#define BS_SOURCE_LOGICAL 10
+#define BS_SOURCE_META 11
+/* Эти проверки моделируют прежний image origin без lookup proof и composed prefix. */
+struct lookup_prefix_value { struct ph_stream prefix; struct ap_lookup_scope scope; };
+static const struct lookup_prefix_value *lookup_prefix_find(__u64 id, __u32 index, __u32 domain) {
+    (void)id; (void)index; (void)domain;
+    return NULL;
+}
 static int file_bindings, applications;
 static __u32 known_group;
 static const struct bs_value *bs_lookup(void *, __u64, __u64, __u64, __u64, __u64);
@@ -32,7 +42,9 @@ static void *bpf_map_lookup_elem(const void *map, const void *key) {
 }
 static const struct bs_value *bs_lookup(void *inner, __u64 kind, __u64 owner,
                                       __u64 a, __u64 b, __u64 c) {
-    static struct bs_value values[7];
+    static struct bs_value values[12];
+    assert(kind < 12);
+    if (kind == BS_SOURCE_META) return NULL;
     struct bs_value *value=&values[kind];
     (void)owner;(void)c;
     memset(value,0,sizeof(*value));

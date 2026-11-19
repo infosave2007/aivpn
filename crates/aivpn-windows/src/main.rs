@@ -1,13 +1,18 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod admin;
 #[cfg(windows)]
 mod admin_ops;
 #[cfg(windows)]
+mod app_routing;
+#[cfg(windows)]
 mod app_update;
 mod appearance;
 #[cfg(any(windows, test))]
 mod assets;
+mod client_log;
+#[cfg(windows)]
+mod desktop_session;
 mod install_wizard;
 mod key_storage;
 mod localization;
@@ -133,6 +138,8 @@ const ADMIN_SETTINGS_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration:
 
 #[cfg(windows)]
 struct AivpnApp {
+    app_routing: app_routing::Panel,
+    desktop_session: desktop_session::Session,
     settings: AppSettings,
     page: appearance::Page,
     applied_dark: Option<bool>,
@@ -411,6 +418,8 @@ impl AivpnApp {
     fn new(settings: AppSettings, ctx: &eframe::egui::Context) -> Self {
         let (admin_tx, admin_rx) = std::sync::mpsc::channel();
         let mut app = Self {
+            app_routing: app_routing::Panel::default(),
+            desktop_session: desktop_session::Session::default(),
             settings,
             page: appearance::Page::Home,
             applied_dark: None,
@@ -692,6 +701,7 @@ impl AivpnApp {
     }
 
     fn tick(&mut self) {
+        self.poll_desktop_session();
         self.vpn.poll_status();
 
         // Poll benchmark result channel
@@ -725,6 +735,7 @@ impl AivpnApp {
                 self.admin_role = None;
                 self.admin_clients_loaded = false;
                 admin::spawn(
+                    self.vpn.administration_target(),
                     self.vpn.client_binary.clone(),
                     AdminRequest::Role,
                     self.admin_tx.clone(),
@@ -774,6 +785,9 @@ impl AivpnApp {
     }
 
     fn do_connect(&mut self) {
+        if self.begin_desktop_connect() {
+            return;
+        }
         if self.vpn.is_connected() || self.vpn.is_busy() {
             self.vpn.disconnect();
             return;
@@ -834,6 +848,7 @@ impl AivpnApp {
         if let Err(e) = self.vpn.connect(
             &key,
             full_tunnel,
+            ck.split_enabled,
             proxy_listen.as_deref(),
             mtls_cert_path.as_deref(),
             &exclude_routes,

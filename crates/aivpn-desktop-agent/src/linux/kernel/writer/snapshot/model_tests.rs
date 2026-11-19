@@ -45,6 +45,8 @@ fn fixture(count: usize) -> SealedBindingManifest {
                 selector: 10,
                 group: 20,
                 keys: [[1, 2, 3], [4, 5, u64::MAX]],
+                source_keys: [[1, 2, 3], [4, 5, u64::MAX]],
+                source_scope: [1, 0, 1, 1],
             },
         }],
         groups: vec![VerifiedGroup { evidence }],
@@ -61,7 +63,7 @@ fn fixture(count: usize) -> SealedBindingManifest {
 fn all_256_rules_and_negative_bitmap_boundaries_are_preserved() {
     let manifest = fixture(256);
     let bundle = Bundle::compile(&manifest).unwrap();
-    assert_eq!(bundle.records.len(), 263);
+    assert_eq!(bundle.records.len(), 266);
     let bitmap = bundle.records[&[5, (1 << 32) | 1000, 1, 2, 3]];
     for index in [0, 63, 64, 127, 128, 191, 192, 255] {
         let offset = index / 64 * 8;
@@ -192,6 +194,11 @@ fn capacity_model() -> SealedBindingManifest {
                         [u64::from(selector), 1, 1],
                         [u64::from(selector), 2, u64::MAX],
                     ],
+                    source_keys: [
+                        [u64::from(selector), 3, 1],
+                        [u64::from(selector), 4, u64::MAX],
+                    ],
+                    source_scope: [1, 0, 1, 1],
                 },
             });
             model.memberships.push(VerifiedMembership {

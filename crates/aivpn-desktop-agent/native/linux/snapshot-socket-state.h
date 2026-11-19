@@ -219,12 +219,34 @@ static __always_inline struct ss_lifetime *ss_new_lifetime(__u64 cookie, __u64 e
 
 static __always_inline struct ss_flow *ss_new_query(__u64 epoch) {
     struct ss_flow *flow = bpf_obj_new_impl(bpf_core_type_id_local(struct ss_flow), 0);
-    if (flow) flow->epoch = epoch;
+    if (!flow) return 0;
+    /* Специальные поля готовит ядро, обычные данные инициализируем до публикации. */
+    struct flow_key empty_key = {};
+    struct cached_route empty_route = {};
+    ss_copy_key(&flow->key, &empty_key);
+    ss_copy_route(&flow->route, &empty_route);
+    ss_clear_request(&flow->request);
+    flow->id = 0;
+    flow->last_seen = 0;
+    flow->epoch = epoch;
+    flow->publication = 0;
+    __builtin_memset(flow->system_source, 0, sizeof(flow->system_source));
+    flow->parent_id = 0;
+    flow->parent_epoch = 0;
+    flow->parent_cookie = 0;
+    *(volatile __u32 *)&flow->source_port = 0;
+    *(volatile __u32 *)&flow->reserved = 0;
     return flow;
 }
 static __always_inline struct ss_table *ss_new_table(__u64 epoch) {
     struct ss_table *table = bpf_obj_new_impl(bpf_core_type_id_local(struct ss_table), 0);
-    if (table) table->epoch = epoch;
+    if (table) {
+        table->epoch = epoch;
+        table->count = 0;
+        table->next_sweep = 0;
+        *(volatile __u32 *)&table->active = 0;
+        *(volatile __u32 *)&table->gc_busy = 0;
+    }
     return table;
 }
 static __always_inline void ss_clear_handles(struct ss_state *state) {
@@ -429,12 +451,17 @@ static __always_inline void ss_flow_record(struct ss_flow *flow, __u64 word, str
     __builtin_memcpy(out->system_source, flow->system_source, 16);
 }
 static __always_inline int ss_flow_read(struct ss_flow *flow, struct ss_record *out, int touch) {
-    __u64 word = sa_read(&flow->publication), now = SS_NOW();
-    if (!(word >> 2) || (word & 3) == SA_UPDATING) return -1;
-    int expired = ss_interval_expired(flow, now);
-    ss_flow_record(flow, word, out);
-    if (touch && !expired) ss_touch(flow, now);
-    return word != sa_read(&flow->publication) ? -1 : expired ? 2 : 1;
+    for (unsigned attempt = 0; attempt < 2; attempt++) {
+        __u64 word = sa_read(&flow->publication), now = SS_NOW();
+        if (!(word >> 2) || (word & 3) == SA_UPDATING) return -1;
+        int expired = ss_interval_expired(flow, now);
+        ss_flow_record(flow, word, out);
+        if (touch && !expired) ss_touch(flow, now);
+        /* Допуск первого пакета мог завершиться во время копирования. */
+        if (word != sa_read(&flow->publication)) continue;
+        return expired ? 2 : 1;
+    }
+    return -1;
 }
 /* Истекший принятый UDP становится новым интервалом только через GC claim. */
 static __always_inline int ss_end_interval(struct ss_flow *flow, __u64 word, __u64 now) {
@@ -614,22 +641,39 @@ static __noinline int ss_confirmation(struct ss_state *state, const struct flow_
     struct ss_table *table = ss_table_acquire(state);
     if (!table)
         return -1;
+    struct confirmation_work { struct ss_request request; struct ss_record current; };
+#ifdef __BPF__
+    /* Выбор правила уже завершен, временные данные занимают свободный path buffer. */
+    struct working_buffer *buffer = scratch_acquire();
+    if (!buffer) { bpf_obj_drop_impl(table, 0); return -1; }
+    _Static_assert(sizeof(struct confirmation_work) <= sizeof(buffer->path), "confirmation scratch bound");
+    struct confirmation_work *work = (void *)&buffer->path;
+#else
+    struct confirmation_work local;
+    struct confirmation_work *work = &local;
+#endif
+    __builtin_memset(work, 0, sizeof(*work));
     __u64 id = tag >> 2;
-    struct ss_request request = {.no_touch = 1, .confirm = tag & 3, .expected_id = id};
-    struct ss_record current = {};
-    ss_copy_route(&current.route, route);
+    work->request.no_touch = 1;
+    work->request.confirm = tag & 3;
+    work->request.expected_id = id;
+    ss_copy_route(&work->current.route, route);
     int found = -1;
     if (table->epoch == epoch) {
 #ifdef AP_BINDING_SNAPSHOT
-        found = (tag & 3) == 1 ? ss_read(table, key, &current, 0)
-                               : ss_lookup(state, table, key, &request, &current);
+        found = (tag & 3) == 1 ? ss_read(table, key, &work->current, 0)
+                               : ss_lookup(state, table, key, &work->request, &work->current);
 #else
-        found = ss_lookup(state, table, key, &request, &current);
+        found = ss_lookup(state, table, key, &work->request, &work->current);
 #endif
     }
     bpf_obj_drop_impl(table, 0);
-    return found == 1 && current.id == id && route_choice_equal(&current.route, route) &&
-           ((tag & 3) != 3 || current.admitted) ? 0 : -1;
+    int result = found == 1 && work->current.id == id && route_choice_equal(&work->current.route, route) &&
+                 ((tag & 3) != 3 || work->current.admitted) ? 0 : -1;
+#ifdef __BPF__
+    scratch_release(buffer);
+#endif
+    return result;
 }
 
 static __always_inline int ss_prepare(struct ss_state *state, const struct flow_key *key,
@@ -849,7 +893,11 @@ static __noinline void ss_collect(struct ss_state *state, struct ss_table *table
         table->next_sweep = now + SS_SWEEP_NS;
     }
     bpf_spin_unlock(&table->lock);
+#ifdef __BPF__
+    if (sweep) AP_FOR(step, 8) {
+#else
     if (sweep) for (unsigned step = 0; step < 8; step++) {
+#endif
         struct ss_node *held = 0;
         bpf_spin_lock(&table->lock);
         struct bpf_rb_node *link = table->active ? bpf_rbtree_first(&table->flows)

@@ -10,6 +10,11 @@ fn canonical_payload_survives_adoption_and_terminal_gc() {
     run_model("admission_payload", "PAYLOAD_MODEL_PASS");
 }
 
+#[test]
+fn directory_prefix_hash_matches_full_path_across_byte_boundaries() {
+    run_model("path_hash_prefix", "PREFIX_HASH_PASS");
+}
+
 fn run_model(name: &str, expected: &str) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let output = std::env::temp_dir().join(format!("aivpn-{name}-{}", std::process::id()));

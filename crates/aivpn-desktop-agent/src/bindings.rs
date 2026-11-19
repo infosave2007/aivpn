@@ -40,13 +40,19 @@ impl BindingPlan {
         }
         let required = required_keys(registry, catalog, authority)?;
         // Номера сохраняются до передачи backend; ошибка не публикует частичный план.
-        #[cfg(all(target_os = "linux", feature = "linux-kernel"))]
+        #[cfg(any(
+            target_os = "windows",
+            all(target_os = "linux", feature = "linux-kernel")
+        ))]
         let values = if grouped {
             slots.synchronize_grouped(&required)?
         } else {
             slots.synchronize(&required)?
         };
-        #[cfg(not(all(target_os = "linux", feature = "linux-kernel")))]
+        #[cfg(not(any(
+            target_os = "windows",
+            all(target_os = "linux", feature = "linux-kernel")
+        )))]
         let values = {
             let _ = grouped;
             slots.synchronize(&required)?
@@ -129,7 +135,7 @@ fn policy_keys(policy: &Policy) -> io::Result<BTreeSet<SlotKey>> {
     if let Owner::WindowsUser { sid } = &policy.document().owner {
         keys.insert(SlotKey::new(SlotKind::Owner, sid.clone())?);
     }
-    for rule in &policy.document().rules {
+    for rule in &policy.effective_document().rules {
         if let Some(key) = selector_key(&rule.application)? {
             keys.insert(key);
         }

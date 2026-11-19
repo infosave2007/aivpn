@@ -18,6 +18,7 @@ impl ControlStore for Store {
         Ok(match file {
             StateFile::Committed => self.0.borrow().committed.clone(),
             StateFile::Pending => self.0.borrow().pending.clone(),
+            StateFile::DnsJournal => return Err(io::ErrorKind::InvalidInput.into()),
         })
     }
     fn replace(&mut self, file: StateFile, bytes: &[u8]) -> io::Result<()> {

@@ -158,6 +158,11 @@ const SCHEMA: &[MapSchema] = &[
 
 // Полный creator состоит из двух согласованных частей, каждая помещается в local storage.
 const CAPTURE_SCHEMA: &[(&CStr, [u32; 5])] = &[
+    (c"dns_epochs", [1, 4, 16, 1, 0]),
+    (c"dns_sockets", [1, 8, 72, 512, 0]),
+    (c"dns_guard", [1, 4, 16, 1, 0]),
+    (c"dns_listeners", [1, 40, 16, 8, 0]),
+    (c"dns_listener_fds", [1, 8, 40, 8, 0]),
     (c"transport_sockets", [1, 8, 72, 256, 0]),
     (c"transport_leases", [1, 4, 16, 256, 0]),
     (c"processes", [29, 4, 5952, 0, 1]),
@@ -351,7 +356,15 @@ impl KernelImage {
             let mut expected = *shape;
             if self.snapshot {
                 expected[2] = match name.to_bytes() {
-                    b"route_work" => 6240,
+                    b"processes" => 6224,
+                    b"process_companions"
+                    | b"socket_companions"
+                    | b"mptcp_companions"
+                    | b"routing_companions" => 5392,
+                    b"socket_states" => 6232,
+                    b"mptcp_listeners" => 6096,
+                    b"routing_subjects" => 6072,
+                    b"route_work" => 1104,
                     b"routing_overrides" | b"routing_system" => 184,
                     _ => expected[2],
                 };
@@ -362,16 +375,53 @@ impl KernelImage {
             unsafe { bpf_object__find_map_by_name(self.object.as_ptr(), c"scratch".as_ptr()) };
         require_map_shape(
             scratch,
-            [6, 4, if self.snapshot { 8928 } else { 8884 }, 4, 0],
+            [6, 4, if self.snapshot { 13248 } else { 8884 }, 4, 0],
         )
     }
 
     fn validate_snapshot_schema(&self) -> io::Result<()> {
+        let lookups = unsafe {
+            bpf_object__find_map_by_name(self.object.as_ptr(), c"lookup_captures".as_ptr())
+        };
+        require_map_shape(lookups, [29, 4, 4880, 0, 1])?;
+        let proofs = unsafe {
+            bpf_object__find_map_by_name(self.object.as_ptr(), c"source_proofs".as_ptr())
+        };
+        require_map_shape(proofs, [1, 8, 14440, 65536, 1])?;
+        let prefixes = unsafe {
+            bpf_object__find_map_by_name(self.object.as_ptr(), c"lookup_prefixes".as_ptr())
+        };
+        require_map_shape(prefixes, [1, 16, 80, 262144, 1])?;
+        let files =
+            unsafe { bpf_object__find_map_by_name(self.object.as_ptr(), c"lookup_files".as_ptr()) };
+        require_map_shape(files, [1, 8, 8, 65536, 1])?;
+        let filesystems = unsafe {
+            bpf_object__find_map_by_name(self.object.as_ptr(), c"lookup_filesystems".as_ptr())
+        };
+        require_map_shape(filesystems, [1, 8, 56, 65536, 1])?;
+        let lifetimes = unsafe {
+            bpf_object__find_map_by_name(self.object.as_ptr(), c"lookup_lifetimes".as_ptr())
+        };
+        require_map_shape(lifetimes, [2, 4, 32, 1, 0])?;
+        for name in [
+            c"lookup_stage0a",
+            c"lookup_stage0b",
+            c"lookup_stage1a",
+            c"lookup_stage1b",
+            c"lookup_stage2a",
+            c"lookup_stage2b",
+            c"lookup_stage3a",
+            c"lookup_stage3b",
+        ] {
+            let stage =
+                unsafe { bpf_object__find_map_by_name(self.object.as_ptr(), name.as_ptr()) };
+            require_map_shape(stage, [29, 4, 7168, 0, 1])?;
+        }
         let root =
             unsafe { bpf_object__find_map_by_name(self.object.as_ptr(), c"binding_root".as_ptr()) };
         require_map_shape(root, [12, 4, 4, 1, 0])?;
         let inner = unsafe { bpf_map__inner_map(root) };
-        require_map_shape(inner, [1, 40, 64, 270336, 129])?;
+        require_map_shape(inner, [1, 40, 64, 401408, 129])?;
         for (name, shape) in [
             (c"request_routes", [1, 8, 128, 65536, 1]),
             (c"request_peers", [1, 40, 8, 65536, 1]),

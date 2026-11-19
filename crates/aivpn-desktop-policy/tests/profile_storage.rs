@@ -106,6 +106,7 @@ fn deterministic_metadata_retains_access_grants() {
     assert!(restored.begin_session(&id, &authority(1001)).is_err());
     let policy = Policy::validate(
         PolicyDocument {
+            split_enabled: true,
             version: 1,
             id: "shared".into(),
             generation: 1,
@@ -288,6 +289,7 @@ fn windows_grants_survive_a_machine_catalog_restart() {
     assert_eq!(data, restored.store_metadata().unwrap());
     let policy = Policy::validate(
         PolicyDocument {
+            split_enabled: true,
             version: 1,
             id: "shared".into(),
             generation: 1,

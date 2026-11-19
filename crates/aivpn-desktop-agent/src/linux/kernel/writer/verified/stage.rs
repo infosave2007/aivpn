@@ -84,6 +84,8 @@ impl Registry {
                 path: selected.path.clone(),
                 group,
                 keys: files[&selected.path].keys(),
+                source_keys: files[&selected.path].source_keys(),
+                source_scope: files[&selected.path].executable.source_scope(),
             });
         }
         self.state.groups = groups;
@@ -264,7 +266,11 @@ impl Registry {
             .iter()
             .find(|g| g.slot == alias.group)
             .ok_or_else(invalid)?;
-        if file.keys() != alias.keys || cookie::acquire(writer, &file.executable)? != group.cookie {
+        if file.keys() != alias.keys
+            || file.source_keys() != alias.source_keys
+            || file.executable.source_scope() != alias.source_scope
+            || cookie::acquire(writer, &file.executable)? != group.cookie
+        {
             return Err(invalid());
         }
         self.verify_alias_slots(writer, alias, group)

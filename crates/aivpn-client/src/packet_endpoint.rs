@@ -3,9 +3,16 @@
 use aivpn_common::{error::Result, network_config::ClientNetworkConfig};
 use tokio::io::AsyncReadExt;
 
+#[cfg(any(target_os = "windows", test))]
+mod framed;
+
+#[cfg(target_os = "windows")]
+#[path = "packet_endpoint/windows.rs"]
+pub mod managed;
+
 pub(crate) enum PacketEndpoint {
     Legacy(crate::tunnel::Tunnel),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     Managed(managed::ManagedEndpoint),
 }
 
@@ -13,6 +20,8 @@ pub(crate) enum PacketReader {
     Legacy(tun::DeviceReader),
     #[cfg(target_os = "linux")]
     Managed(std::sync::Arc<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>),
+    #[cfg(target_os = "windows")]
+    Managed(managed::Reader),
 }
 
 impl PacketReader {
@@ -21,6 +30,8 @@ impl PacketReader {
             Self::Legacy(reader) => reader.read(buffer).await,
             #[cfg(target_os = "linux")]
             Self::Managed(descriptor) => managed::read(descriptor, buffer).await,
+            #[cfg(target_os = "windows")]
+            Self::Managed(reader) => reader.read(buffer).await,
         }
     }
 }
@@ -29,7 +40,7 @@ impl PacketEndpoint {
     pub fn is_managed(&self) -> bool {
         match self {
             Self::Legacy(_) => false,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Managed(_) => true,
         }
     }
@@ -37,7 +48,7 @@ impl PacketEndpoint {
     pub fn legacy_mut(&mut self) -> Option<&mut crate::tunnel::Tunnel> {
         match self {
             Self::Legacy(tunnel) => Some(tunnel),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Managed(_) => None,
         }
     }
@@ -45,7 +56,7 @@ impl PacketEndpoint {
     pub fn name(&self) -> &str {
         match self {
             Self::Legacy(tunnel) => tunnel.name(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Managed(endpoint) => &endpoint.name,
         }
     }
@@ -53,7 +64,7 @@ impl PacketEndpoint {
     pub fn take_reader(&mut self) -> Option<PacketReader> {
         match self {
             Self::Legacy(tunnel) => tunnel.take_reader().map(PacketReader::Legacy),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Managed(endpoint) => endpoint.reader.take().map(PacketReader::Managed),
         }
     }
@@ -63,13 +74,15 @@ impl PacketEndpoint {
             Self::Legacy(tunnel) => tunnel.write_packet_async(packet).await,
             #[cfg(target_os = "linux")]
             Self::Managed(endpoint) => Ok(managed::write(&endpoint.descriptor, packet).await?),
+            #[cfg(target_os = "windows")]
+            Self::Managed(endpoint) => Ok(endpoint.write(packet).await?),
         }
     }
 
     pub async fn apply_network_config(&mut self, config: ClientNetworkConfig) -> Result<()> {
         match self {
             Self::Legacy(tunnel) => tunnel.apply_network_config(config).await,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Managed(endpoint) => {
                 if endpoint.last_assignment.as_ref() != Some(&config) {
                     endpoint.assignment.confirmed_assignment(&config)?;
