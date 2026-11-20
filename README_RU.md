@@ -41,7 +41,7 @@ crates/aivpn-server/     — VPN-шлюз и управляющий CLI (тол�
 crates/aivpn-client/     — кроссплатформенный клиент (Linux / macOS / Windows)
 crates/aivpn-android-core/ — JNI-мост для Android (Rust → Kotlin via C FFI)
 crates/aivpn-ios-core/   — iOS Rust staticlib (C FFI), линкуется в PacketTunnelProvider
-crates/aivpn-windows/    — Windows GUI (egui/eframe 0.31, управляет subprocess aivpn-client.exe)
+crates/aivpn-windows/    — Windows GUI (egui/eframe 0.31, включает CLI и служебные режимы)
 crates/aivpn-linux/      — Linux GUI (iced 0.13, обёртка над subprocess aivpn-client)
 platforms/android/       — Android Kotlin (MVVM: MainViewModel + RecyclerView)
 platforms/ios/           — iOS SwiftUI + NetworkExtension PacketTunnelProvider
@@ -337,11 +337,11 @@ sudo ./aivpn-client -k "aivpn://..."
 
 **Установщик (рекомендуется):** скачать `aivpn-windows-installer.exe`, запустить от имени Администратора, открыть **AIVPN** из меню Пуск.
 
-**Portable:** извлечь `aivpn-windows-package.zip` (содержит `aivpn.exe`, `aivpn-client.exe`, `wintun.dll`). Запустить `aivpn.exe` от Администратора.
+**Портативная версия:** извлечь из `aivpn-windows-gui.zip` и запустить `aivpn.exe` со встроенным Wintun. При подключении GUI запросит повышение прав, если оно нужно.
 
 CLI (PowerShell, с правами Администратора):
 ```powershell
-.\aivpn-client.exe -k "aivpn://..."
+.\aivpn.exe cli -k "aivpn://..."
 ```
 
 > Требуются права Администратора для создания сетевого адаптера Wintun.

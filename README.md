@@ -41,7 +41,7 @@ crates/aivpn-server/     — Linux-only VPN gateway and management CLI
 crates/aivpn-client/     — cross-platform VPN client (Linux / macOS / Windows)
 crates/aivpn-android-core/ — JNI bridge for Android (Rust → Kotlin via C FFI)
 crates/aivpn-ios-core/   — iOS Rust staticlib (C FFI), linked by PacketTunnelProvider
-crates/aivpn-windows/    — Windows GUI (egui/eframe 0.31, manages aivpn-client.exe subprocess)
+crates/aivpn-windows/    — Windows GUI (egui/eframe 0.31, includes CLI and service modes)
 crates/aivpn-linux/      - Linux GUI (Iced 0.14, wraps aivpn-client subprocess)
 platforms/android/       — Android Kotlin app (MVVM: MainViewModel + RecyclerView)
 platforms/ios/           — iOS SwiftUI app + NetworkExtension PacketTunnelProvider
@@ -354,11 +354,11 @@ The Windows GUI offers Fluent Desktop and a compact Fluent layout. Desktop is th
 
 **Installer (recommended):** download `aivpn-windows-installer.exe`, run as Administrator, launch **AIVPN** from the Start Menu.
 
-**Portable:** extract `aivpn-windows-package.zip` (contains `aivpn.exe`, `aivpn-client.exe`, `wintun.dll`). Run `aivpn.exe` as Administrator.
+**Portable:** extract `aivpn.exe` with embedded Wintun from `aivpn-windows-gui.zip` and run it. The GUI requests elevation when the VPN needs it.
 
 CLI (PowerShell, elevated):
 ```powershell
-.\aivpn-client.exe -k "aivpn://..."
+.\aivpn.exe cli -k "aivpn://..."
 ```
 
 > Administrator privileges are required to create the Wintun network adapter.
