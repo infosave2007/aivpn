@@ -72,7 +72,7 @@
 
 ### Security
 
-- **Privileged desktop boundaries** - the cached Linux helper controls only its own TUN, routes and assigned socket mark; it cannot clear another user's firewall or interpret arbitrary command batches. Windows restricts initial DLL loading to the system directory and rejects linked log files before truncation. An interrupted GUI lets its elevated client clean up while retaining the kill switch. Updated rustix to 1.1.6 for its extended-attribute memory safety fix.
+- **Privileged desktop boundaries** - the cached Linux helper controls only its own TUN, routes and assigned socket mark; it cannot clear another user's firewall or interpret arbitrary command batches. Windows restricts initial DLL loading to the system directory and opens log files relative to verified directory handles, rejecting reparse points and hard links before truncation. An interrupted GUI lets its elevated client clean up while retaining the kill switch. Updated rustix to 1.1.6 for its extended-attribute memory safety fix.
 
 - **Desktop privileges** - Linux GUI no longer needs file capabilities: a constrained process of the same image transfers TUN over an authenticated local channel and handles network operations. Windows GUI stays unelevated; UAC raises a separate process with SID, PID and image verification. Installation migration verifies hashes, preserves policies and refuses a silent protection downgrade by a build without app-routing.
 

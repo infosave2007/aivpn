@@ -1,9 +1,39 @@
 //! Файл журнала открывается до записи заголовка и установки обработчика panic.
 use std::{
-    fs::File,
+    ffi::OsStr,
+    fs::{File, OpenOptions},
     io::{self, Write},
-    path::Path,
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::{AsRawHandle, FromRawHandle},
+    },
+    path::{Component, Path, PathBuf, Prefix},
+    ptr::{null, null_mut},
 };
+use windows_sys::{
+    Wdk::{
+        Foundation::OBJECT_ATTRIBUTES,
+        Storage::FileSystem::{
+            NtCreateFile, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_IF,
+            FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+        },
+    },
+    Win32::{
+        Foundation::{
+            RtlNtStatusToDosError, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, UNICODE_STRING,
+        },
+        Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, SYNCHRONIZE,
+        },
+        System::IO::IO_STATUS_BLOCK,
+    },
+};
+
+const SHARE_MODE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
 
 pub(crate) struct LogFile {
     file: File,
@@ -27,7 +57,6 @@ fn invalid() -> io::Error {
 }
 
 fn local_path(path: &Path) -> io::Result<()> {
-    use std::path::{Component, Prefix};
     let mut parts = path.components();
     if !matches!(parts.next(), Some(Component::Prefix(prefix))
         if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
@@ -40,56 +69,97 @@ fn local_path(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-// Удержанные каталоги нельзя переименовать или заменить junction между проверкой
-// и записью. Лист открывается без truncate и без права удаления общими дескрипторами.
-pub(crate) fn open(path: &Path) -> io::Result<LogFile> {
-    use std::os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    };
-    use std::path::Component;
-    use windows_sys::Win32::Storage::FileSystem::*;
-    local_path(path)?;
-    let mut parents = Vec::new();
-    let mut current = std::path::PathBuf::new();
-    for part in path.parent().ok_or_else(invalid)?.components() {
-        current.push(part.as_os_str());
-        if matches!(part, Component::Prefix(_)) {
-            continue;
-        }
-        let open_directory = || {
-            std::fs::OpenOptions::new()
-                .access_mode(FILE_READ_ATTRIBUTES)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&current)
-        };
-        let directory = match open_directory() {
-            Ok(directory) => directory,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                match std::fs::create_dir(&current) {
-                    Ok(()) => (),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-                    Err(error) => return Err(error),
-                }
-                open_directory()?
-            }
-            Err(error) => return Err(error),
-        };
-        let meta = directory.metadata()?;
-        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(invalid());
-        }
-        parents.push(directory);
+fn open_relative(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
+    let mut name: Vec<u16> = name.encode_wide().collect();
+    // Имя должно обозначать один компонент, без потока NTFS.
+    if name.is_empty()
+        || name
+            .iter()
+            .any(|unit| [0, u16::from(b'/'), u16::from(b':'), u16::from(b'\\')].contains(unit))
+        || name == [u16::from(b'.')]
+        || name == [u16::from(b'.'); 2]
+    {
+        return Err(invalid());
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
+    let length = u16::try_from(name.len() * size_of::<u16>()).map_err(|_| invalid())?;
+    let name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: name.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        ..Default::default()
+    };
+    let (access, kind) = if directory {
+        (FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_DIRECTORY_FILE)
+    } else {
+        (
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            FILE_NON_DIRECTORY_FILE,
+        )
+    };
+    let mut status_block = IO_STATUS_BLOCK::default();
+    let mut handle = null_mut();
+    // Все указатели и родительский дескриптор действительны до конца вызова.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access,
+            &attributes,
+            &mut status_block,
+            null(),
+            FILE_ATTRIBUTE_NORMAL,
+            SHARE_MODE,
+            FILE_OPEN_IF,
+            kind | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+            null(),
+            0,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    // При успешном вызове Windows передает нам открытый дескриптор.
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+fn check_directory(directory: &File) -> io::Result<()> {
+    let meta = directory.metadata()?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(crate) fn open(path: &Path) -> io::Result<LogFile> {
+    local_path(path)?;
+    let mut parts = path.parent().ok_or_else(invalid)?.components();
+    let mut root = PathBuf::from(parts.next().ok_or_else(invalid)?.as_os_str());
+    root.push(parts.next().ok_or_else(invalid)?.as_os_str());
+    let mut directory = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(SHARE_MODE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(root)?;
+    check_directory(&directory)?;
+
+    // Полный путь больше не разрешается. Каждый компонент открывается от
+    // дескриптора предыдущего каталога, а переход через reparse point запрещен.
+    let mut parents = Vec::new();
+    for part in parts {
+        let next = open_relative(&directory, part.as_os_str(), true)?;
+        check_directory(&next)?;
+        parents.push(directory);
+        directory = next;
+    }
+    let file = open_relative(&directory, path.file_name().ok_or_else(invalid)?, false)?;
+    parents.push(directory);
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error());
@@ -168,5 +238,13 @@ mod tests {
         file.try_clone().unwrap().write_all(b"panic\n").unwrap();
         file.flush().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"header\npanic\n");
+    }
+    #[test]
+    fn rejects_alternate_data_stream_names() {
+        let directory = Scratch::new();
+        let path = directory.0.join("client.log");
+        std::fs::write(&path, b"keep original").unwrap();
+        assert!(open(&directory.0.join("client.log:diagnostics")).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep original");
     }
 }
