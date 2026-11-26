@@ -1,6 +1,18 @@
 # Changelog
 
-## [1.3.0] - Unreleased
+## [1.3.1] - 2026-11-26
+
+### Changed
+
+- **Android targets API level 36** - the app compiles against and targets Android 16, as Google Play requires for new apps. Every screen is drawn edge to edge and keeps its content clear of the status bar, navigation bar, display cutout and on-screen keyboard, so no controls are hidden behind the system bars on Android 15 and later.
+- **Android app bundle** - signed release builds also produce `aivpn-android.aab` for Google Play. The release publishes it with a signature next to the APK.
+- **Android package registration** - the app carries the `adi-registration.properties` asset that proves ownership of the `com.aivpn.client` package name for Android developer verification.
+
+### Security
+
+- **`url` 2.5.9** - updates the URL parser to the release that fixes a stack overflow in `Url::origin()` on nested `blob:` URLs (RUSTSEC-2026-0592).
+
+## [1.3.0] - 2026-11-20
 
 ### Added
 
@@ -8,6 +20,7 @@
 
 - **Explicit split controls** - Linux CLI/GUI, Windows, Android, iOS and macOS can disable split tunneling without deleting saved applications, networks or domain exceptions. Disabled application policies use their selected DNS VPN profile for all traffic and remain fail-closed. Older saved configurations retain their behavior. OpenWrt and MikroTik launchers pass the explicit client setting.
 - **iOS 15 compatibility** - compatible navigation, form and share controls, preserved plist/entitlement files, shared Keychain access and a numeric NetworkExtension remote address. Build 11 fixes are integrated with the current tunnel resource cleanup.
+- **iOS data use notice and privacy manifest** - on first launch the app explains what it sends and stores before it asks for the VPN configuration or notifications. The notice stays available from the main screen and links to the privacy policy in `PRIVACY.md`. The app and the tunnel extension ship privacy manifests.
 
 ### Fixed
 
@@ -65,10 +78,12 @@
 - **Mobile SSH installation logs** - event queues are bounded by count and bytes. Long messages are shortened without breaking JSON; the install result, connection key and an event waiting for a larger iOS buffer are retained. A shared registry replaces the duplicate implementations.
 - **Mask generation cleanup** - removed unused statistical calculations and fields without changing the distributions used to generate masks.
 - **Legacy downlink shaping compatibility** - server `full` and legacy `true` preserve profile padding without extra per-IP-packet pauses again. The former strict profile intervals remain available as explicit `strict`; `adaptive` remains the default. CLI, configuration validation and the web panel accept the new mode. Client `upload_shaping` behavior is unchanged.
-- **Active-session speed measurements** - verified DATA probes now pass through ordinary encryption, mask framing, padding, FEC, QoS and pacing queues. Batched receipts remove the former 64-by-768-byte RPC ceiling. The server enforces the advertised DATA generation budget across repeated test phases; results near that limit are marked as limited. Tests stop on session changes and have bounded duration and byte budgets; older servers retain an explicitly marked limited RPC measurement.
+- **Active-session speed measurements** - verified DATA probes now pass through ordinary encryption, mask framing, padding, FEC, QoS and pacing queues. Batched receipts remove the former 64-by-768-byte RPC ceiling. The server enforces the advertised DATA generation budget across repeated test phases; results near that limit are marked as limited. Tests stop on session changes and have bounded duration and byte budgets. The DATA measurement runs on QUIC masks, whose carrier has its own flow control; other masks and older servers retain an explicitly marked limited RPC measurement.
 - **Rapid reconnect admission** - a canceled attempt that completed PFS but did not finish device authentication no longer blocks the next authenticated handshake. The server preserves the admitted session while replacing an unfinished attempt; replay protection and connection limits remain enforced.
 - **Mobile session shutdown** - stopping a tunnel no longer shuts down a UDP socket still registered with the mask driver. This prevents a receive loop from surviving disconnects, blocking reconnection and consuming a CPU core. Pending handshake and control operations also stop without waiting for the transport; Android lifecycle tests check that native sessions actually finish.
 - **Android network handover** - DNS and protected sockets use the same physical network for each connection attempt. Network changes also interrupt an unfinished handshake; capability callbacks and registration checks prevent missed switches and stale events. The VPN reports its actual underlying network to Android.
+- **iOS interface** - VPN configuration and key storage errors tell the user what to do instead of naming provisioning profiles and entitlements. The key form explains the mTLS certificate and the server signing key under the fields; the long placeholders were cut off. The mask note in the connected view is aligned with the card. On iPad the content keeps a readable width and every orientation is supported.
+- **iOS app icon** - the icons are opaque squares. They had transparent corners, and App Store Connect rejects a build whose icon has an alpha channel. The packaging gate now checks this.
 
 ### Security
 
