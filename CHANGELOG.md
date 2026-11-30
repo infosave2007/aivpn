@@ -18,6 +18,7 @@
 - **Older servers** - a client connected to a 1.3.1 or older server reconnects when downlink data stops for two probe rounds while keepalives still arrive, instead of staying on a tunnel that carries no data.
 - **macOS upgrade** - the installer stops a helper that an older installer started outside launchd, re-enables a disabled service and no longer aborts on a slow service stop.
 - **Saved profiles** - Linux and Windows keep an unreadable profile or settings file as `<name>.unreadable-<time>` instead of overwriting it on the next save. Linux saves profiles in folders that do not accept `chmod`.
+- **Android network loss** - when Wi-Fi or mobile data drops, the app picks the replacement network among the remaining ones instead of sometimes keeping the network being lost as its current path.
 
 ### Security
 
