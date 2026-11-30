@@ -9,6 +9,9 @@ const STALL: Duration = Duration::from_secs(20);
 const MIN_BYTES: u64 = 4096;
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_PROBES: u8 = 3;
+// Кругов проверки подряд без ответа и без входящих данных, после которых
+// прежний сервер без подтвержденного echo считается потерявшим канал данных.
+const LEGACY_ROUNDS: u8 = 2;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
@@ -29,6 +32,7 @@ pub struct DataLiveness {
     started: Option<Instant>,
     last_probe: Option<Instant>,
     probes: u8,
+    unanswered_rounds: u8,
     sequence: u64,
     cookie: [u8; 8],
     addresses: Option<(Ipv4Addr, Ipv4Addr)>,
@@ -43,6 +47,7 @@ impl DataLiveness {
             started: None,
             last_probe: None,
             probes: 0,
+            unanswered_rounds: 0,
             sequence: 0,
             cookie,
             addresses: None,
@@ -52,6 +57,11 @@ impl DataLiveness {
     }
 
     pub fn received_data(&mut self, uploaded: u64) {
+        self.restart(uploaded);
+        self.unanswered_rounds = 0;
+    }
+
+    fn restart(&mut self, uploaded: u64) {
         self.uploaded = uploaded;
         self.started = None;
         self.last_probe = None;
@@ -93,8 +103,13 @@ impl DataLiveness {
             return Action::Reconnect;
         }
         // Прежние серверы могут фильтровать ICMP. Работающий control в таком случае
-        // дает основание дождаться новых данных и позднее повторить проверку.
-        self.received_data(uploaded);
+        // дает основание дождаться новых данных и позднее повторить проверку, но
+        // несколько кругов подряд без входящих данных означают потерю канала данных.
+        self.unanswered_rounds = self.unanswered_rounds.saturating_add(1);
+        if self.unanswered_rounds >= LEGACY_ROUNDS {
+            return Action::Reconnect;
+        }
+        self.restart(uploaded);
         Action::Wait
     }
 
@@ -277,23 +292,47 @@ mod tests {
     }
 
     #[test]
-    fn legacy_peer_can_filter_echo_and_idle_traffic_never_starts_probes() {
+    fn legacy_peer_without_echo_reconnects_only_after_two_silent_rounds() {
+        // Прежний сервер может фильтровать ICMP: один круг без ответа еще не
+        // обрыв. Если данные не приходят и во втором круге, канал данных потерян,
+        // даже когда keepalive продолжают поступать.
         let start = Instant::now();
         let mut legacy = DataLiveness::new(0, [7; 8]);
         let mut idle = DataLiveness::new(0, [7; 8]);
         let mut probes = 0;
+        let mut reconnected_at = None;
         for n in 1..=360 {
             let now = start + Duration::from_secs(n);
             assert_eq!(idle.poll(now, n * 3, Duration::ZERO), Action::Wait);
+            if reconnected_at.is_some() {
+                continue;
+            }
             match legacy.poll(now, n * 700, Duration::ZERO) {
                 Action::Wait => (),
                 Action::Probe => {
                     legacy.probe_sent(now);
                     probes += 1;
                 }
-                Action::Reconnect => panic!("нет подтверждения поддержки echo"),
+                Action::Reconnect => reconnected_at = Some(n),
             }
         }
-        assert!((1..36).contains(&probes));
+        assert_eq!(probes, 6);
+        assert!(reconnected_at.is_some_and(|n| (60..=90).contains(&n)));
+
+        // Входящие данные между кругами сбрасывают счет.
+        let mut answered = DataLiveness::new(0, [7; 8]);
+        for n in 1..=360 {
+            let now = start + Duration::from_secs(n);
+            match answered.poll(now, n * 700, Duration::ZERO) {
+                Action::Wait => (),
+                Action::Probe => {
+                    answered.probe_sent(now);
+                    if answered.probes == MAX_PROBES {
+                        answered.received_data(n * 700);
+                    }
+                }
+                Action::Reconnect => panic!("данные между кругами подтверждают канал"),
+            }
+        }
     }
 }
