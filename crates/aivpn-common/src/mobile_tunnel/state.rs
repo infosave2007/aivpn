@@ -39,7 +39,7 @@ pub const RX_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 // tick after either kind of gap see a value far beyond RX_CHECK_INTERVAL.
 // A session whose server-side state died during the gap would otherwise
 // linger dead for up to RX_SILENCE: keepalives resume unanswered, and the
-// data watchdog needs ≥TX_WITHOUT_RX_MIN_BYTES of uplink to condemn. After a
+// data watchdog needs ≥a minimum volume of uplink DATA to condemn. After a
 // gap this large, demand ANY decodable RX within the probe window instead.
 pub const WAKE_GAP_THRESHOLD: Duration = Duration::from_secs(15);
 /// Probe window bounds: max(2×keepalive interval, MIN) capped at MAX — at
@@ -47,37 +47,6 @@ pub const WAKE_GAP_THRESHOLD: Duration = Duration::from_secs(15);
 /// to be answered before the session is condemned.
 pub const WAKE_PROBE_WINDOW_MIN: Duration = Duration::from_secs(10);
 pub const WAKE_PROBE_WINDOW_MAX: Duration = Duration::from_secs(60);
-// Data-plane watchdogs (see `data_watchdog_verdict`): clocked on DATA actually
-// delivered to the TUN, never on "any decode" — keepalive-acks and in-grace
-// KeyRotate retransmits must not mask a dead data downlink. The fast tier's
-// former 64 KiB threshold was unreachable from post-stall probe traffic (TCP
-// acks/DNS retries are tiny, and the counter was zeroed on every control
-// decode), so a dead downlink slid past it to the 120 s absolute net.
-pub const TX_WITHOUT_RX_TIMEOUT: Duration = Duration::from_secs(20);
-// 4 KiB, not 512 B: legitimate upload-only flows with no downlink at all
-// (fire-and-forget UDP telemetry, one-way media, chatty mDNS/SSDP at
-// ~18+ B/s) could cross 512 B inside one 30 s stall window and be condemned
-// even though the tunnel was healthy. 4 KiB needs ~135+ B/s of sustained
-// unanswered uplink DATA — beyond any junk/telemetry pattern — while a dead
-// downlink under real use (TCP/QUIC upload whose ACKs stopped coming back)
-// accumulates 4 KiB within seconds.
-pub const TX_WITHOUT_RX_MIN_BYTES: u64 = 4096;
-// A stall window that never accumulates TX_WITHOUT_RX_MIN_BYTES of uplink
-// data is unanswerable background junk (ICMPv6 ND, mDNS, telemetry beacons to
-// dead hosts — observed live: ~48 B every ~7 s on an idle TUN), not a dead
-// downlink. The window is WASHED (byte base + stall anchor reset) so idle
-// trickle can never accumulate into a false-positive reconnect over hours,
-// while a dead downlink under real use (≥4 KiB of unanswered uplink data in
-// one 30 s window) still reconnects in ~25–35 s instead of the 120 s net.
-pub const DATA_STALL_WINDOW: Duration = Duration::from_secs(30);
-/// Consecutive watchdog ticks (RX_CHECK_INTERVAL apart) the stall verdict
-/// must hold before the session is condemned (see `data_stall_confirmed`).
-/// One extra tick gives a slow-but-alive downlink (delayed ACKs, bufferbloat
-/// spike) a last chance to stamp `last_data_rx` and clear the verdict,
-/// pushing the false-fire class further away from healthy upload-heavy
-/// flows. A genuinely dead downlink still fires on the second consecutive
-/// tick — seconds after the 20 s stall verdict, nowhere near the 120 s net.
-pub const DATA_STALL_STRIKES_TO_FIRE: u32 = 2;
 pub const CHANNEL_SIZE: usize = 8192;
 /// How long the receive loop keeps the PREVIOUS session keys accepting inbound
 /// packets after an inline rekey. Must cover the server's KeyRotate retransmit
@@ -114,56 +83,6 @@ pub const REKEY_TRANSITION_HARD_CAP: Duration = Duration::from_secs(40);
 /// stop signal (mirrors desktop client.rs REKEY_ACK_TIMEOUT).
 pub const REKEY_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Data-plane liveness verdict, driven ONLY by authenticated DATA actually
-/// delivered to the TUN — never by control traffic. Keepalive-acks and
-/// in-grace KeyRotate retransmits used to keep advancing the RX watchdog while
-/// ZERO data reached the TUN: after an unconverged inline rekey (client
-/// switched to new recv keys, server still sending downlink under old) the
-/// data downlink was permanently dead yet the tunnel stayed "connected" for
-/// minutes. `stalled_for` is how long uplink DATA has been flowing with no
-/// DATA coming back (None = no uplink data since the last downlink data, or
-/// data plane not yet proven — an idle tunnel must never trip). The caller
-/// washes the stall window at DATA_STALL_WINDOW if the byte threshold was
-/// never reached (junk trickle immunity). Identical across desktop client.rs
-/// / ios_tunnel.rs / android_tunnel.rs.
-pub fn data_watchdog_verdict(
-    stalled_for: Option<Duration>,
-    data_uploaded_since_data_rx: u64,
-) -> Option<&'static str> {
-    let stalled = stalled_for?;
-    if stalled > TX_WITHOUT_RX_TIMEOUT && data_uploaded_since_data_rx >= TX_WITHOUT_RX_MIN_BYTES {
-        return Some("TX without data RX");
-    }
-    None
-}
-
-/// Two-strike confirmation on top of `data_watchdog_verdict`: the stall
-/// verdict must persist for DATA_STALL_STRIKES_TO_FIRE consecutive watchdog
-/// ticks before the session is condemned. Any tick where the verdict clears
-/// (downlink DATA arrived and reset the stall, or the byte threshold was
-/// never met) resets the strike counter, so an upload-only-but-healthy flow
-/// that gets even one answering DATA packet never fires. Identical across
-/// desktop client.rs / ios_tunnel.rs / android_tunnel.rs.
-pub fn data_stall_confirmed(
-    strikes: &mut u32,
-    verdict: Option<&'static str>,
-) -> Option<&'static str> {
-    match verdict {
-        Some(reason) => {
-            *strikes += 1;
-            if *strikes >= DATA_STALL_STRIKES_TO_FIRE {
-                Some(reason)
-            } else {
-                None
-            }
-        }
-        None => {
-            *strikes = 0;
-            None
-        }
-    }
-}
-
 // ──────────── Session runtime (read by JNI exports in lib.rs) ────────────
 
 pub struct SessionRuntime {
@@ -171,6 +90,8 @@ pub struct SessionRuntime {
     pub stop_signal_fd: AtomicI32,
     /// Регистрация владеет fd; stop закрывает ее синхронно, задачи держат handle.
     pub(crate) tun: Arc<SessionTun>,
+    pub(crate) mgmt: crate::mgmt::MgmtClient,
+    pub(crate) control_tx: Mutex<Option<mpsc::Sender<ControlPayload>>>,
     pub upload_bytes: AtomicU64,
     pub download_bytes: AtomicU64,
     // Wall-clock epoch ms at which this session completed its handshake, 0
@@ -196,6 +117,8 @@ impl SessionRuntime {
             udp_control_fd: AtomicI32::new(-1),
             stop_signal_fd: AtomicI32::new(-1),
             tun: Arc::new(SessionTun::default()),
+            mgmt: crate::mgmt::MgmtClient::new(),
+            control_tx: Mutex::new(None),
             upload_bytes: AtomicU64::new(0),
             download_bytes: AtomicU64::new(0),
             connected_at_unix_ms: AtomicU64::new(0),
@@ -694,49 +617,30 @@ pub fn merge_mask_outcomes(prior: Vec<MaskOutcome>, current_mask_id: &str) -> Ve
         .collect()
 }
 
-/// Sender half of the control-payload channel to the active upload loop.
-/// JNI uses this to inject RecordingStart / RecordingStop without a reconnect.
-pub static ACTIVE_CONTROL_TX: Mutex<Option<mpsc::Sender<ControlPayload>>> = Mutex::new(None);
-
-/// In-tunnel management-API correlation state (P2.3-Android), shared between
-/// the session loop (feeds it inbound `Capabilities` / `MgmtResponse` control
-/// messages) and `lib.rs`'s `mgmtRequest`/`getRole` JNI exports (issue calls,
-/// read the cached role). `crate::mgmt::MgmtClient` is internally
-/// `Arc`-wrapped and cheaply `Clone`, but a process-global static is used here
-/// (mirroring `ACTIVE_CONTROL_TX` / `ACTIVE_QUALITY_SCORE` above) because JNI
-/// calls arrive on arbitrary Java threads with no handle into the tunnel
-/// task's local variables. `Mutex` only guards construction; reads/writes
-/// after `get_or_init` go through `MgmtClient`'s own interior `Arc<Mutex<_>>`
-/// / atomics, so this is never held across an `.await`.
-pub static ACTIVE_MGMT: std::sync::OnceLock<crate::mgmt::MgmtClient> = std::sync::OnceLock::new();
-
-/// Returns the process-global `MgmtClient`, creating it on first use.
-pub fn active_mgmt() -> &'static crate::mgmt::MgmtClient {
-    ACTIVE_MGMT.get_or_init(crate::mgmt::MgmtClient::new)
-}
-
-/// Clone of the active session's outbound control-channel sender, for JNI
-/// callers (`mgmtRequest`) that need to pass it directly into
-/// `MgmtClient::mgmt_call` rather than routing through the fire-and-forget
-/// `send_control_payload`. Returns `None` when no tunnel session is active
-/// (mirrors `send_control_payload`'s no-session handling).
-pub fn active_control_tx() -> Option<mpsc::Sender<ControlPayload>> {
-    ACTIVE_CONTROL_TX
+/// Канал и ответы принадлежат одной сессии, даже если одновременно меняется профиль.
+pub fn active_management() -> Option<(crate::mgmt::MgmtClient, mpsc::Sender<ControlPayload>)> {
+    let active = ACTIVE_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let session = active
+        .as_ref()
+        .filter(|s| !s.stop_requested.load(Ordering::SeqCst))?;
+    let tx = session
+        .control_tx
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
+        .clone()?;
+    Some((session.mgmt.clone(), tx))
 }
 
-/// Queue a control payload to the active upload loop.
-/// Returns true if the payload was accepted, false if there is no active session
-/// or the channel is full.
+pub fn active_role() -> u8 {
+    let active = ACTIVE_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    active
+        .as_ref()
+        .filter(|s| !s.stop_requested.load(Ordering::SeqCst))
+        .map_or(0, |session| session.mgmt.cached_role())
+}
+
 pub fn send_control_payload(payload: ControlPayload) -> bool {
-    let guard = ACTIVE_CONTROL_TX.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(tx) = guard.as_ref() {
-        tx.try_send(payload).is_ok()
-    } else {
-        false
-    }
+    active_management().is_some_and(|(_, tx)| tx.try_send(payload).is_ok())
 }
 
 pub struct ActiveSessionGuard {
@@ -746,6 +650,12 @@ pub struct ActiveSessionGuard {
 impl Drop for ActiveSessionGuard {
     fn drop(&mut self) {
         self.session.tun.close();
+        self.session
+            .control_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.session.mgmt.close();
         let udp_fd = self.session.udp_control_fd.swap(-1, Ordering::SeqCst);
         if udp_fd >= 0 {
             unsafe { libc::close(udp_fd) };
@@ -821,6 +731,7 @@ pub fn stop_active_tunnel() {
 
     if let Some(session) = session {
         session.tun.request_stop(&session.stop_requested);
+        session.mgmt.close();
     }
 
     if stop_fd >= 0 {
@@ -913,6 +824,80 @@ pub fn get_active_mask_assessment() -> Option<crate::mask_assessment::MaskAssess
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mobile_management_ends_with_its_session() {
+        const CHILD: &str = "AIVPN_MANAGEMENT_LIFETIME_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mobile_tunnel::state::tests::mobile_management_ends_with_its_session",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let session = Arc::new(SessionRuntime::new());
+        let guard = activate_session(session.clone()).unwrap();
+        let (tx, mut rx) = mpsc::channel(2);
+        *session.control_tx.lock().unwrap() = Some(tx);
+        session.mgmt.on_capabilities(2);
+        assert_eq!(active_role(), 2);
+        let (mgmt, tx) = active_management().unwrap();
+        let stale_handles = (mgmt.clone(), tx.clone());
+        let pending = tokio::spawn(async move {
+            mgmt.mgmt_call(&tx, 0, "/api/v1/clients", vec![], Duration::from_secs(10))
+                .await
+        });
+        rx.recv().await.unwrap();
+        stop_active_tunnel();
+        assert_eq!(active_role(), 0);
+        assert!(active_management().is_none());
+        let stale_call = stale_handles.0.mgmt_call(
+            &stale_handles.1,
+            1,
+            "/api/v1/clients",
+            vec![],
+            Duration::from_secs(1),
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(300), stale_call)
+            .await
+            .unwrap()
+            .is_err());
+        assert!(rx.try_recv().is_err());
+        let next = Arc::new(SessionRuntime::new());
+        let next_guard = activate_session(next.clone()).unwrap();
+        next.mgmt.on_capabilities(1);
+        session.mgmt.on_capabilities(2);
+        drop(guard);
+        assert_eq!(active_role(), 1);
+        let (tx, mut next_rx) = mpsc::channel(2);
+        *next.control_tx.lock().unwrap() = Some(tx);
+        let (mgmt, tx) = active_management().unwrap();
+        let next_pending = tokio::spawn(async move {
+            mgmt.mgmt_call(&tx, 0, "/api/v1/clients", vec![], Duration::from_secs(10))
+                .await
+        });
+        next_rx.recv().await.unwrap();
+        drop(next_guard);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), next_pending)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(active_role(), 0);
+        assert!(tokio::time::timeout(Duration::from_millis(300), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+    }
 
     #[test]
     fn stop_wakes_owner_without_closing_udp_readiness() {
@@ -1122,88 +1107,6 @@ mod tests {
         *LAST_GOOD_MASK.lock().unwrap() = previous_mask;
         DATA_STALL_STREAK.store(previous_streak, Ordering::Relaxed);
         DATA_EXPLORATION_ROUND.store(previous_round, Ordering::Relaxed);
-    }
-
-    /// The data watchdog must trip on a dead DATA downlink (uplink data
-    /// flowing, nothing written to the TUN) and must NEVER trip on an idle
-    /// tunnel whose liveness is control-only (keepalive-acks, rekey
-    /// retransmits). Identical semantics on desktop/iOS/Android.
-    #[test]
-    fn data_watchdog_verdict_data_based_liveness() {
-        // Genuinely idle: no uplink data since the last downlink data.
-        assert_eq!(data_watchdog_verdict(None, 0), None);
-        // Control-only liveness with zero uplink data: never trips,
-        // regardless of how long ago the last downlink data was.
-        assert_eq!(
-            data_watchdog_verdict(Some(Duration::from_secs(3600)), 0),
-            None
-        );
-        // Active sender, dead downlink: >20 s with ≥4 KiB unanswered.
-        assert_eq!(
-            data_watchdog_verdict(Some(Duration::from_secs(21)), 8192),
-            Some("TX without data RX")
-        );
-        // Not yet: heavy uplink but under the stall timeout.
-        assert_eq!(
-            data_watchdog_verdict(Some(Duration::from_secs(19)), 1 << 20),
-            None
-        );
-        // Junk trickle (ICMPv6 ND / mDNS / beacons): never enough bytes,
-        // never trips — the caller washes the window at DATA_STALL_WINDOW.
-        assert_eq!(
-            data_watchdog_verdict(Some(Duration::from_secs(29)), 200),
-            None
-        );
-        // Upload-only false-positive class: fire-and-forget UDP telemetry /
-        // one-way media / chatty mDNS at ~18 B/s could cross the old 512 B
-        // threshold inside one 30 s window while perfectly healthy. Under
-        // 4 KiB it must never trip.
-        assert_eq!(
-            data_watchdog_verdict(Some(Duration::from_secs(29)), 540),
-            None
-        );
-        assert_eq!(
-            data_watchdog_verdict(Some(Duration::from_secs(3600)), 4095),
-            None
-        );
-        // Real unanswered uplink volume past the timeout: trips.
-        assert_eq!(
-            data_watchdog_verdict(Some(Duration::from_secs(25)), 4096),
-            Some("TX without data RX")
-        );
-    }
-
-    #[test]
-    fn data_watchdog_two_strike_confirmation() {
-        // The stall verdict must persist for two consecutive watchdog ticks
-        // before firing; any clean tick resets the strikes. Identical
-        // semantics on desktop/iOS/Android.
-        let fire = Some("TX without data RX");
-
-        // Genuinely dead downlink: verdict holds tick after tick — fires on
-        // the second consecutive strike, NOT deferred to the 120 s absolute
-        // net.
-        let mut strikes = 0u32;
-        assert_eq!(data_stall_confirmed(&mut strikes, fire), None);
-        assert_eq!(data_stall_confirmed(&mut strikes, fire), fire);
-
-        // Transient one-tick stall: downlink DATA lands before the next tick
-        // (stall reset → verdict clears) — never fires, strikes reset.
-        let mut strikes = 0u32;
-        assert_eq!(data_stall_confirmed(&mut strikes, fire), None);
-        assert_eq!(data_stall_confirmed(&mut strikes, None), None);
-        assert_eq!(strikes, 0);
-        // …and a later fresh stall needs two full strikes again.
-        assert_eq!(data_stall_confirmed(&mut strikes, fire), None);
-        assert_eq!(data_stall_confirmed(&mut strikes, fire), fire);
-
-        // Upload-only flow below the byte threshold: verdict is never Some,
-        // so no amount of ticks fires.
-        let mut strikes = 0u32;
-        for _ in 0..100 {
-            assert_eq!(data_stall_confirmed(&mut strikes, None), None);
-        }
-        assert_eq!(strikes, 0);
     }
 }
 

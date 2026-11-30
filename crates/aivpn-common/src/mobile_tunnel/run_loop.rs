@@ -329,9 +329,6 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
     *ACTIVE_REGIONAL_HINTS_JSON
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
-    // P2.3: clear in-flight mgmt-API correlation state and the
-    // cached role from any prior session before this attempt's handshake.
-    active_mgmt().reset();
 
     // §M2 per-server descriptor isolation: if the user switched to a DIFFERENT
     // server/profile since the last session, clear the process-global descriptor
@@ -941,28 +938,17 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
     // ── 6. Main forwarding loop ──
     let mut udp_buf = vec![0u8; crate::protocol::UDP_RECV_BUF_SIZE];
     let mut last_rx = Instant::now();
-    // DATA-plane liveness (see `data_watchdog_verdict`): stamped ONLY when an
-    // authenticated DATA payload is written to the TUN. `data_stall_started`
-    // anchors the stall clock at the FIRST uplink data observed after the last
-    // downlink data, so a long-idle tunnel isn't condemned the moment an app
-    // sends a single packet.
-    let mut last_data_rx = Instant::now();
-    let mut upload_at_last_data_rx = session.upload_bytes.load(Ordering::Relaxed);
-    let mut data_stall_started: Option<Instant> = None;
-    let mut data_stall_strikes: u32 = 0;
-    // The data watchdog arms only once THIS session has delivered at least one
-    // downlink DATA packet. An idle TUN still emits unanswerable junk (ICMPv6
-    // ND, IGMP, telemetry beacons to dead hosts) that counts as uplink data
-    // with no possible response — without this gate, a perfectly healthy idle
-    // tunnel reconnected every DATA_RX_SILENCE seconds (observed live on the
-    // netns stand). A never-proven data plane stays covered by the handshake
-    // first-contact and RX_SILENCE nets, exactly as before this watchdog.
+    let mut data_liveness = crate::data_liveness::DataLiveness::new(
+        session.upload_bytes.load(Ordering::Relaxed),
+        rand::random(),
+    );
     let mut data_plane_proven = false;
 
     // Split upload into a dedicated pipeline:
     // TUN reader task -> channel -> UDP sender/encrypt task.
     let (tun_tx, mut tun_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_SIZE);
-    let _diagnostic_sender = active_mgmt().install_diagnostic_sender(tun_tx.clone());
+    let probe_tx = tun_tx.clone();
+    let _diagnostic_sender = session.mgmt.install_diagnostic_sender(tun_tx.clone());
     let (err_tx, mut err_rx) = mpsc::channel::<String>(16);
     let tun_err_tx = err_tx.clone();
     let sender_err_tx = err_tx.clone();
@@ -1032,28 +1018,7 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
     // server drop them as replays. Matches the desktop client, which routes
     // QualityReport through its control channel (client.rs `send_control`).
     let ctrl_tx_recv_loop = ctrl_tx.clone();
-    {
-        let mut guard = ACTIVE_CONTROL_TX.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(ctrl_tx);
-    }
-    // RAII guard: clears ACTIVE_CONTROL_TX when the session returns (any
-    // path), but ONLY if the slot still holds THIS session's sender. A
-    // slow-unwinding previous session (stop flush, OEM freezer) may drop its
-    // guard only after its successor already installed a new sender — an
-    // unconditional clear would wipe that sender and permanently sever the
-    // new session's platform-control channel. Compare-and-clear via
-    // `same_channel`, the same pattern as `ActiveSessionGuard::drop`'s
-    // Arc::ptr_eq check in state.rs.
-    struct CtrlTxGuard(mpsc::Sender<ControlPayload>);
-    impl Drop for CtrlTxGuard {
-        fn drop(&mut self) {
-            let mut g = ACTIVE_CONTROL_TX.lock().unwrap_or_else(|e| e.into_inner());
-            if g.as_ref().is_some_and(|cur| cur.same_channel(&self.0)) {
-                *g = None;
-            }
-        }
-    }
-    let _ctrl_tx_guard = CtrlTxGuard(ctrl_tx_recv_loop.clone());
+    *session.control_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctrl_tx);
 
     // The data plane MUST use the very mask the handshake was accepted with: the
     // server pins the session to that mask and reads the ciphertext at its
@@ -1436,7 +1401,11 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                         // tasks before propagating, or a TUN write failure
                         // (EIO/ENOBUFS from a torn-down VpnService /
                         // NEPacketTunnelProvider) leaks them across reconnects.
-                        if !active_mgmt().on_diagnostic_packet(&decoded.payload) {
+                        if data_liveness.receive_reply(&decoded.payload, session.upload_bytes.load(Ordering::Relaxed))
+                            != crate::data_liveness::Reply::Application {
+                            continue;
+                        }
+                        if !session.mgmt.on_diagnostic_packet(&decoded.payload) {
                             if let Err(e) = tun_async_write(&tun, &decoded.payload).await {
                                 stop_data_plane(&tun, &mut tun_reader_task, &mut upload_sender_task).await;
                                 if session.stop_requested.load(Ordering::SeqCst) {
@@ -1448,11 +1417,7 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                         session
                             .download_bytes
                             .fetch_add(decoded.payload.len() as u64, Ordering::Relaxed);
-                        last_data_rx = Instant::now();
-                        upload_at_last_data_rx =
-                            session.upload_bytes.load(Ordering::Relaxed);
-                        data_stall_started = None;
-                        data_stall_strikes = 0;
+                        data_liveness.received_data(session.upload_bytes.load(Ordering::Relaxed));
                         if !data_plane_proven {
                             data_plane_proven = true;
                             // FIX (Jul 15): this mask just carried real DATA — record it
@@ -2183,6 +2148,7 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                                     });
                                 }
                                 ControlPayload::Capabilities { role, features } => {
+                                    data_liveness.peer_supports_echo = features & crate::data_liveness::FEATURE != 0;
                                     // P2.3: server-assigned role, sent once per
                                     // session after ratchet. `features` is reserved
                                     // (always 0 today) — mirrors desktop client.rs and
@@ -2199,7 +2165,7 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                                                 | if level.fec_n() > 0 { crate::protocol::CLIENT_FEC_ACTIVE } else { 0 },
                                         });
                                     }
-                                    active_mgmt().on_capabilities(role);
+                                    session.mgmt.on_capabilities(role);
                                 }
                                 ControlPayload::MgmtResponse {
                                     req_id,
@@ -2210,7 +2176,7 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                                         "aivpn: MgmtResponse req_id={} status={} body_len={}",
                                         req_id, status, body.len()
                                     );
-                                    active_mgmt().on_mgmt_response(req_id, status, body);
+                                    session.mgmt.on_mgmt_response(req_id, status, body);
                                 }
                                 ControlPayload::TimeSync { .. }
                                 | ControlPayload::PoolSync { .. }
@@ -2337,58 +2303,26 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                         )));
                     }
                 }
-                // Data-plane watchdog: clocked on DATA delivered to the TUN,
-                // not on any decode — a downlink where only keepalive-acks /
-                // KeyRotate retransmits still authenticate is DEAD for the
-                // user and must reconnect in tens of seconds, not after the
-                // 120 s absolute net (see `data_watchdog_verdict`).
-                let uploaded_total = session.upload_bytes.load(Ordering::Relaxed);
-                let data_up_since = uploaded_total.saturating_sub(upload_at_last_data_rx);
-                if data_up_since > 0 && data_stall_started.is_none() {
-                    data_stall_started = Some(Instant::now());
+                if data_plane_proven || data_liveness.peer_supports_echo {
+                    use crate::data_liveness::Action;
+                    match data_liveness.poll(tick_now, session.upload_bytes.load(Ordering::Relaxed), last_rx.elapsed()) {
+                        Action::Probe => {
+                            let config = ASSIGNED_NETWORK_CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(config) = config.as_ref() {
+                                let probe = data_liveness.request(config.client_ip, config.server_vpn_ip);
+                                if probe_tx.try_send(probe).is_ok() {
+                                    data_liveness.probe_sent(tick_now);
+                                }
+                            }
+                        }
+                        Action::Reconnect => {
+                            stop_data_plane(&tun, &mut tun_reader_task, &mut upload_sender_task).await;
+                            note_data_stall_and_maybe_explore(session_established);
+                            return Err(Error::Session("DATA liveness probes timed out".into()));
+                        }
+                        Action::Wait => {}
+                    }
                 }
-                let stalled_for = if data_plane_proven {
-                    data_stall_started.map(|t| t.elapsed())
-                } else {
-                    // Data plane never proven this session — unanswerable TUN
-                    // junk must not condemn a healthy idle tunnel.
-                    None
-                };
-                let verdict = data_watchdog_verdict(stalled_for, data_up_since);
-                let stall_pending = verdict.is_some();
-                if let Some(reason) = data_stall_confirmed(&mut data_stall_strikes, verdict) {
-                    condemn_descriptor_mask_after_watchdog(
-                        &handshake_mask.mask_id,
-                        reason,
-                        data_plane_proven,
-                    );
-                    stop_data_plane(&tun, &mut tun_reader_task, &mut upload_sender_task).await;
-                    // Liveness: a sticky mask that keeps stalling quickly gets
-                    // abandoned so AUTO can explore a different one.
-                    note_data_stall_and_maybe_explore(session_established);
-                    return Err(Error::Session(format!(
-                        "{}: {} bytes of uplink data unanswered for {:?} \
-                         (no downlink data for {:?}) — reconnecting",
-                        reason,
-                        data_up_since,
-                        stalled_for.unwrap_or_default(),
-                        last_data_rx.elapsed(),
-                    )));
-                }
-                // Window wash: the stall never reached the byte threshold —
-                // background junk, not a dead downlink. Forget it so trickle
-                // can never accumulate into a false positive (see
-                // DATA_STALL_WINDOW). Never wash while a strike is pending
-                // confirmation, or the reset would erase the very stall the
-                // next tick must re-observe.
-                if !stall_pending
-                    && data_stall_started.is_some_and(|t| t.elapsed() >= DATA_STALL_WINDOW)
-                {
-                    data_stall_started = None;
-                    upload_at_last_data_rx = uploaded_total;
-                }
-
-                // Absolute net: nothing decodable AT ALL (control included).
                 let silence = last_rx.elapsed();
                 if silence > RX_SILENCE {
                     condemn_descriptor_mask_after_watchdog(

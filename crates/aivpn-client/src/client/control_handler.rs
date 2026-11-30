@@ -922,7 +922,10 @@ impl super::AivpnClient {
                             gate.set_tunnel(self.tunnel.name());
                         }
                     }
-                    println!("AIVPN-STATUS connected {}", self.config.tun_config.tun_addr);
+                    crate::report_status(format_args!(
+                        "connected {}",
+                        self.config.tun_config.tun_addr
+                    ));
                 }
             }
             ControlPayload::Keepalive { .. } => {
@@ -1103,7 +1106,7 @@ impl super::AivpnClient {
                     "Handshake rejected by server: {} (reason={})",
                     message, reason
                 );
-                println!("AIVPN-STATUS rejected {}", handshake_reject_token(reason));
+                crate::report_status(format_args!("rejected {}", handshake_reject_token(reason)));
                 self.terminal_rejected = true;
                 self.reject_reason = reason;
                 self.disconnect().await;
@@ -1144,6 +1147,8 @@ impl super::AivpnClient {
                 }
             }
             ControlPayload::Capabilities { role, features } => {
+                self.data_liveness.peer_supports_echo =
+                    features & aivpn_common::data_liveness::FEATURE != 0;
                 // P2.1: server-assigned role, sent once per session after
                 // ratchet. `features` is reserved (always 0 today).
                 info!(

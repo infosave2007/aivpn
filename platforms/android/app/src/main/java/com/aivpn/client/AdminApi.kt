@@ -206,21 +206,7 @@ object AdminApi {
         return request(METHOD_POST, "/api/v1/config/confirm", json.toString().toByteArray(Charsets.UTF_8))
     }
 
-    /**
-     * `GET /api/v1/masks` — lists mask profiles on disk as
-     * `[{"id","file","size_bytes","modified","generated"},...]`
-     * (`management_api.rs`'s `MaskInfo`).
-     *
-     * CAVEAT verified against `mgmt_service.rs::classify_route`: this route
-     * is NOT in the tunnel's curated allowlist (only `management_api.rs`'s
-     * REST/Unix-socket surface exposes it) — over [AivpnJni.mgmtRequest] this
-     * call currently always 404s. Kept here as a correct, forward-compatible
-     * wrapper of the documented contract (a future server-side allowlist
-     * addition needs no Android change to start working); until then,
-     * [ServerSettingsActivity] falls back to the mask list the server
-     * already pushes to every session — [AivpnJni.getMaskCatalogJson] — the
-     * same source [MainActivity]'s mask picker uses.
-     */
+    /** Каталог масок сервера для Viewer и Admin. Для старых серверов интерфейс использует каталог сессии. */
     suspend fun listMasks(): MgmtResult = request(METHOD_GET, "/api/v1/masks")
 
     private fun encode(id: String): String =

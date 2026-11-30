@@ -61,6 +61,19 @@ public static class AivpnArgumentProbe {
     Set-ReadableImage $shadow
     $readers=@((Get-Acl $shadow).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])|Where-Object{$_.IdentityReference.Value -eq 'S-1-5-11' -and $_.AccessControlType -eq 'Allow'})
     if($readers.Count -ne 1 -or ([uint32]$readers[0].FileSystemRights -band 0x500D0156) -ne 0 -or ($readers[0].FileSystemRights -band [Security.AccessControl.FileSystemRights]::ReadAndExecute) -ne [Security.AccessControl.FileSystemRights]::ReadAndExecute){throw 'Неверные права запуска образа'}
+    $acl=Get-Acl $shadow
+    foreach($sid in @('S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464','S-1-5-32-545')){
+        $rule=New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($sid)),'Write','Allow')
+        $acl.AddAccessRule($rule)
+        Set-Acl $shadow $acl
+        if($sid -eq 'S-1-5-32-545'){
+            $refused=$false
+            try{Check-Protected $shadow}catch{$refused=$true}
+            if(-not $refused){throw 'Разрешена запись обычным пользователям'}
+        }else{Check-Protected $shadow}
+        $acl.RemoveAccessRuleSpecific($rule)
+        Set-Acl $shadow $acl
+    }
     $alias = Join-Path $scratch 'second.dll'
     New-Item -ItemType HardLink -Path $alias -Target $shadow | Out-Null
     $refused = $false

@@ -3,8 +3,12 @@
 set -euo pipefail
 
 MODNAME="aivpn"
-VERSION="${1:-$(cat "$(dirname "$0")/../VERSION" 2>/dev/null || echo "0.1.0")}"
 SRC_DIR="$(realpath "$(dirname "$0")/..")"
+VERSION="${1:-$(cat "$SRC_DIR/VERSION")}"
+if [[ ! $VERSION =~ ^[a-zA-Z0-9][a-zA-Z0-9._+~-]*$ ]]; then
+    echo "ERROR: invalid module version." >&2
+    exit 1
+fi
 DEST="/usr/src/${MODNAME}-${VERSION}"
 
 if ! command -v dkms &>/dev/null; then

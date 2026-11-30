@@ -324,14 +324,14 @@ sudo ./aivpn-client -k "aivpn://..." --full-tunnel
 
 ### Клиент — macOS
 
-Скачать `aivpn-macos.dmg` из [Releases](https://github.com/infosave2007/aivpn/releases), перетащить **Aivpn.app** в Applications, запустить — появится в строке меню. Вставить ключ подключения и нажать **Connect**.
+Откройте `aivpn-macos.dmg` из раздела [Releases](https://github.com/infosave2007/aivpn/releases) и запустите **AIVPN Installer.pkg**. Установщик добавляет приложение, клиент и привилегированную службу. Запустите AIVPN из папки «Программы», вставьте ключ подключения и нажмите **Connect**.
 
 CLI:
 ```bash
 sudo ./aivpn-client -k "aivpn://..."
 ```
 
-> Приложение запрашивает пароль через `sudo` для создания интерфейса `utun`.
+> Для установки нужны права администратора. При подключении VPN-интерфейс создает установленная служба.
 
 ### Клиент — Windows
 

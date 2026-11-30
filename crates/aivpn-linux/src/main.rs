@@ -2,6 +2,7 @@ mod admin;
 mod app;
 mod install_wizard;
 mod key_storage;
+mod private_json;
 mod settings;
 mod subscription;
 mod tray;

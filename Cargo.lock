@@ -339,6 +339,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "tempfile",
  "tray-icon",
  "winapi",
  "winreg",

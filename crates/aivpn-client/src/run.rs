@@ -1475,19 +1475,8 @@ pub async fn run_with_context(
         None
     };
 
-    // 3b: native OS network-change listener, spawned ONCE for the whole
-    // process lifetime (see net_change.rs) — best-effort, `None` when
-    // unsupported/unavailable, in which case the client falls back to the
-    // existing poll-based watchdogs unchanged. The same `Arc<Notify>` handle
-    // is threaded into every reconnect iteration's `ClientConfig` below so a
-    // single OS registration serves every `AivpnClient::run()` call.
-    // An alternative transport can generate its own link/address churn (a
-    // WebRTC-style engine opens sockets and runs ICE) that the OS network-change
-    // listener cannot distinguish from a real network change, tearing the
-    // session down mid-session. When such a transport is configured, or when the
-    // operator sets AIVPN_DISABLE_NETCHANGE, skip the native listener and rely
-    // on the poll-based watchdogs, which key off actual RX silence rather than
-    // interface events.
+    // Слушатель живет между попытками подключения. Для внешнего транспорта
+    // сохраняем периодическую проверку без подписки на события интерфейсов.
     let disable_netchange = std::env::var("AIVPN_DISABLE_NETCHANGE").is_ok()
         || std::env::var("AIVPN_TRANSPORT")
             .map(|s| !s.trim().is_empty())
@@ -1629,7 +1618,7 @@ pub async fn run_with_context(
                         "No valid bootstrap descriptors available and fallback disabled. \
                          Ensure multi-channel bootstrap is configured or descriptors are cached."
                     );
-                    println!("AIVPN-STATUS reconnecting");
+                    crate::report_status(format_args!("reconnecting"));
                     tokio::time::sleep(backoff).await;
                     backoff = std::cmp::min(backoff * 2, max_backoff);
                     continue;
@@ -1643,7 +1632,7 @@ pub async fn run_with_context(
                     Some(mask) => mask,
                     None => {
                         error!("No valid bootstrap descriptors available");
-                        println!("AIVPN-STATUS reconnecting");
+                        crate::report_status(format_args!("reconnecting"));
                         tokio::time::sleep(backoff).await;
                         backoff = std::cmp::min(backoff * 2, max_backoff);
                         continue;
@@ -1694,7 +1683,7 @@ pub async fn run_with_context(
             // 3c: machine-readable status line (mirrors "AIVPN-STATUS
             // connected <ip>") so the CLI and stdout-reading GUIs (Linux)
             // can show a "using built-in mask (fallback)" indicator.
-            println!("AIVPN-STATUS bootstrap-fallback");
+            crate::report_status(format_args!("bootstrap-fallback"));
             is_bootstrap_fallback = true;
             aivpn_common::mask::preset_masks::fallback_for_attempt(
                 preshared_key.as_ref(),
@@ -2052,7 +2041,7 @@ pub async fn run_with_context(
             break;
         }
 
-        println!("AIVPN-STATUS reconnecting");
+        crate::report_status(format_args!("reconnecting"));
         wait_reconnect_backoff(backoff, &shutdown).await;
         backoff = std::cmp::min(backoff * 2, max_backoff);
     }
@@ -2061,7 +2050,7 @@ pub async fn run_with_context(
             ks.deactivate();
         }
     }
-    println!("AIVPN-STATUS disconnected");
+    crate::report_status(format_args!("disconnected"));
 }
 
 /// Parse an `aivpn://` connection key and return the decoded JSON value.

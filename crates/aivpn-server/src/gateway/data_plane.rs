@@ -384,11 +384,19 @@ impl super::Gateway {
                             continue;
                         }
                     }
-                    if planned.as_ref().is_some_and(|plan| {
-                        plan.session_id != session.session_id
-                            || !plan.matches_profile(session.mask.as_ref().unwrap_or(&mask))
-                    }) {
-                        continue;
+                    if let Some(plan) = &planned {
+                        if plan.session_id != session.session_id {
+                            continue;
+                        }
+                        let active = session.mask.as_ref().unwrap_or(&mask);
+                        if !plan.matches_profile(active) {
+                            pacer.refresh_profile(
+                                session.session_id,
+                                active,
+                                downlink_shaping,
+                                tokio::time::Instant::now(),
+                            );
+                        }
                     }
                     if session
                         .mask
@@ -457,12 +465,6 @@ impl super::Gateway {
                     let mut sess = session.lock();
                     sess.commit_pending_mask();
                     let active = sess.mask.as_ref().unwrap_or(&mask);
-                    if planned
-                        .as_ref()
-                        .is_some_and(|plan| !plan.matches_profile(active))
-                    {
-                        continue;
-                    }
                     (n > aivpn_common::mimicry::data_payload_limit(active, SAFE_DOWNLINK_BUDGET))
                         .then(|| packet_mdh_bytes_for_mask(active))
                 };
@@ -525,11 +527,6 @@ impl super::Gateway {
                     let mut sess = session.lock();
                     // Commit deferred mask switch if grace period has elapsed
                     sess.commit_pending_mask();
-                    if planned.as_ref().is_some_and(|plan| {
-                        !plan.matches_profile(sess.mask.as_ref().unwrap_or(&mask))
-                    }) {
-                        continue;
-                    }
                     let session_id = sess.session_id;
                     let client_addr = sess.client_addr;
                     let seq_num = sess.next_seq() as u16;
@@ -720,7 +717,7 @@ impl super::Gateway {
     }
 
     /// Формирует полный IPv4-пакет: TUN не пересчитывает контрольные суммы.
-    fn build_icmp_echo_reply(request: &[u8], server_ip: &Ipv4Addr) -> Option<Vec<u8>> {
+    pub(super) fn build_icmp_echo_reply(request: &[u8], server_ip: &Ipv4Addr) -> Option<Vec<u8>> {
         let parsed = aivpn_common::ip_packet::IpPacket::parse(request)?;
         if request[0] >> 4 != 4 || request[9] != 1 {
             return None;

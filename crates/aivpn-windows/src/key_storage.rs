@@ -212,11 +212,13 @@ impl ConnectionKey {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Default)]
 pub struct KeyStorage {
     pub keys: Vec<ConnectionKey>,
     #[serde(default)]
     pub selected: Option<usize>,
+    #[serde(skip)]
+    pub(crate) unavailable: Vec<ConnectionKey>,
 }
 
 impl KeyStorage {
@@ -250,10 +252,9 @@ impl KeyStorage {
                             }
                         }
                     }
-                    // Remove corrupt keys in reverse order to preserve indices.
+                    // Не показываем недоступные профили, но сохраняем исходные записи.
                     if !bad_keys.is_empty() {
-                        storage.discard_unreadable_keys(bad_keys);
-                        needs_save = true;
+                        storage.keep_unreadable_keys(bad_keys);
                     }
                     // Validate selected index
                     if let Some(idx) = storage.selected {
@@ -268,21 +269,35 @@ impl KeyStorage {
                 }
             }
         }
-        Self {
-            keys: Vec::new(),
-            selected: None,
-        }
+        Self::default()
     }
 
-    fn discard_unreadable_keys(&mut self, indices: Vec<usize>) {
+    fn keep_unreadable_keys(&mut self, indices: Vec<usize>) {
+        let previous = self.unavailable.len();
         for index in indices.into_iter().rev() {
-            self.keys.remove(index);
+            self.unavailable.push(self.keys.remove(index));
             self.selected = match self.selected {
                 Some(selected) if selected == index => None,
                 Some(selected) if selected > index => Some(selected - 1),
                 selected => selected,
             };
         }
+        self.unavailable[previous..].reverse();
+    }
+
+    fn for_disk(&self) -> Result<Self, String> {
+        let mut keys = Vec::with_capacity(self.keys.len() + self.unavailable.len());
+        for key in &self.keys {
+            let mut entry = key.clone();
+            entry.key = protect_key(&key.key)?;
+            keys.push(entry);
+        }
+        keys.extend(self.unavailable.iter().cloned());
+        Ok(Self {
+            keys,
+            selected: self.selected,
+            ..Self::default()
+        })
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -291,16 +306,7 @@ impl KeyStorage {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Cannot create directory {:?}: {}", parent, e))?;
         }
-        let mut encrypted_keys = Vec::with_capacity(self.keys.len());
-        for k in &self.keys {
-            let mut k2 = k.clone();
-            k2.key = protect_key(&k.key)?;
-            encrypted_keys.push(k2);
-        }
-        let on_disk = KeyStorage {
-            keys: encrypted_keys,
-            selected: self.selected,
-        };
+        let on_disk = self.for_disk()?;
         let json = serde_json::to_string_pretty(&on_disk)
             .map_err(|e| format!("Serialization error: {}", e))?;
         // Atomic write: tmp file + rename to avoid corrupt keys.json on crash
@@ -439,7 +445,7 @@ impl KeyStorage {
     }
 
     fn storage_path() -> PathBuf {
-        dirs::data_local_dir()
+        crate::local_data_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("AIVPN")
             .join("keys.json")
@@ -457,10 +463,16 @@ mod bootstrap_token_tests {
         let mut storage = KeyStorage {
             keys: vec![key("broken"), key("selected"), key("other")],
             selected: Some(1),
+            ..KeyStorage::default()
         };
-        storage.discard_unreadable_keys(vec![0]);
+        storage.keys[0].key = "opaque DPAPI record".into();
+        let original = storage.keys[0].key.clone();
+        storage.keep_unreadable_keys(vec![0]);
+        let disk = storage.for_disk().unwrap();
+        assert_eq!(disk.keys.len(), 3);
+        assert_eq!(disk.keys.last().unwrap().key, original);
         assert_eq!(storage.selected_key().unwrap().name, "selected");
-        storage.discard_unreadable_keys(vec![0]);
+        storage.keep_unreadable_keys(vec![0]);
         assert!(storage.selected_key().is_none());
     }
 

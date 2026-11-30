@@ -18,28 +18,66 @@ use std::time::{Duration, Instant};
 #[cfg(any(not(windows), test))]
 const FIREWALL_CLEAR_TIMEOUT: Duration = Duration::from_secs(15);
 
+// Системные утилиты Windows могут писать в тот же канал в локальной кодировке.
+fn read_client_statuses(mut input: impl std::io::BufRead, mut receive: impl FnMut(&str) -> bool) {
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        match input.read_until(b'\n', &mut bytes) {
+            Ok(0) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+            Ok(_) => {}
+        }
+        if bytes.starts_with(b"AIVPN-STATUS ") {
+            if let Ok(line) = std::str::from_utf8(&bytes) {
+                if !receive(line.trim_end_matches(['\r', '\n'])) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod connection_status_tests {
     use super::*;
 
+    #[test]
+    fn localized_tool_output_does_not_close_the_status_pipe() {
+        let stream = b"AIVPN-STATUS connected 10.0.0.3\r\n\x8e\xea\xa8\xa1\xaa\xa0\r\nAIVPN-STATUS \xff\nAIVPN-STATUS reconnecting\nAIVPN-STATUS connected 10.0.0.3\n";
+        let mut received = Vec::new();
+        read_client_statuses(&stream[..], |line| {
+            received.push(line.to_owned());
+            true
+        });
+        assert_eq!(
+            received,
+            [
+                "AIVPN-STATUS connected 10.0.0.3",
+                "AIVPN-STATUS reconnecting",
+                "AIVPN-STATUS connected 10.0.0.3"
+            ]
+        );
+    }
+
+    #[test]
+    fn child_fixture() {
+        if std::env::var_os("AIVPN_TEST_WAITING_CHILD").is_some() {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
+
     fn waiting_child() -> Child {
-        #[cfg(windows)]
-        let mut command = {
-            let mut c = Command::new("powershell.exe");
-            c.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Start-Sleep -Seconds 5",
-            ]);
-            c
-        };
-        #[cfg(not(windows))]
-        let mut command = {
-            let mut c = Command::new("sleep");
-            c.arg("5");
-            c
-        };
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "vpn_manager::connection_status_tests::child_fixture",
+            ])
+            .env("AIVPN_TEST_WAITING_CHILD", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
         #[cfg(windows)]
         return Child::spawn(&mut command, false).unwrap();
         #[cfg(not(windows))]
@@ -710,20 +748,15 @@ impl VpnManager {
                 if let Some(stdout) = child.stdout.take() {
                     let wake = self.wake_cb.clone();
                     std::thread::spawn(move || {
-                        use std::io::BufRead;
-                        for line in std::io::BufReader::new(stdout)
-                            .lines()
-                            .map_while(Result::ok)
-                        {
-                            if line.starts_with("AIVPN-STATUS ") {
-                                if tx.send(line).is_err() {
-                                    break;
-                                }
-                                if let Some(wake) = &wake {
-                                    wake();
-                                }
+                        read_client_statuses(std::io::BufReader::new(stdout), |line| {
+                            if tx.send(line.to_owned()).is_err() {
+                                return false;
                             }
-                        }
+                            if let Some(wake) = &wake {
+                                wake();
+                            }
+                            true
+                        });
                     });
                 }
                 // Повышенный процесс завершает сеть через канал владельца. Job нужен
@@ -814,7 +847,7 @@ impl VpnManager {
     /// PID владельца правил. Удаляется после успешной очистки, оставшийся
     /// маркер запускает восстановление при следующем старте приложения.
     fn kill_switch_marker_path() -> PathBuf {
-        dirs::data_local_dir()
+        crate::local_data_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("AIVPN")
             .join("kill-switch.active")
@@ -1252,7 +1285,7 @@ impl VpnManager {
 
     fn recording_status_paths() -> Vec<PathBuf> {
         let mut paths = Vec::new();
-        if let Some(local_app) = dirs::data_local_dir() {
+        if let Some(local_app) = crate::local_data_dir() {
             paths.push(local_app.join("AIVPN").join("recording.status"));
         }
         paths.push(std::env::temp_dir().join("aivpn-recording.status"));
@@ -1468,7 +1501,7 @@ impl VpnManager {
     }
 
     fn client_log_path() -> PathBuf {
-        dirs::data_local_dir()
+        crate::local_data_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("AIVPN")
             .join("client.log")
@@ -1481,7 +1514,7 @@ impl VpnManager {
 
     fn stats_file_path() -> PathBuf {
         if cfg!(windows) {
-            dirs::data_local_dir()
+            crate::local_data_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("AIVPN")
                 .join("traffic.stats")
@@ -1560,7 +1593,7 @@ fn create_kill_on_close_job() -> Option<usize> {
 /// actually be read. Truncates the log when it grows past ~1 MB.
 pub fn gui_log(msg: &str) {
     eprintln!("{msg}");
-    if let Some(dir) = dirs::data_local_dir() {
+    if let Some(dir) = crate::local_data_dir() {
         use std::io::Write;
         let dir = dir.join("AIVPN");
         let _ = std::fs::create_dir_all(&dir);

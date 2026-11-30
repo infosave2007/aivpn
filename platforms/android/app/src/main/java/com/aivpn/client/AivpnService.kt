@@ -23,6 +23,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.net.InetAddress
 
+internal fun shouldSwitchUnderlyingNetwork(currentUsable: Boolean, wifiUpgrade: Boolean, captivePortal: Boolean): Boolean =
+    !currentUsable || (wifiUpgrade && !captivePortal)
+
 /**
  * Android VPN service — thin orchestrator over the Rust core (libaivpn_core.so).
  *
@@ -1135,7 +1138,8 @@ class AivpnService : VpnService() {
                     val wifiUpgrade = previousCaps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true &&
                         caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                     // Дополнительная SIM или другая живая сеть не меняет выбранный путь.
-                    if (previousAlive && !wifiUpgrade) return
+                    if (!shouldSwitchUnderlyingNetwork(previousAlive, wifiUpgrade,
+                            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL))) return
                     currentUnderlyingNetwork = network
                     if (isRunning && !networkTrigger) {
                         Log.d(TAG, "Underlying network switched: $previous -> $network; restarting tunnel")

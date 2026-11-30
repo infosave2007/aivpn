@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 use crate::mask::{MaskProfile, SpoofProtocol};
 use crate::mask_state::MaskState;
 use crate::quic_mask::QuicMask;
-use crate::rtc_carrier::{RtcCarrier as RtcMask, RtcKind};
+use crate::rtc_carrier::{MediaSource, RtcCarrier as RtcMask, RtcKind};
 use crate::transport::{DatagramTransport, TransportKind};
 
 /// Вместе с заголовками QUIC/H3 помещается в начальные 1200 байт UDP.
@@ -100,6 +100,7 @@ enum Command {
         String,
         u16,
         RtcKind,
+        u64,
         oneshot::Sender<Result<Option<MaskState>>>,
     ),
     RtcAnswer(MaskState, oneshot::Sender<Result<()>>),
@@ -113,6 +114,61 @@ struct QuicTestState {
     frozen: bool,
     data: Option<Vec<u8>>,
     control: Option<Vec<u8>>,
+}
+
+struct RetiredRtc {
+    source: MediaSource,
+    decoder: Option<Box<RtcMask>>,
+    until: Instant,
+}
+
+impl RetiredRtc {
+    fn retire(active: &mut Option<RtcMask>, previous: &mut Option<Self>, now: Instant) {
+        if let Some(engine) = active.take().filter(RtcMask::connected) {
+            if let Some(source) = engine.remote_media() {
+                *previous = Some(Self {
+                    source,
+                    decoder: Some(Box::new(engine)),
+                    until: now + crate::mask_transition::RECEIVE_GRACE,
+                });
+            }
+        }
+    }
+
+    fn deadline(&mut self, now: Instant) -> Option<Instant> {
+        if now >= self.until {
+            self.decoder = None;
+        }
+        self.decoder.as_ref().map(|_| self.until)
+    }
+
+    fn receive(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+        received: &mpsc::Sender<io::Result<Vec<u8>>>,
+    ) -> bool {
+        self.deadline(now);
+        let Some(rtc) = self.decoder.as_mut() else {
+            return false;
+        };
+        // У старого движка нет исходящего трафика и фоновых таймеров.
+        // Результат отдаем только после штатной проверки SRTP с защитой от повтора.
+        let result = rtc.receive(packet, now).and_then(|()| rtc.poll(now));
+        match result {
+            Ok(output) => {
+                let authenticated = !output.payloads.is_empty();
+                for payload in output.payloads {
+                    let _ = received.try_send(Ok(payload));
+                }
+                authenticated
+            }
+            Err(_) => {
+                self.decoder = None;
+                false
+            }
+        }
+    }
 }
 
 struct PendingQuicSend {
@@ -287,6 +343,7 @@ async fn drive_client(
 ) -> Result<()> {
     let mut engine: Option<QuicMask> = None;
     let mut rtc: Option<RtcMask> = None;
+    let mut previous_rtc: Option<RetiredRtc> = None;
     let mut offer: Option<MaskState> = None;
     let mut rtc_generation = 0;
     let mut buffer = vec![0; 65536];
@@ -312,6 +369,10 @@ async fn drive_client(
         let generation = mask_generation.load(Ordering::Acquire);
         discard_stale_quic_send(&mut pending_data, generation);
         discard_stale_quic_send(&mut pending_control, generation);
+        if rtc_generation != generation {
+            RetiredRtc::retire(&mut rtc, &mut previous_rtc, Instant::now());
+            offer = None;
+        }
         let deadline = rtc
             .as_mut()
             .and_then(RtcMask::deadline)
@@ -320,6 +381,10 @@ async fn drive_client(
         // Фиксируем время QUIC, пока проверяем реальные ожидающие слоты.
         #[cfg(test)]
         let deadline = deadline.filter(|_| frozen_quic_time.is_none() || rtc.is_some());
+        let grace_deadline = previous_rtc
+            .as_mut()
+            .and_then(|previous| previous.deadline(Instant::now()));
+        let deadline = deadline.into_iter().chain(grace_deadline).min();
         tokio::select! {
             command = commands.recv() => match command {
                 Some(Command::Send(payload, mode, data, generation, response)) => {
@@ -327,6 +392,10 @@ async fn drive_client(
                     discard_stale_quic_send(&mut pending_data, current_generation);
                     discard_stale_quic_send(&mut pending_control, current_generation);
                     if response.is_closed() { continue; }
+                    if rtc_generation != current_generation {
+                        RetiredRtc::retire(&mut rtc, &mut previous_rtc, Instant::now());
+                        offer = None;
+                    }
                     if generation != mask_generation.load(Ordering::Acquire)
                         || (data && mode == 2 && (rtc_generation != generation || rtc.as_ref().is_none_or(|rtc| !rtc.connected())))
                     {
@@ -353,8 +422,6 @@ async fn drive_client(
                             None => raw.send(&payload).await.map(|_| samples.record(&payload)).map_err(Error::Io),
                         }
                     } else if mode == 0 {
-                        rtc = None;
-                        offer = None;
                         if let Some(mut previous) = engine.take() {
                             for packet in previous.close(quic_now!())? {
                                 if raw.send(&packet).await.is_ok() { samples.record(&packet); }
@@ -365,8 +432,6 @@ async fn drive_client(
                     } else if let Some(engine) = engine.as_mut() {
                         if data { engine.send_data(&payload) } else { engine.send(&payload) }
                     } else {
-                        rtc = None;
-                        offer = None;
                         QuicMask::client(&payload, peer, &server_name, quic_now!())
                             .map(|created| engine = Some(created))
                     };
@@ -381,8 +446,11 @@ async fn drive_client(
                         }
                     }
                 }
-                Some(Command::RtcOffer(mask_id, mask_version, kind, response)) => {
-                    let proposed_generation = mask_generation.load(Ordering::Acquire);
+                Some(Command::RtcOffer(mask_id, mask_version, kind, proposed_generation, response)) => {
+                    if proposed_generation != mask_generation.load(Ordering::Acquire) {
+                        let _ = response.send(Ok(None));
+                        continue;
+                    }
                     let result = if let Some(previous) = offer.as_ref()
                         .filter(|previous| rtc_generation == proposed_generation && previous.mask_id == mask_id && previous.mask_version == mask_version) {
                         Ok(if rtc.as_ref().is_some_and(RtcMask::connected) { None } else { Some(previous.clone()) })
@@ -393,6 +461,7 @@ async fn drive_client(
                         created.map(|created| {
                             let state = MaskState { offer_id: rand::random(), answer: false,
                                 mask_id, mask_version, parameters: created.parameters() };
+                            RetiredRtc::retire(&mut rtc, &mut previous_rtc, Instant::now());
                             rtc = Some(created);
                             rtc_ready.store(false, Ordering::Release);
                             reject_quic_send(&mut pending_data, io::ErrorKind::WouldBlock);
@@ -406,7 +475,7 @@ async fn drive_client(
                     let _ = response.send(result);
                 }
                 Some(Command::RtcAnswer(answer, response)) => {
-                    let result = if answer.answer && offer.as_ref().is_some_and(|current|
+                    let result = if answer.answer && rtc_generation == mask_generation.load(Ordering::Acquire) && offer.as_ref().is_some_and(|current|
                         current.offer_id == answer.offer_id && current.mask_id == answer.mask_id &&
                         current.mask_version == answer.mask_version) {
                         rtc.as_mut().ok_or(Error::InvalidPacket("Нет предложения RTC"))
@@ -459,12 +528,22 @@ async fn drive_client(
                     },
                     Err(error) => return Err(error.into()),
                 };
-                if let Some(rtc) = rtc.as_mut().filter(|_| crate::rtc_mask::is_wire_packet(&buffer[..length])) {
-                    rtc.receive(&buffer[..length], Instant::now())?;
-                } else if let Some(engine) = engine.as_mut().filter(|_| buffer[0] & 0x40 != 0) {
-                    engine.receive(&buffer[..length], peer, quic_now!())?;
-                } else if received.try_send(Ok(buffer[..length].to_vec())).is_err() && received.is_closed() {
-                    return Ok(());
+                let packet = &buffer[..length];
+                let consumed = previous_rtc.as_mut().filter(|previous| previous.source.matches(packet))
+                    .is_some_and(|previous| {
+                        let delivered = previous.receive(packet, Instant::now(), &received);
+                        let current_rtc = rtc.as_ref().and_then(RtcMask::remote_media).is_some_and(|source| source.matches(packet));
+                        let current_quic = engine.is_some() && packet[0] & 0x40 != 0;
+                        delivered || (!current_rtc && !current_quic)
+                    });
+                if !consumed {
+                    if let Some(rtc) = rtc.as_mut().filter(|_| crate::rtc_mask::is_wire_packet(packet)) {
+                        rtc.receive(packet, Instant::now())?;
+                    } else if let Some(engine) = engine.as_mut().filter(|_| packet[0] & 0x40 != 0) {
+                        engine.receive(packet, peer, quic_now!())?;
+                    } else if received.try_send(Ok(packet.to_vec())).is_err() && received.is_closed() {
+                        return Ok(());
+                    }
                 }
             }
             _ = async {
@@ -690,12 +769,26 @@ impl DatagramTransport for ClientMaskIo {
         if !uses_rtc(mask) {
             return Ok(None);
         }
+        let generation = {
+            let selected = self
+                .mask_key
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if selected.0 != mask.mask_id
+                || selected.1 != mask.version
+                || selected.2 != mask.signature
+            {
+                return Ok(None);
+            }
+            self.mask_generation.load(Ordering::Acquire)
+        };
         let (response, wait) = oneshot::channel();
         self.commands
             .send(Command::RtcOffer(
                 mask.mask_id.clone(),
                 mask.version,
                 RtcKind::from_mask(mask)?,
+                generation,
                 response,
             ))
             .await
@@ -1596,3 +1689,6 @@ mod tests {
         masked.close().await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod rtc_transition_tests;

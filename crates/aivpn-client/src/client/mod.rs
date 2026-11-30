@@ -82,7 +82,7 @@ const NAT_WARMUP_AFTER: Duration = Duration::from_secs(20);
 // sees a gap far beyond the 5 s watchdog cadence. A session whose server-side
 // state died during the gap would otherwise linger dead for up to the
 // RX-silence net: keepalives resume unanswered, and the data watchdog needs
-// ≥TX_WITHOUT_RX_MIN_BYTES of uplink to condemn. After a gap this large,
+// sustained uplink to start a DATA probe. After a gap this large,
 // demand ANY decodable RX within the probe window instead. Same
 // constants/semantics as android_tunnel.rs.
 const WAKE_GAP_THRESHOLD: Duration = Duration::from_secs(15);
@@ -115,84 +115,6 @@ const REKEY_TRANSITION_GRACE: Duration = Duration::from_secs(20);
 /// it the session either healed or must fall through to the data watchdog and
 /// a clean full reconnect (mirrors ios_tunnel.rs / android_tunnel.rs).
 const REKEY_TRANSITION_HARD_CAP: Duration = Duration::from_secs(40);
-
-// Data-plane watchdogs (see `data_watchdog_verdict`): clocked on DATA actually
-// delivered to the TUN/proxy, never on "any decode" — keepalive-acks and
-// in-grace KeyRotate retransmits must not mask a dead data downlink. Same
-// constants/semantics as ios_tunnel.rs / android_tunnel.rs.
-const TX_WITHOUT_RX_TIMEOUT: Duration = Duration::from_secs(20);
-// 4 KiB, not 512 B: legitimate upload-only flows with no downlink at all
-// (fire-and-forget UDP telemetry, one-way media, chatty mDNS/SSDP at
-// ~18+ B/s) could cross 512 B inside one 30 s stall window and be condemned
-// even though the tunnel was healthy. 4 KiB needs ~135+ B/s of sustained
-// unanswered uplink DATA — beyond any junk/telemetry pattern — while a dead
-// downlink under real use (TCP/QUIC upload whose ACKs stopped coming back)
-// accumulates 4 KiB within seconds.
-const TX_WITHOUT_RX_MIN_BYTES: u64 = 4096;
-// A stall window that never accumulates TX_WITHOUT_RX_MIN_BYTES of uplink
-// data is unanswerable background junk (ICMPv6 ND, mDNS, telemetry beacons to
-// dead hosts — observed live: ~48 B every ~7 s on an idle TUN), not a dead
-// downlink. The window is WASHED (byte base + stall anchor reset) so idle
-// trickle can never accumulate into a false-positive reconnect over hours,
-// while a dead downlink under real use (≥4 KiB of unanswered uplink data in
-// one 30 s window) still reconnects in ~25–35 s even when the control plane
-// keeps decoding (keepalive-acks / rekey retransmits).
-const DATA_STALL_WINDOW: Duration = Duration::from_secs(30);
-/// Consecutive 5 s watchdog ticks the stall verdict must hold before the
-/// session is condemned (see `data_stall_confirmed`). One extra tick gives a
-/// slow-but-alive downlink (delayed ACKs, bufferbloat spike) a last chance to
-/// stamp `last_data_rx` and clear the verdict, pushing the false-fire class
-/// further away from healthy upload-heavy flows. A genuinely dead downlink
-/// still fires on the second consecutive tick — ~25–35 s after the stall
-/// armed, nowhere near the old 120 s-only absolute net.
-const DATA_STALL_STRIKES_TO_FIRE: u32 = 2;
-
-/// Data-plane liveness verdict, driven ONLY by authenticated DATA actually
-/// delivered to the TUN — never by control traffic. Keepalive-acks and
-/// in-grace KeyRotate retransmits used to keep advancing the RX watchdog while
-/// ZERO data reached the TUN: after an unconverged inline rekey (client
-/// switched to new recv keys, server still sending downlink under old) the
-/// data downlink was permanently dead yet the tunnel stayed "connected" for
-/// minutes. `stalled_for` is how long uplink DATA has been flowing with no
-/// DATA coming back (None = no uplink data since the last downlink data, or
-/// data plane not yet proven — an idle tunnel must never trip). The caller
-/// washes the stall window at DATA_STALL_WINDOW if the byte threshold was
-/// never reached (junk trickle immunity). Identical across desktop client.rs
-/// / ios_tunnel.rs / android_tunnel.rs.
-fn data_watchdog_verdict(
-    stalled_for: Option<Duration>,
-    data_uploaded_since_data_rx: u64,
-) -> Option<&'static str> {
-    let stalled = stalled_for?;
-    if stalled > TX_WITHOUT_RX_TIMEOUT && data_uploaded_since_data_rx >= TX_WITHOUT_RX_MIN_BYTES {
-        return Some("TX without data RX");
-    }
-    None
-}
-
-/// Two-strike confirmation on top of `data_watchdog_verdict`: the stall
-/// verdict must persist for DATA_STALL_STRIKES_TO_FIRE consecutive watchdog
-/// ticks before the session is condemned. Any tick where the verdict clears
-/// (downlink DATA arrived and reset the stall, or the byte threshold was
-/// never met) resets the strike counter, so an upload-only-but-healthy flow
-/// that gets even one answering DATA packet never fires. Identical across
-/// desktop client.rs / ios_tunnel.rs / android_tunnel.rs.
-fn data_stall_confirmed(strikes: &mut u32, verdict: Option<&'static str>) -> Option<&'static str> {
-    match verdict {
-        Some(reason) => {
-            *strikes += 1;
-            if *strikes >= DATA_STALL_STRIKES_TO_FIRE {
-                Some(reason)
-            } else {
-                None
-            }
-        }
-        None => {
-            *strikes = 0;
-            None
-        }
-    }
-}
 
 /// Upper bound on the rekey-ack rendezvous wait. The ack normally fires
 /// sub-millisecond (it is a local oneshot fired by the upload task right
@@ -254,35 +176,6 @@ fn epoch_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
-}
-
-/// Path A proactive carrier-change detection for the platforms that have NO
-/// native network-path monitor wired into this core: iOS (the NetworkExtension
-/// never forwards `defaultPath` changes into Rust), Windows and Linux (no
-/// NWPath equivalent). Android and macOS are deliberately excluded — they drive
-/// their own OS callbacks (`registerNetworkCallback` / `NWPathMonitor`) and
-/// adding a second trigger here would double-fire against already-tuned logic.
-///
-/// Returns the local source IP the kernel currently selects to reach `server`
-/// — i.e. the address of the PHYSICAL interface the tunnel's underlying UDP
-/// socket rides. A freshly `connect()`ed UDP socket only performs a route
-/// lookup and source-address selection; NO datagram leaves the host, so this is
-/// cheap and radio-silent (safe to call on a metered mobile link every few
-/// seconds). Because the kernel returns the source of the DEFAULT route to the
-/// server, a secondary interface that is not the default route never appears
-/// here: this cannot flap on standby-SIM / hotspot / dock-ethernet churn — the
-/// exact false-positive class fixed on Android (82aee70) and macOS (561daeb).
-#[cfg(any(target_os = "ios", target_os = "windows", target_os = "linux"))]
-fn probe_underlying_source_ip(server: SocketAddr) -> Option<std::net::IpAddr> {
-    let domain = if server.is_ipv4() {
-        socket2::Domain::IPV4
-    } else {
-        socket2::Domain::IPV6
-    };
-    let sock =
-        socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP)).ok()?;
-    sock.connect(&server.into()).ok()?;
-    sock.local_addr().ok()?.as_socket().map(|a| a.ip())
 }
 
 /// Collapse a per-session mask id to its base protocol-family preset id for
@@ -408,27 +301,8 @@ pub struct AivpnClient {
     /// retransmit cadence), so every re-sent response fell outside
     /// ±TAG_WINDOW_SIZE and the tunnel only healed via a full reconnect.
     pending_upload_keys: Option<SessionKeys>,
-    /// DATA-plane liveness (see `data_watchdog_verdict`): stamped ONLY when an
-    /// authenticated DATA payload is delivered to the TUN/proxy. Control
-    /// traffic (keepalive-acks, KeyRotate retransmits) must not mask a dead
-    /// data downlink.
-    last_data_rx: Instant,
-    /// `bytes_sent` (data-only uplink counter) snapshot at `last_data_rx`.
-    upload_at_last_data_rx: u64,
-    /// Anchors the stall clock at the FIRST uplink data observed after the
-    /// last downlink data, so a long-idle tunnel isn't condemned the moment an
-    /// app sends a single packet.
-    data_stall_started: Option<Instant>,
-    /// Consecutive watchdog ticks the stall verdict has held (see
-    /// `data_stall_confirmed`); fires at DATA_STALL_STRIKES_TO_FIRE.
-    data_stall_strikes: u32,
-    /// The data watchdog arms only once THIS session has delivered at least
-    /// one downlink DATA packet. An idle TUN still emits unanswerable junk
-    /// (ICMPv6 ND, IGMP, telemetry beacons to dead hosts) that counts as
-    /// uplink data with no possible response — without this gate, a perfectly
-    /// healthy idle tunnel reconnected every DATA_RX_SILENCE seconds (observed
-    /// live on the netns stand). A never-proven data plane stays covered by
-    /// the handshake first-contact and RX-silence nets, exactly as before.
+    data_liveness: aivpn_common::data_liveness::DataLiveness,
+    /// Первая доставка DATA подтверждает рабочую маску для автоматического выбора.
     data_plane_proven: bool,
     /// server_eph_pub the current `session_keys` were PFS-ratcheted from.
     /// The server retransmits ServerHello whenever it observes a
@@ -786,10 +660,7 @@ impl AivpnClient {
             transition_recv_deadline: None,
             transition_grace_hard: None,
             pending_upload_keys: None,
-            last_data_rx: Instant::now(),
-            upload_at_last_data_rx: 0,
-            data_stall_started: None,
-            data_stall_strikes: 0,
+            data_liveness: aivpn_common::data_liveness::DataLiveness::new(0, rand::random()),
             data_plane_proven: false,
             ratcheted_server_eph_pub: None,
             ratcheted_rekey_eph_pub: None,
@@ -2549,89 +2420,6 @@ mod tests {
         let config = make_test_config();
         let client = AivpnClient::new(config).expect("new() must not fail");
         assert_eq!(client.bytes_sent(), 0);
-    }
-
-    #[test]
-    fn data_watchdog_verdict_data_based_liveness() {
-        // The data watchdog must trip on a dead DATA downlink (uplink data
-        // flowing, nothing written to the TUN) and must NEVER trip on an idle
-        // tunnel whose liveness is control-only (keepalive-acks, rekey
-        // retransmits). Identical semantics on desktop/iOS/Android.
-        //
-        // Genuinely idle: no uplink data since the last downlink data.
-        assert_eq!(data_watchdog_verdict(None, 0), None);
-        // Control-only liveness with zero uplink data: never trips,
-        // regardless of how long ago the last downlink data was.
-        assert_eq!(
-            data_watchdog_verdict(Some(Duration::from_secs(3600)), 0),
-            None
-        );
-        // Active sender, dead downlink: >20 s with ≥4 KiB unanswered.
-        assert_eq!(
-            data_watchdog_verdict(Some(Duration::from_secs(21)), 8192),
-            Some("TX without data RX")
-        );
-        // Not yet: heavy uplink but under the stall timeout.
-        assert_eq!(
-            data_watchdog_verdict(Some(Duration::from_secs(19)), 1 << 20),
-            None
-        );
-        // Junk trickle (ICMPv6 ND / mDNS / beacons): never enough bytes,
-        // never trips — the caller washes the window at DATA_STALL_WINDOW.
-        assert_eq!(
-            data_watchdog_verdict(Some(Duration::from_secs(29)), 200),
-            None
-        );
-        // Upload-only false-positive class: fire-and-forget UDP telemetry /
-        // one-way media / chatty mDNS at ~18 B/s could cross the old 512 B
-        // threshold inside one 30 s window while perfectly healthy. Under
-        // 4 KiB it must never trip.
-        assert_eq!(
-            data_watchdog_verdict(Some(Duration::from_secs(29)), 540),
-            None
-        );
-        assert_eq!(
-            data_watchdog_verdict(Some(Duration::from_secs(3600)), 4095),
-            None
-        );
-        // Real unanswered uplink volume past the timeout: trips.
-        assert_eq!(
-            data_watchdog_verdict(Some(Duration::from_secs(25)), 4096),
-            Some("TX without data RX")
-        );
-    }
-
-    #[test]
-    fn data_watchdog_two_strike_confirmation() {
-        // The stall verdict must persist for two consecutive watchdog ticks
-        // before firing; any clean tick resets the strikes. Identical
-        // semantics on desktop/iOS/Android.
-        let fire = Some("TX without data RX");
-
-        // Genuinely dead downlink: verdict holds tick after tick — fires on
-        // the second consecutive strike (~25–35 s), NOT deferred to the
-        // 120 s absolute net.
-        let mut strikes = 0u32;
-        assert_eq!(data_stall_confirmed(&mut strikes, fire), None);
-        assert_eq!(data_stall_confirmed(&mut strikes, fire), fire);
-
-        // Transient one-tick stall: downlink DATA lands before the next tick
-        // (stall reset → verdict clears) — never fires, strikes reset.
-        let mut strikes = 0u32;
-        assert_eq!(data_stall_confirmed(&mut strikes, fire), None);
-        assert_eq!(data_stall_confirmed(&mut strikes, None), None);
-        assert_eq!(strikes, 0);
-        // …and a later fresh stall needs two full strikes again.
-        assert_eq!(data_stall_confirmed(&mut strikes, fire), None);
-        assert_eq!(data_stall_confirmed(&mut strikes, fire), fire);
-
-        // Upload-only flow below the byte threshold: verdict is never Some,
-        // so no amount of ticks fires.
-        let mut strikes = 0u32;
-        for _ in 0..100 {
-            assert_eq!(data_stall_confirmed(&mut strikes, None), None);
-        }
-        assert_eq!(strikes, 0);
     }
 
     #[test]

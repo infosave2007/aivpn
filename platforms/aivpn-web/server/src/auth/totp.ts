@@ -37,7 +37,8 @@ export function encryptTotpSecret(plaintext: string): string {
 export function decryptTotpSecret(encoded: string): string {
   const key = getTotpKey()
   const buf = Buffer.from(encoded, 'base64')
-  const decipher = createDecipheriv('aes-256-gcm', key, buf.subarray(0, 12))
+  if (buf.length < 28) throw new Error('Invalid encrypted TOTP secret')
+  const decipher = createDecipheriv('aes-256-gcm', key, buf.subarray(0, 12), { authTagLength: 16 })
   decipher.setAuthTag(buf.subarray(12, 28))
   return Buffer.concat([decipher.update(buf.subarray(28)), decipher.final()]).toString('utf8')
 }

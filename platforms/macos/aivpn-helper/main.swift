@@ -113,6 +113,7 @@ var isConnected = false
 // reported), and this flag preserves the one-shot "Process exited" + last
 // error line report that getStatus owes the GUI's next status poll.
 var clientExited = false
+var sessionStatusLog = SessionStatusLog()
 var managedAdminSession = UUID().uuidString
 let adminRelaySlots = DispatchSemaphore(value: 8)
 let adminRelayQueue = DispatchQueue(label: "aivpn.helper.admin", attributes: .concurrent)
@@ -284,13 +285,6 @@ func startClient(key: String, fullTunnel: Bool, binaryPath: String?, mtlsCertPat
         atPath: (LOG_PATH as NSString).deletingLastPathComponent,
         withIntermediateDirectories: true
     )
-
-    // Clear log
-    do {
-        try Data().write(to: URL(fileURLWithPath: LOG_PATH))
-    } catch {
-        log("WARNING: could not clear log: \(error)")
-    }
 
     // Build arguments. The connection key (which contains the PSK) is passed
     // via the AIVPN_CONNECTION_KEY environment variable, NOT argv: argv of any
@@ -491,13 +485,21 @@ func startClient(key: String, fullTunnel: Bool, binaryPath: String?, mtlsCertPat
         }
     }
 
-    // Redirect stdout/stderr to log file (root-only for security)
-    let logFd = open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0o600)
-    if logFd >= 0 {
-        posix_spawn_file_actions_adddup2(&fileActions, logFd, STDOUT_FILENO)
-        posix_spawn_file_actions_adddup2(&fileActions, logFd, STDERR_FILENO)
-        posix_spawn_file_actions_addclose(&fileActions, logFd)
-        chmod(LOG_PATH, 0o600)
+    let logFd: Int32
+    do {
+        logFd = try openSessionLog(LOG_PATH)
+        sessionStatusLog = SessionStatusLog()
+    } catch {
+        posix_spawn_file_actions_destroy(&fileActions)
+        log("Cannot open client log: \(error)")
+        return HelperResponse(status: "error", message: "Cannot open client log")
+    }
+    defer { close(logFd) }
+    guard posix_spawn_file_actions_adddup2(&fileActions, logFd, STDOUT_FILENO) == 0,
+          posix_spawn_file_actions_adddup2(&fileActions, logFd, STDERR_FILENO) == 0,
+          posix_spawn_file_actions_addclose(&fileActions, logFd) == 0 else {
+        posix_spawn_file_actions_destroy(&fileActions)
+        return HelperResponse(status: "error", message: "Cannot redirect client log")
     }
 
     // Set RUST_LOG=info so tracing outputs info-level logs (default is ERROR only)
@@ -559,7 +561,6 @@ func startClient(key: String, fullTunnel: Bool, binaryPath: String?, mtlsCertPat
         }
     }
     posix_spawn_file_actions_destroy(&fileActions)
-    if logFd >= 0 { close(logFd) }
 
     if spawnResult != 0 {
         log("ERROR: posix_spawn failed: \(String(cString: strerror(spawnResult)))")
@@ -715,97 +716,31 @@ func connectionEvidenceFresh(maxAgeSeconds: TimeInterval = 10) -> Bool {
     return true
 }
 
-/// G-A4: scans `logContent` (most recent line first) for the client's
-/// machine-readable `"AIVPN-STATUS rejected <token>"` stdout line — printed
-/// exactly once, right before the client exits, by the `HandshakeReject`
-/// arm in crates/aivpn-client/src/client.rs (`handshake_reject_token()`
-/// there defines the token set: one_time_used/expired/disabled/
-/// unspecified). Returns the raw token (never the surrounding line) so the
-/// GUI (VPNManager.pollStatus) can localize it without depending on the
-/// client's English log wording — mirrors how the Linux/Windows GUIs parse
-/// the same line straight off the child process's stdout; this daemon
-/// instead redirects that stdout into `LOG_PATH` (see `startClient`), so
-/// `getStatus()` has to recover the line from the log file instead.
-func rejectToken(in logContent: String) -> String? {
-    let prefix = "AIVPN-STATUS rejected "
-    for line in logContent.components(separatedBy: "\n").reversed() {
-        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix(prefix) {
-            let token = String(trimmed.dropFirst(prefix.count))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return token.isEmpty ? "unspecified" : token
-        }
-    }
-    return nil
-}
-
-/// Decides Connected/not from the MOST RECENT transition line in the log.
-/// A `contains` over the whole log latched Connected forever once any historic
-/// line matched — even while the client was midway through its in-process
-/// reconnect loop ("Client run failed … Reconnecting in …").
-func lastLogTransitionIsConnected(_ logContent: String) -> Bool {
-    for line in logContent.components(separatedBy: "\n").reversed() {
-        let status = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        if status.hasPrefix("AIVPN-STATUS connected ") { return true }
-        if status == "AIVPN-STATUS reconnecting" || status == "AIVPN-STATUS disconnected"
-            || status.hasPrefix("AIVPN-STATUS rejected ") { return false }
-    }
-    return false
-}
-
 /// Get current connection status
 func getStatus() -> HelperResponse {
     if managedPID > 0 && kill(managedPID, 0) == 0 {
         // Статистика обновляется и до ServerHello, поэтому кеш не подтверждает связь.
         isConnected = false
-        // Check log for connection status
-        if let logContent = try? String(contentsOfFile: LOG_PATH, encoding: .utf8) {
-            // G-A4: an authenticated terminal refusal takes priority over
-            // both the Connected-transition check and the generic
-            // error-line fallback below. The client always exits right
-            // after printing this line (see rejectToken's doc comment), so
-            // by the time this poll runs the process may already be gone —
-            // checking here (while the pid was still recognized alive a few
-            // lines up) catches it the SAME poll cycle instead of racing the
-            // "process exited" branch further down for one extra 2s tick.
-            if let token = rejectToken(in: logContent) {
+        if (try? sessionStatusLog.update(LOG_PATH)) != nil {
+            if let token = sessionStatusLog.rejection {
                 return HelperResponse(status: "ok", message: "AIVPN-STATUS rejected \(token)",
-                                      connected: false, pid: Int(managedPID),
-                                      version: HELPER_VERSION)
+                                      connected: false, pid: Int(managedPID), version: HELPER_VERSION)
             }
-            if lastLogTransitionIsConnected(logContent), connectionEvidenceFresh() {
+            if sessionStatusLog.connected, connectionEvidenceFresh() {
                 isConnected = true
                 return HelperResponse(status: "ok", message: "Connected",
-                                      connected: true, pid: Int(managedPID),
-                                      version: HELPER_VERSION)
+                                      connected: true, pid: Int(managedPID), version: HELPER_VERSION)
             }
-            if logContent.contains("Created TUN device") {
+            let last = sessionStatusLog.lastLine.replacingOccurrences(
+                of: "\u{001b}\\[[0-9;]*m", with: "", options: .regularExpression
+            )
+            if isErrorLogLine(last) {
+                return HelperResponse(status: "ok", message: String(last.prefix(200)),
+                                      connected: false, pid: Int(managedPID), version: HELPER_VERSION)
+            }
+            if sessionStatusLog.createdTunnel {
                 return HelperResponse(status: "ok", message: "Establishing tunnel...",
-                                      connected: false, pid: Int(managedPID),
-                                      version: HELPER_VERSION)
-            }
-
-            // Check for repeated errors — if last non-empty line is an error, report it
-            let lines = logContent.components(separatedBy: "\n").filter { !$0.isEmpty }
-            if let lastLine = lines.last {
-                // Strip ANSI escape codes (actual \x1b byte, not literal text)
-                let cleanLine = lastLine.replacingOccurrences(
-                    of: "\u{001b}\\[[0-9;]*m", with: "", options: .regularExpression
-                )
-                if isErrorLogLine(cleanLine) {
-                    // Extract just the error message
-                    let errorMsg: String
-                    if let range = cleanLine.range(of: "ERROR") {
-                        errorMsg = String(cleanLine[range.lowerBound...]).trimmingCharacters(
-                            in: .whitespacesAndNewlines
-                        )
-                    } else {
-                        errorMsg = cleanLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                    }
-                    return HelperResponse(status: "ok", message: errorMsg,
-                                          connected: false, pid: Int(managedPID),
-                                          version: HELPER_VERSION)
-                }
+                                      connected: false, pid: Int(managedPID), version: HELPER_VERSION)
             }
         }
         return HelperResponse(status: "ok", message: "Connecting...",
@@ -824,26 +759,14 @@ func getStatus() -> HelperResponse {
         try? FileManager.default.removeItem(atPath: PID_PATH)
 
         var errorMsg = "Process exited"
-        if let logContent = try? String(contentsOfFile: LOG_PATH, encoding: .utf8) {
-            // G-A4: same priority as the still-alive branch above — this is
-            // the path that normally wins the race (the client's own
-            // `terminal_rejected` break in main.rs exits the process right
-            // after printing the line, so by the next poll it's usually
-            // already reaped here rather than caught above).
-            if let token = rejectToken(in: logContent) {
+        if (try? sessionStatusLog.update(LOG_PATH)) != nil {
+            if let token = sessionStatusLog.rejection {
                 errorMsg = "AIVPN-STATUS rejected \(token)"
             } else {
-                let lines = logContent.components(separatedBy: "\n").filter { !$0.isEmpty }
-                if let last = lines.last {
-                    let cleanLast = last.replacingOccurrences(
-                        of: "\u{001b}\\[[0-9;]*m", with: "", options: .regularExpression
-                    )
-                    // Level-token match only — a plain substring "error" would
-                    // misreport ordinary INFO lines (URLs, counters) as failures.
-                    if isErrorLogLine(cleanLast) {
-                        errorMsg = String(cleanLast.prefix(200))
-                    }
-                }
+                let last = sessionStatusLog.lastLine.replacingOccurrences(
+                    of: "\u{001b}\\[[0-9;]*m", with: "", options: .regularExpression
+                )
+                if isErrorLogLine(last) { errorMsg = String(last.prefix(200)) }
             }
         }
         return HelperResponse(status: "ok", message: errorMsg,
@@ -859,19 +782,6 @@ func clientProcessAlive() -> Bool {
     return managedPID > 0 && kill(managedPID, 0) == 0
 }
 
-/// Trim LOG_PATH to its last 500 lines — but ONLY when no client is running.
-/// The client writes through an O_APPEND fd inherited at spawn; an atomic
-/// (temp+rename) rewrite would detach that fd from the visible file, freezing
-/// status/traffic/error reporting for the rest of the session. While a client
-/// is alive the log is left alone (it is cleared in startClient before every
-/// spawn anyway); when trimming, write in place (atomically: false) so the
-/// inode is preserved as an extra safety.
-func trimLogIfSafe(_ lines: [String]) {
-    guard lines.count > 500, !clientProcessAlive() else { return }
-    let kept = lines.suffix(500).joined(separator: "\n")
-    try? kept.write(toFile: LOG_PATH, atomically: false, encoding: .utf8)
-}
-
 /// True when an (ANSI-stripped) log line is an actual ERROR-level record: the
 /// tracing level token at/near the start of the line ("2026-…Z ERROR target: …"
 /// or a line starting with "ERROR"), not merely the substring "error" anywhere
@@ -883,14 +793,12 @@ func isErrorLogLine(_ line: String) -> Bool {
 
 /// Get recent log entries
 func getLog() -> HelperResponse {
-    guard let logContent = try? String(contentsOfFile: LOG_PATH, encoding: .utf8) else {
+    guard let logContent = try? recentSessionLog(LOG_PATH) else {
         return HelperResponse(status: "ok", message: "No log",
                               connected: isConnected,
                               pid: managedPID > 0 ? Int(managedPID) : nil, log: "")
     }
     let lines = logContent.components(separatedBy: "\n")
-    // Keep log file bounded so it doesn't grow unboundedly over a long session
-    trimLogIfSafe(lines)
     let recent = lines.suffix(50).joined(separator: "\n")
     return HelperResponse(status: "ok", message: "Log retrieved",
                           connected: isConnected,
@@ -924,7 +832,7 @@ func getTrafficStats() -> HelperResponse {
     // poll, so totals can double-count and jump around. Only used when the
     // stats file is missing entirely (very old client); the fresh stats file
     // above is always preferred.
-    guard let logContent = try? String(contentsOfFile: LOG_PATH, encoding: .utf8) else {
+    guard let logContent = try? recentSessionLog(LOG_PATH) else {
         return HelperResponse(status: "ok", message: "sent:0,received:0")
     }
     
@@ -957,9 +865,6 @@ func getTrafficStats() -> HelperResponse {
         }
     }
     
-    // Trim log file if too large (no-op while the client holds its O_APPEND fd)
-    trimLogIfSafe(lines)
-
 
     return HelperResponse(status: "ok", message: "sent:\(totalSent),received:\(totalReceived)\(readQualityScore())")
 }
@@ -1503,13 +1408,10 @@ func recoverExistingClient() {
             return
         }
         managedPID = pid
-    managedAdminSession = UUID().uuidString
+        managedAdminSession = UUID().uuidString
         log("Recovered aivpn-client (PID: \(pid))")
-        if let logContent = try? String(contentsOfFile: LOG_PATH, encoding: .utf8) {
-            if logContent.contains("PFS ratchet complete") ||
-               logContent.contains("forward secrecy established") {
-                isConnected = true
-            }
+        if (try? sessionStatusLog.update(LOG_PATH)) != nil {
+            isConnected = sessionStatusLog.connected && connectionEvidenceFresh()
         }
     } else {
         try? FileManager.default.removeItem(atPath: PID_PATH)

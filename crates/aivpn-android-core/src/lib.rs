@@ -48,7 +48,7 @@ mod ssh_job_registry;
 use aivpn_common::client_wire::DEFAULT_MDH_LEN;
 use aivpn_common::protocol::ControlPayload;
 use android_tunnel::{
-    active_control_tx, active_mgmt, bootstrap_descriptors_json, clear_pending_stop,
+    active_management, active_role, bootstrap_descriptors_json, clear_pending_stop,
     get_active_download_bytes, get_active_upload_bytes, run_tunnel_android, send_control_payload,
     stop_active_tunnel, take_discard_persisted_descriptors, take_recording_feedback_json,
     ACTIVE_ADAPTIVE_LEVEL, ACTIVE_FEEDBACK_INTERVAL, ACTIVE_FEEDBACK_THRESHOLD,
@@ -850,7 +850,7 @@ pub extern "system" fn Java_com_aivpn_client_AivpnJni_getRole(
     _env: JNIEnv,
     _class: JClass,
 ) -> jint {
-    active_mgmt().cached_role() as jint
+    active_role() as jint
 }
 
 /// Issues an in-tunnel management-API call over the active session's control
@@ -876,7 +876,7 @@ pub extern "system" fn Java_com_aivpn_client_AivpnJni_getRole(
 ///
 /// Sync-JNI-over-async: `MgmtClient::mgmt_call`'s `oneshot::Receiver` is
 /// resolved from the *tunnel task's* runtime thread when the matching
-/// `MgmtResponse` control message arrives there (see the `active_mgmt()`
+/// `MgmtResponse` control message arrives there (see the `active_management()`
 /// arm wired into the inbound control match in `android_tunnel.rs`). This
 /// function runs on an arbitrary JNI caller thread with no tunnel-runtime
 /// handle of its own, so it spins up a throwaway
@@ -899,16 +899,24 @@ pub extern "system" fn Java_com_aivpn_client_AivpnJni_mgmtRequest<'local>(
             Err(_) => return Vec::new(),
         };
 
+        let Ok(method) = u8::try_from(method) else {
+            return Vec::new();
+        };
+        let Some((mgmt, control_tx)) = active_management() else {
+            return Vec::new();
+        };
         let body_vec: Vec<u8> = if body.is_null() {
             Vec::new()
         } else {
-            let arr: JByteArray<'local> = unsafe { JByteArray::from_raw(body.as_raw()) };
-            env.convert_byte_array(&arr).unwrap_or_default()
-        };
-
-        let control_tx = match active_control_tx() {
-            Some(tx) => tx,
-            None => return Vec::new(),
+            let arr = JByteArray::from(body);
+            match env.get_array_length(&arr) {
+                Ok(n) if (0..=aivpn_common::protocol::MAX_MGMT_BODY_SIZE as i32).contains(&n) => {}
+                _ => return Vec::new(),
+            }
+            match env.convert_byte_array(&arr) {
+                Ok(bytes) => bytes,
+                Err(_) => return Vec::new(),
+            }
         };
 
         let rt = match tokio::runtime::Builder::new_current_thread()
@@ -919,9 +927,9 @@ pub extern "system" fn Java_com_aivpn_client_AivpnJni_mgmtRequest<'local>(
             Err(_) => return Vec::new(),
         };
 
-        match rt.block_on(active_mgmt().mgmt_call(
+        match rt.block_on(mgmt.mgmt_call(
             &control_tx,
-            method as u8,
+            method,
             &path_str,
             body_vec,
             Duration::from_secs(10),
@@ -1483,13 +1491,14 @@ pub extern "system" fn Java_com_aivpn_client_AivpnJni_runBenchmark<'local>(
 ) -> jni::sys::jbyteArray {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let result = (|| {
-            let tx = active_control_tx().ok_or_else(|| "No active VPN session".to_string())?;
+            let (mgmt, tx) =
+                active_management().ok_or_else(|| "No active VPN session".to_string())?;
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?;
             rt.block_on(aivpn_common::diagnostics::run(
-                active_mgmt().clone(),
+                mgmt,
                 tx,
                 Duration::from_secs(9),
             ))

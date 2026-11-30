@@ -9,16 +9,6 @@ fn app(ctx: &egui::Context) -> AivpnApp {
     AivpnApp::new(settings, ctx)
 }
 
-/// Профили и настройки лежат в общем каталоге пользователя, поэтому тесты,
-/// которые их перезаписывают, не должны идти параллельно.
-static PROFILE_FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn profile_files() -> std::sync::MutexGuard<'static, ()> {
-    PROFILE_FILES
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-}
-
 #[test]
 fn layout_and_theme_switch_keep_session_counters_and_unsaved_forms() {
     let ctx = egui::Context::default();
@@ -170,6 +160,7 @@ fn proxy_session_never_claims_firewall_protection() {
     app.keys = key_storage::KeyStorage {
         keys: vec![key],
         selected: Some(0),
+        ..key_storage::KeyStorage::default()
     };
     let drawn = drawn_shell_text(&mut app, &ctx);
     app.vpn.set_ui_test_kill_switch(false);
@@ -186,6 +177,7 @@ fn disconnected_view_shows_retained_firewall_and_explicit_clear() {
     app.keys = key_storage::KeyStorage {
         keys: vec![example_key("crashed.example.invalid:443")],
         selected: Some(0),
+        ..key_storage::KeyStorage::default()
     };
     let drawn = drawn_shell_text(&mut app, &ctx);
     app.vpn.set_ui_test_kill_switch(false);
@@ -199,7 +191,6 @@ fn disconnected_view_shows_retained_firewall_and_explicit_clear() {
 
 #[test]
 fn settings_write_failure_leaves_profile_and_dns_unchanged() {
-    let _files = profile_files();
     let ctx = egui::Context::default();
     let mut app = app(&ctx);
     app.settings.dns_proxy = "127.0.0.1:5353".into();
@@ -207,12 +198,13 @@ fn settings_write_failure_leaves_profile_and_dns_unchanged() {
     app.keys = key_storage::KeyStorage {
         keys: vec![key.clone()],
         selected: Some(0),
+        ..key_storage::KeyStorage::default()
     };
     app.keys.save().unwrap();
     let mut draft = ui_model::RouteDraft::new(0, &key, "127.0.0.1:5354");
     draft.include = "10.20.0.0/16".into();
     app.route_draft = Some(draft);
-    let path = dirs::data_local_dir().unwrap().join("AIVPN/settings.json");
+    let path = crate::local_data_dir().unwrap().join("AIVPN/settings.json");
     let backup = std::fs::read(&path).ok();
     let _ = std::fs::remove_file(&path);
     std::fs::create_dir(&path).unwrap();
@@ -255,12 +247,12 @@ fn ssh_wizard_stays_inside_compact_minimum_window() {
 
 #[test]
 fn ssh_import_appends_without_replacing_the_active_profile_or_session() {
-    let _files = profile_files();
     let ctx = egui::Context::default();
     let mut app = app(&ctx);
     app.keys = key_storage::KeyStorage {
         keys: vec![example_key("active.example.invalid:443")],
         selected: Some(0),
+        ..key_storage::KeyStorage::default()
     };
     app.vpn = VpnManager::connected_ui_fixture();
     app.ssh_install_connection_key = Some(example_key("new.example.invalid:443").key);
@@ -309,7 +301,6 @@ fn profile_validation_error_is_fully_visible_at_minimum_size() {
 
 #[test]
 fn profile_write_failure_restores_the_previously_saved_dns() {
-    let _files = profile_files();
     let ctx = egui::Context::default();
     let mut app = app(&ctx);
     app.settings.dns_proxy = "127.0.0.1:5353".into();
@@ -318,9 +309,10 @@ fn profile_write_failure_restores_the_previously_saved_dns() {
     app.keys = key_storage::KeyStorage {
         keys: vec![key.clone()],
         selected: Some(0),
+        ..key_storage::KeyStorage::default()
     };
     app.keys.save().unwrap();
-    let path = dirs::data_local_dir().unwrap().join("AIVPN/keys.json");
+    let path = crate::local_data_dir().unwrap().join("AIVPN/keys.json");
     let backup = std::fs::read(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();

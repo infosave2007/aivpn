@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **Session recovery** - one-way uploads keep their VPN session. Clients check the data path before reconnecting when replies stop, and still reconnect automatically after an outage. The check also works with older servers that answer ICMP.
+- **Mask changes** - clients and servers can finish receiving authenticated packets already in flight under the previous RTC profile. A bounded transition window covers reordered packets without changing the wire format.
+- **Windows** - closing the status pipe no longer crashes the client during reconnect. The GUI keeps reading statuses after localized command output. The installer accepts legacy Program Files directories with the Windows TrustedInstaller write permission.
+- **Network changes** - unrelated interface updates and brief route changes no longer restart a healthy desktop session. iOS confirms a sustained change, and OpenWrt leaves WAN recovery to the running client.
+- **macOS diagnostics** - the helper preserves up to 1 MiB of previous client logs in `client.log.previous`, with owner-only permissions. Connection status uses the current session.
+- **Administration** - the web proxy forwards streamed DELETE bodies without a declared length and preserves empty responses. OpenWrt verifies the source release archive against its SHA-256 checksum.
+- **Queued traffic** - a mask change preserves queued downlink packets and applies the new profile before sending them.
+- **Mobile administration** - stopping or replacing an Android or iOS session clears its role and cancels its pending administrative requests.
+- **Desktop profiles and installation** - Linux reports errors when saving profiles, settings and autostart. Windows retains saved profiles it cannot currently decrypt. The macOS installer preserves diagnostics and checks that its helper starts.
+- **Linux kernel module** - DKMS scripts handle partial registrations and report unload failures when removing the module.
+
 ## [1.3.1] - 2026-11-26
 
 ### Changed

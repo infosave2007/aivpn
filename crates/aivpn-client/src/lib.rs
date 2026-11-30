@@ -50,6 +50,52 @@ pub mod server_pool;
 pub mod ssh_install_cmd;
 pub mod tunnel;
 
+/// Потеря окна, читающего статусы, не должна завершать VPN-сессию.
+fn report_status(status: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout().lock(), "AIVPN-STATUS {status}");
+}
+
+#[cfg(test)]
+mod status_pipe_tests {
+    #[test]
+    fn closed_gui_pipe_allows_the_next_status() {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+
+        const CHILD: &str = "AIVPN_TEST_CLOSED_STATUS_PIPE";
+        if std::env::var_os(CHILD).is_some() {
+            writeln!(std::io::stdout().lock(), "status pipe ready").unwrap();
+            std::io::stdin().read_exact(&mut [0]).unwrap();
+            super::report_status(format_args!("reconnecting"));
+            super::report_status(format_args!("connected 10.0.0.3"));
+            // У тестового процесса также закрыт stdout самого libtest.
+            std::process::exit(0);
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "status_pipe_tests::closed_gui_pipe_allows_the_next_status",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Дожидаемся входа в дочерний тест перед закрытием канала libtest.
+        let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+        use std::io::BufRead;
+        let mut header = String::new();
+        while !header.contains("status pipe ready") {
+            assert_ne!(output.read_line(&mut header).unwrap(), 0);
+        }
+        drop(output);
+        child.stdin.take().unwrap().write_all(b"x").unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+}
+
 pub use aivpn_common::mimicry::MimicryEngine;
 // P2.R: QR generation lives in aivpn-common (shared with the mobile FFI
 // cores) — re-exported here so existing `crate::qr::...` / `aivpn_client::qr`

@@ -36,7 +36,7 @@ jobs:
     # every other workspace crate — including aivpn-linux, which the old
     # default-members build never covered — is built, tested and linted.
     - name: Desktop native dependencies
-      run: sudo apt-get update && sudo apt-get install -y clang llvm libbpf-dev libelf-dev pkg-config
+      run: sudo apt-get update && sudo apt-get install -y clang llvm libbpf-dev libelf-dev pkg-config bubblewrap iproute2 iputils-ping
 
     - name: Build
       run: cargo build --workspace --exclude aivpn-windows --features "aivpn-client/app-routing,aivpn-linux/app-routing" --verbose
@@ -82,6 +82,7 @@ jobs:
         python3 deploy/ci/test-server-entrypoint.py
         python3 deploy/ci/test-openwrt-init.py
         python3 deploy/ci/test-macos-admin-ipc.py
+        python3 deploy/ci/test-macos-install.py
 
     # Разрешение действует только на одноразовом runner, маршруты создаются в новом namespace.
     - name: Prepare network namespace regression tests
@@ -93,6 +94,9 @@ jobs:
           ip -6 route add blackhole 2001:db8::/32
           ip -6 route del blackhole 2001:db8::/32
         '
+
+    - name: Verify session continuity and recovery after link loss
+      run: bash deploy/ci/test-client-reconnect.sh
 
     - name: Run tests
       run: cargo test --locked --workspace --exclude aivpn-windows --features "aivpn-server/management-api,aivpn-server/metrics,aivpn-server/dns,aivpn-server/passive-distribution,aivpn-server/neural,aivpn-client/client-dpi-gate,aivpn-client/app-routing,aivpn-linux/app-routing" --verbose
@@ -231,6 +235,11 @@ jobs:
 
     - name: Helper certificate failure tests
       run: python3 deploy/ci/test-helper-certificate.py
+
+    - name: macOS helper log and connection status tests
+      run: |
+        bash platforms/macos/tests/session-log.sh
+        bash platforms/macos/tests/connection-status.sh
 
     - name: macOS client path tests
       run: python3 deploy/ci/test-macos-client-paths.py

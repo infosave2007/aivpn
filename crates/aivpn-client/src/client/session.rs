@@ -35,17 +35,84 @@ mod rekey_counter_tests {
         .unwrap()
     }
 
-    fn packet(keys: &SessionKeys, mut counter: u64, mdh_len: usize) -> Vec<u8> {
+    fn packet(keys: &SessionKeys, counter: u64, mdh_len: usize) -> Vec<u8> {
+        downlink(keys, counter, mdh_len, InnerType::Data, &[0x45; 20])
+    }
+
+    fn downlink(
+        keys: &SessionKeys,
+        mut counter: u64,
+        mdh_len: usize,
+        kind: InnerType,
+        bytes: &[u8],
+    ) -> Vec<u8> {
         let mut downlink = keys.clone();
         downlink.session_key = keys.session_key_s2c;
         aivpn_common::client_wire::build_random_mdh_packet(
             &downlink,
             &mut counter,
-            &build_inner_packet(InnerType::Data, 0, &[0x45; 20]),
+            &build_inner_packet(kind, 0, bytes),
             None,
             mdh_len,
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn data_liveness_reconnects_when_only_encrypted_keepalives_arrive() {
+        use aivpn_common::data_liveness::{is_gateway_probe, FEATURE};
+        let mut client = client();
+        let keys = crypto::derive_session_keys(&[27; 32], None, &[28; 32]);
+        client.session_keys = Some(keys.clone());
+        let capabilities = ControlPayload::Capabilities {
+            role: 0,
+            features: FEATURE,
+        }
+        .encode()
+        .unwrap();
+        let config = client.config.tun_config.client_network_config().unwrap();
+        let packet = downlink(
+            &keys,
+            0,
+            client.recv_mdh_len,
+            InnerType::Control,
+            &capabilities,
+        );
+        client.receive_and_write_packet(&packet).await.unwrap();
+        let (upload, mut packets) = mpsc::channel(1);
+        let start = Instant::now();
+        let mut attempts = 0;
+        let mut timed_out = false;
+        for second in 1..=55 {
+            let ack = ControlPayload::KeepaliveAck {
+                echo_ts: crypto::current_timestamp_ms(),
+            }
+            .encode()
+            .unwrap();
+            let packet = downlink(&keys, second, client.recv_mdh_len, InnerType::Control, &ack);
+            client.receive_and_write_packet(&packet).await.unwrap();
+            client.bytes_sent.fetch_add(700, Ordering::Relaxed);
+            timed_out = client.data_path_timed_out(
+                start + Duration::from_secs(second),
+                Duration::ZERO,
+                &upload,
+            );
+            if timed_out {
+                break;
+            }
+            if let Ok(probe) = packets.try_recv() {
+                assert!(is_gateway_probe(
+                    &probe,
+                    config.client_ip,
+                    config.server_vpn_ip
+                ));
+                attempts += 1;
+                // Имитируем потерю исключительно ответа DATA. Следующий keepalive дойдет.
+            }
+        }
+        assert_eq!(attempts, 3);
+        assert!(timed_out);
+        assert!(client.recv_window.highest().unwrap() > 30);
     }
 
     #[test]
@@ -469,6 +536,41 @@ mod initial_upload_tests {
 }
 
 impl super::AivpnClient {
+    fn data_path_timed_out(
+        &mut self,
+        now: Instant,
+        rx_silence: Duration,
+        upload: &mpsc::Sender<Vec<u8>>,
+    ) -> bool {
+        use aivpn_common::data_liveness::Action;
+        // При разгрузке в ядро пользовательский процесс не видит полученные DATA.
+        #[cfg(target_os = "linux")]
+        if self.kernel_installed {
+            return false;
+        }
+        if !self.data_plane_proven && !self.data_liveness.peer_supports_echo {
+            return false;
+        }
+        match self
+            .data_liveness
+            .poll(now, self.bytes_sent.load(Ordering::Relaxed), rx_silence)
+        {
+            Action::Probe => {
+                if let Ok(config) = self.config.tun_config.client_network_config() {
+                    let probe = self
+                        .data_liveness
+                        .request(config.client_ip, config.server_vpn_ip);
+                    if upload.try_send(probe).is_ok() {
+                        self.data_liveness.probe_sent(now);
+                    }
+                }
+                false
+            }
+            Action::Reconnect => true,
+            Action::Wait => false,
+        }
+    }
+
     /// Run the client main loop
     pub async fn run(&mut self, shutdown: Arc<AtomicBool>) -> Result<()> {
         let _dns_session = self.dns_proxy_gate.as_ref().map(|gate| gate.session());
@@ -801,13 +903,10 @@ impl super::AivpnClient {
         // (deadline, armed_at, gap) of the pending probe.
         let mut last_watchdog_tick = std::time::Instant::now();
         let mut wake_probe: Option<(Instant, Instant, Duration)> = None;
-        // Reset the DATA-plane liveness markers for THIS connection: they are
-        // struct fields (stamped inside process_decoded) and would otherwise
-        // carry a stale stall over from a previous session.
-        self.last_data_rx = Instant::now();
-        self.upload_at_last_data_rx = self.bytes_sent.load(Ordering::Relaxed);
-        self.data_stall_started = None;
-        self.data_stall_strikes = 0;
+        self.data_liveness = aivpn_common::data_liveness::DataLiveness::new(
+            self.bytes_sent.load(Ordering::Relaxed),
+            rand::random(),
+        );
         self.data_plane_proven = false;
         // First-contact anchor: a rejected/unmatched handshake (e.g. the client's
         // cached bootstrap descriptor doesn't match the server's) gets NO server
@@ -821,18 +920,11 @@ impl super::AivpnClient {
         self.last_tx_ms.store(epoch_ms(), Ordering::Relaxed);
         // A4: rate-limit for the proactive warmup burst below.
         let mut last_warmup = std::time::Instant::now();
-        // Path A carrier-change baseline (iOS/Windows/Linux only — see
-        // probe_underlying_source_ip). `server_ep` is the connected socket's
-        // peer; `underlying_src_ip` is the physical source IP the kernel picks
-        // for it right now. Each watchdog tick re-probes and, on a persistent
-        // change (a real interface handover), forces a reconnect long before
-        // the passive RX-silence threshold would.
-        #[cfg(any(target_os = "ios", target_os = "windows", target_os = "linux"))]
         let server_ep = self.transport.as_ref().and_then(|t| t.peer_addr());
-        #[cfg(any(target_os = "ios", target_os = "windows", target_os = "linux"))]
-        let mut underlying_src_ip = server_ep.and_then(probe_underlying_source_ip);
-        #[cfg(any(target_os = "ios", target_os = "windows", target_os = "linux"))]
-        let mut path_change_strikes: u8 = 0;
+        let mut route = crate::net_change::EndpointRoute::new(
+            server_ep.and_then(crate::net_change::source_address),
+            connect_instant,
+        );
         // Set when the `join_res` select branch consumes upload_task's output,
         // so the teardown below knows it must not poll the handle again.
         let mut upload_joined = false;
@@ -847,51 +939,28 @@ impl super::AivpnClient {
                         stats_task.abort();
                         break Ok(());
                     }
+                    if last_rx != connect_instant {
+                        if let Some((from, to)) = route.check(Instant::now(), || {
+                            server_ep.and_then(crate::net_change::source_address)
+                        }) {
+                            warn!("Underlying source address changed {from} -> {to}, reconnecting");
+                            break Err(Error::Session("underlying interface changed".into()));
+                        }
+                    }
                     if let Some(receipt) = self.mask_receiver.pending() {
                         if let Err(error) = self.send_control(&receipt.control()).await { break Err(error); }
                     }
                     if let Err(error) = self.send_mask_state_offer().await { break Err(error); }
                 }
 
-                // 3b: native OS network-change listener (see net_change.rs).
-                // Best-effort — `None` when unsupported/unavailable, in
-                // which case this branch never fires and the existing
-                // poll-based watchdogs below are the only reconnect trigger
-                // (today's behavior, unchanged). When it DOES fire, react
-                // immediately instead of waiting the 5-10s+ these watchdogs
-                // need to notice the same change passively.
                 _ = async {
                     match self.config.network_change_notify.as_ref() {
                         Some(n) => n.notified().await,
                         None => std::future::pending::<()>().await,
                     }
                 } => {
-                    // The Linux listener subscribes to LINK + IPv4/IPv6 IFADDR
-                    // groups, so bringing up OUR OWN tun (link up + its v4 addr
-                    // + kernel-assigned v6 link-local) emits exactly those
-                    // events every connect. Reacting to them would tear the
-                    // session down microseconds after the init handshake goes
-                    // out — before the server reply can arrive — and each retry
-                    // rebuilds the tun, re-emitting the events: an unbreakable
-                    // reconnect loop that never establishes. Only honor the
-                    // signal once the tunnel is actually up (≥1 authenticated
-                    // RX advanced last_rx off connect_instant); until then the
-                    // burst is self-inflicted setup churn — drain and ignore it.
-                    // A genuine change during the pre-establishment window is
-                    // still covered by the handshake-fallback path and the
-                    // poll-based carrier-change watchdog below.
-                    if !crate::net_change::has_foreign_pending_change() {
-                        tracing::debug!(
-                            "Network-change notification belongs to the client TUN; ignoring"
-                        );
-                    } else if last_rx == connect_instant {
-                        tracing::debug!(
-                            "Network-change event during connection setup — \
-                             ignoring self-inflicted tun churn (tunnel not yet established)"
-                        );
-                    } else {
-                        warn!("Native network-change event detected — reconnecting immediately");
-                        break Err(Error::Session("network change detected".into()));
+                    if crate::net_change::has_foreign_pending_change() {
+                        route.notified(Instant::now());
                     }
                 }
 
@@ -946,45 +1015,6 @@ impl super::AivpnClient {
                     #[cfg(target_os = "linux")]
                     self.kernel_push_tags(false);
 
-                    // Path A: proactive reconnect on a real carrier/interface
-                    // handover (iOS/Windows/Linux; Android and macOS use their
-                    // OS path callbacks). Only armed once the session is
-                    // ESTABLISHED (a ServerHello was processed) so a carrier
-                    // change DURING the initial handshake is left to the
-                    // first-contact timeout below. Requires TWO consecutive
-                    // disagreeing probes (~5-10 s) so a momentary route flap
-                    // mid-handover — or a transient dual-stack source flip —
-                    // does not reconnect prematurely.
-                    #[cfg(any(target_os = "ios", target_os = "windows", target_os = "linux"))]
-                    if self.ever_connected.load(Ordering::Relaxed) {
-                        if let (Some(server), Some(baseline)) = (server_ep, underlying_src_ip) {
-                            match probe_underlying_source_ip(server) {
-                                Some(now_ip) if now_ip != baseline => {
-                                    path_change_strikes = path_change_strikes.saturating_add(1);
-                                    if path_change_strikes >= 2 {
-                                        warn!(
-                                            "Underlying source address changed {} -> {} — \
-                                             carrier/interface handover, reconnecting",
-                                            baseline, now_ip
-                                        );
-                                        break Err(Error::Session(
-                                            "underlying interface changed".into(),
-                                        ));
-                                    }
-                                }
-                                // Back on the baseline path — clear a transient strike.
-                                Some(_) => path_change_strikes = 0,
-                                // No route right now (interface mid-handover): don't
-                                // count it as a change, wait for a definitive new IP.
-                                None => {}
-                            }
-                        } else if underlying_src_ip.is_none() {
-                            // Baseline was unavailable at loop start (probe failed
-                            // then). Establish it now so later ticks have a reference.
-                            underlying_src_ip = server_ep.and_then(probe_underlying_source_ip);
-                        }
-                    }
-
                     // A4 asymmetric silence detection. 45 s stays the ceiling
                     // for an idle uplink, but when we are actively SENDING
                     // (keepalives flow every interval) and the server has gone
@@ -1020,68 +1050,10 @@ impl super::AivpnClient {
                         break Err(Error::Session("RX silence timeout".into()));
                     }
 
-                    // Data-plane watchdog: clocked on DATA delivered to the
-                    // TUN/proxy, not on any decode — a downlink where only
-                    // keepalive-acks / KeyRotate retransmits still
-                    // authenticate is DEAD for the user and must reconnect in
-                    // tens of seconds (see `data_watchdog_verdict`). Skipped
-                    // while kernel RX offload is active: in-kernel-consumed
-                    // DATA never reaches process_decoded, so user-space data
-                    // liveness would be a false negative there.
-                    #[cfg(target_os = "linux")]
-                    let data_watchdog_active = !self.kernel_installed;
-                    #[cfg(not(target_os = "linux"))]
-                    let data_watchdog_active = true;
-                    if data_watchdog_active {
-                        let uploaded_total = self.bytes_sent.load(Ordering::Relaxed);
-                        let data_up_since =
-                            uploaded_total.saturating_sub(self.upload_at_last_data_rx);
-                        if data_up_since > 0 && self.data_stall_started.is_none() {
-                            self.data_stall_started = Some(Instant::now());
-                        }
-                        let stalled_for = if self.data_plane_proven {
-                            self.data_stall_started.map(|t| t.elapsed())
-                        } else {
-                            // Data plane never proven this session —
-                            // unanswerable TUN junk must not condemn a
-                            // healthy idle tunnel.
-                            None
-                        };
-                        let verdict = data_watchdog_verdict(stalled_for, data_up_since);
-                        let stall_pending = verdict.is_some();
-                        if let Some(reason) =
-                            data_stall_confirmed(&mut self.data_stall_strikes, verdict)
-                        {
-                            warn!(
-                                "{}: {} bytes of uplink data unanswered for {:?} \
-                                 (no downlink data for {:?}) — reconnecting",
-                                reason,
-                                data_up_since,
-                                stalled_for.unwrap_or_default(),
-                                self.last_data_rx.elapsed(),
-                            );
-                            // Liveness: a sticky mask that keeps stalling quickly
-                            // gets abandoned so AUTO can explore a different one.
-                            crate::bootstrap_cache::note_data_stall_and_maybe_explore(
-                                session_established,
-                            );
-                            break Err(Error::Session(format!("{reason} — reconnecting")));
-                        }
-                        // Window wash: the stall never reached the byte
-                        // threshold — background junk, not a dead downlink.
-                        // Forget it so trickle can never accumulate into a
-                        // false positive (see DATA_STALL_WINDOW). Never wash
-                        // while a strike is pending confirmation, or the
-                        // reset would erase the very stall the next tick must
-                        // re-observe.
-                        if !stall_pending
-                            && self
-                                .data_stall_started
-                                .is_some_and(|t| t.elapsed() >= DATA_STALL_WINDOW)
-                        {
-                            self.data_stall_started = None;
-                            self.upload_at_last_data_rx = uploaded_total;
-                        }
+                    if self.data_path_timed_out(tick_now, last_rx.elapsed(), &tun_to_udp_tx) {
+                        warn!("DATA-пробы до VPN-шлюза остались без ответа, переподключаемся");
+                        crate::bootstrap_cache::note_data_stall_and_maybe_explore(session_established);
+                        break Err(Error::Session("DATA liveness probes timed out".into()));
                     }
                     // First-contact fast fail: no server packet AT ALL since
                     // connect (last_rx unmoved) within the handshake window means
@@ -1632,6 +1604,13 @@ impl super::AivpnClient {
                 if ip_payload.is_empty() || (ip_payload[0] >> 4 != 4 && ip_payload[0] >> 4 != 6) {
                     return Err(Error::InvalidPacket("Invalid IP version in payload"));
                 }
+                if self
+                    .data_liveness
+                    .receive_reply(&ip_payload, self.bytes_sent.load(Ordering::Relaxed))
+                    != aivpn_common::data_liveness::Reply::Application
+                {
+                    return Ok(());
+                }
                 if self.mgmt.on_diagnostic_packet(&ip_payload) {
                     // Проба уже учтена измерителем и не является пакетом приложения.
                 } else if self.config.control_only {
@@ -1656,12 +1635,8 @@ impl super::AivpnClient {
                 }
                 self.bytes_received
                     .fetch_add(ip_payload.len() as u64, Ordering::Relaxed);
-                // DATA-plane liveness stamp: only here — control traffic must
-                // not mask a dead data downlink (see `data_watchdog_verdict`).
-                self.last_data_rx = Instant::now();
-                self.upload_at_last_data_rx = self.bytes_sent.load(Ordering::Relaxed);
-                self.data_stall_started = None;
-                self.data_stall_strikes = 0;
+                self.data_liveness
+                    .received_data(self.bytes_sent.load(Ordering::Relaxed));
                 if !self.data_plane_proven {
                     // FIX (Jul 15): remember the mask that just carried real DATA so
                     // AUTO-mode reconnects reuse it instead of re-deriving (and

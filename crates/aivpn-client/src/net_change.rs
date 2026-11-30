@@ -1,29 +1,140 @@
-//! Native OS network-change listener (3b).
-//!
-//! Best-effort push notification for "the OS just reported a network
-//! interface/address change" (Wi-Fi switch, cable unplug, new default
-//! route), so the client's reconnect path can react in milliseconds instead
-//! of waiting on the poll-based watchdogs in `client.rs` (RX-silence tick is
-//! 5 s; the underlying-source-IP carrier-change probe additionally needs two
-//! consecutive disagreeing ticks, ~5-10 s).
-//!
-//! `spawn()` starts a platform-specific OS-level listener ONCE for the whole
-//! process lifetime and returns a shared [`tokio::sync::Notify`] handle. The
-//! same handle is threaded into every `AivpnClient::run()` call across
-//! reconnects (via `ClientConfig::network_change_notify`) so a single OS
-//! registration serves the entire process, not one per connection attempt.
-//!
-//! Deliberately best-effort and non-fatal: if the platform listener can't be
-//! started (unsupported platform, permission denied, syscall failure), the
-//! `Option` is `None` and callers fall back to the existing poll-based
-//! watchdog behavior — this is a latency optimization, not a correctness
-//! dependency.
-//!
-//! macOS already gets equivalent behavior from `NWPathMonitor` in the native
-//! GUI/core layer (outside this crate) — no listener is added here for it.
+//! Уведомления ОС ускоряют проверку маршрута до самого сервера.
+//! Локальный адрес определяется без отправки пакетов. Запасной интерфейс,
+//! обновление DHCP и создание TUN сами по себе не требуют новой сессии.
 
 use std::sync::Arc;
 use tokio::sync::Notify;
+
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+const ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const HANDOVER_CONFIRMATION: Duration = Duration::from_secs(1);
+
+pub(crate) struct EndpointRoute {
+    source: Option<IpAddr>,
+    candidate: Option<(IpAddr, Instant)>,
+    next_check: Instant,
+}
+
+impl EndpointRoute {
+    pub(crate) fn new(source: Option<IpAddr>, now: Instant) -> Self {
+        Self {
+            source,
+            candidate: None,
+            next_check: now + ROUTE_POLL_INTERVAL,
+        }
+    }
+
+    pub(crate) fn notified(&mut self, now: Instant) {
+        self.next_check = now;
+    }
+
+    /// Вызывается на такте сессии. Серия уведомлений дает максимум одну
+    /// локальную проверку за такт и не сокращает время подтверждения.
+    pub(crate) fn check(
+        &mut self,
+        now: Instant,
+        probe: impl FnOnce() -> Option<IpAddr>,
+    ) -> Option<(IpAddr, IpAddr)> {
+        if now < self.next_check {
+            return None;
+        }
+        self.next_check = now + ROUTE_POLL_INTERVAL;
+        let current = probe();
+        match (self.source, current) {
+            (Some(before), Some(after)) if before != after => {
+                let since = match self.candidate {
+                    Some((address, since)) if address == after => since,
+                    _ => now,
+                };
+                if now.duration_since(since) >= HANDOVER_CONFIRMATION {
+                    self.source = Some(after);
+                    self.candidate = None;
+                    return Some((before, after));
+                }
+                self.candidate = Some((after, since));
+                self.next_check = since + HANDOVER_CONFIRMATION;
+            }
+            _ => {
+                if self.source.is_none() {
+                    self.source = current;
+                }
+                self.candidate = None;
+            }
+        }
+        None
+    }
+}
+
+/// connect у UDP-сокета выбирает маршрут, но не отправляет датаграмму.
+pub(crate) fn source_address(peer: SocketAddr) -> Option<IpAddr> {
+    let bind = if peer.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = std::net::UdpSocket::bind(bind).ok()?;
+    socket.connect(peer).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+#[cfg(test)]
+mod endpoint_route_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    const WIFI: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+    const CELL: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+    const LAN: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2));
+
+    #[test]
+    fn unrelated_events_and_a_transient_handover_keep_the_session() {
+        let now = Instant::now();
+        let mut route = EndpointRoute::new(Some(WIFI), now);
+        for (ms, observed) in [(0, WIFI), (1, CELL), (2, CELL), (3, WIFI), (1200, WIFI)] {
+            let t = now + Duration::from_millis(ms);
+            route.notified(t);
+            assert_eq!(route.check(t, || Some(observed)), None);
+        }
+    }
+
+    #[test]
+    fn a_persistent_handover_reconnects_once_even_without_os_events() {
+        let t = Instant::now() + ROUTE_POLL_INTERVAL;
+        let mut route = EndpointRoute::new(Some(WIFI), t - ROUTE_POLL_INTERVAL);
+        assert_eq!(route.check(t, || Some(CELL)), None);
+        assert_eq!(
+            route.check(t + HANDOVER_CONFIRMATION, || Some(CELL)),
+            Some((WIFI, CELL))
+        );
+        assert_eq!(
+            route.check(t + ROUTE_POLL_INTERVAL * 2, || Some(CELL)),
+            None
+        );
+    }
+
+    #[test]
+    fn missing_route_and_different_candidates_cannot_confirm_a_handover() {
+        let now = Instant::now();
+        let mut route = EndpointRoute::new(None, now);
+        for (sec, observed) in [
+            (0, Some(WIFI)),
+            (1, Some(CELL)),
+            (2, None),
+            (3, Some(CELL)),
+            (4, Some(LAN)),
+        ] {
+            let t = now + Duration::from_secs(sec);
+            route.notified(t);
+            assert_eq!(route.check(t, || observed), None);
+        }
+        assert_eq!(
+            route.check(now + Duration::from_secs(5), || Some(LAN)),
+            Some((WIFI, LAN))
+        );
+    }
+}
 
 /// Tell the listener which interface index belongs to the client's own TUN
 /// device, so its own tunnel setup is not mistaken for the network moving.
@@ -478,8 +589,7 @@ mod windows_impl {
         if pending.len() < MAX_PENDING_IFINDICES {
             pending.push(changed_ifindex);
         } else {
-            // Keep conservative behavior if OS notifications outpace the
-            // session loop: an unattributed event must still reconnect.
+            // При переполнении проверяем текущий маршрут до сервера один раз.
             pending.clear();
             pending.push(None);
         }

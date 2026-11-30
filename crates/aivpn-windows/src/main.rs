@@ -31,6 +31,17 @@ mod ui_tests;
 mod views;
 mod vpn_manager;
 
+#[cfg(not(test))]
+use dirs::data_local_dir as local_data_dir;
+
+#[cfg(test)]
+fn local_data_dir() -> Option<std::path::PathBuf> {
+    thread_local! {
+        static DIRECTORY: tempfile::TempDir = tempfile::tempdir().expect("test profile directory");
+    }
+    Some(DIRECTORY.with(|dir| dir.path().to_owned()))
+}
+
 #[cfg(not(windows))]
 fn main() {}
 
@@ -68,7 +79,7 @@ fn run_gui() -> std::process::ExitCode {
     };
 
     // Write startup marker before run_native so panics inside it also leave a trace
-    let startup_log = dirs::data_local_dir().map(|d| d.join("AIVPN").join("startup.log"));
+    let startup_log = crate::local_data_dir().map(|d| d.join("AIVPN").join("startup.log"));
     if let Some(ref p) = startup_log {
         let _ = std::fs::create_dir_all(p.parent().unwrap_or(p));
         let _ = std::fs::write(p, "=== AIVPN starting ===\n");

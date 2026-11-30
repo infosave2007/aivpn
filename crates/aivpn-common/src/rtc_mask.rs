@@ -176,6 +176,13 @@ impl RtcMask {
         Ok(result)
     }
 
+    pub(crate) fn remote_media(&self) -> Option<crate::rtc_carrier::MediaSource> {
+        Some(crate::rtc_carrier::MediaSource {
+            ssrc: self.remote.as_ref()?.ssrc,
+            turn: self.turn.is_some(),
+        })
+    }
+
     pub fn parameters(&self) -> RtcParameters {
         self.parameters.clone()
     }
