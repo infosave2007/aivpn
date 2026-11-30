@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.3.2] - 2026-11-30
 
 ### Fixed
 
@@ -9,11 +9,19 @@
 - **Windows** - closing the status pipe no longer crashes the client during reconnect. The GUI keeps reading statuses after localized command output. The installer accepts legacy Program Files directories with the Windows TrustedInstaller write permission.
 - **Network changes** - unrelated interface updates and brief route changes no longer restart a healthy desktop session. iOS confirms a sustained change, and OpenWrt leaves WAN recovery to the running client.
 - **macOS diagnostics** - the helper preserves up to 1 MiB of previous client logs in `client.log.previous`, with owner-only permissions. Connection status uses the current session.
-- **Administration** - the web proxy forwards streamed DELETE bodies without a declared length and preserves empty responses. OpenWrt verifies the source release archive against its SHA-256 checksum.
+- **Administration** - the web proxy forwards streamed DELETE bodies without a declared length and preserves empty responses. OpenWrt verifies the source archive of the release against its SHA-256 checksum.
 - **Queued traffic** - a mask change preserves queued downlink packets and applies the new profile before sending them.
 - **Mobile administration** - stopping or replacing an Android or iOS session clears its role and cancels its pending administrative requests.
 - **Desktop profiles and installation** - Linux reports errors when saving profiles, settings and autostart. Windows retains saved profiles it cannot currently decrypt. The macOS installer preserves diagnostics and checks that its helper starts.
 - **Linux kernel module** - DKMS scripts handle partial registrations and report unload failures when removing the module.
+- **WebRTC masks under load** - a burst of downlink packets no longer closes DTLS-based masks such as `webrtc_sberjazz_v1`. A fast download could stall for up to 30 seconds and end in a reconnect on 1.3.0 and 1.3.1 servers.
+- **Older servers** - a client connected to a 1.3.1 or older server reconnects when downlink data stops for two probe rounds while keepalives still arrive, instead of staying on a tunnel that carries no data.
+- **macOS upgrade** - the installer stops a helper that an older installer started outside launchd, re-enables a disabled service and no longer aborts on a slow service stop.
+- **Saved profiles** - Linux and Windows keep an unreadable profile or settings file as `<name>.unreadable-<time>` instead of overwriting it on the next save. Linux saves profiles in folders that do not accept `chmod`.
+
+### Security
+
+- **`curve25519-dalek` 5.1.0** - updates the 5.x line to the release that fixes scalar multiplication in the AVX-512 backend (RUSTSEC-2026-0620). Version 4.1.3, used for X25519 and Ed25519 signatures, selects that backend only when built with a nightly compiler, and AIVPN builds use stable.
 
 ## [1.3.1] - 2026-11-26
 
