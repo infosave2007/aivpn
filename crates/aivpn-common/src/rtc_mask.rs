@@ -39,6 +39,8 @@ pub const fn carrier_overhead(turn: bool) -> usize {
     (reserve + 3) / 4 * 4
 }
 const QUEUE: usize = 64;
+// Наступившие таймеры, обработанные за одну выдачу: после записи RTP их обычно два.
+const DUE_TIMEOUTS: usize = 8;
 const HANDSHAKE_TIME: Duration = Duration::from_secs(10);
 const HANDSHAKE_BYTES: usize = 128 * 1024;
 
@@ -443,9 +445,20 @@ impl RtcMask {
     fn drain(&mut self, now: Instant) -> Result<()> {
         // Каждое изменение Rtc завершается Output::Timeout. Ограничение также
         // защищает актор от бесконечного цикла внутри протокольного движка.
+        let mut due_timeouts = 0;
         for _ in 0..256 {
             match self.rtc.poll_output().map_err(rtc_error)? {
                 Output::Timeout(deadline) => {
+                    // Пейсер str0m отдает записанный RTP только после таймера.
+                    // Если срок уже наступил, отложенный таймер копит серию
+                    // записей, и она выходит разом сверх QUEUE.
+                    if self.configured && deadline <= now && due_timeouts < DUE_TIMEOUTS {
+                        due_timeouts += 1;
+                        self.rtc
+                            .handle_input(Input::Timeout(now))
+                            .map_err(rtc_error)?;
+                        continue;
+                    }
                     self.deadline = deadline.max(now + Duration::from_millis(1));
                     return Ok(());
                 }
@@ -817,6 +830,57 @@ mod tests {
         assert!(left
             .send(&vec![0; 1380], start + Duration::from_secs(11))
             .is_err());
+    }
+
+    #[test]
+    fn a_burst_of_writes_between_polls_keeps_the_engine_open() {
+        // Актор сервера пишет очередь downlink подряд, не дожидаясь таймера.
+        // Пакеты должны выходить сразу, а не копиться в str0m до общей выдачи.
+        let start = Instant::now();
+        let (mut left, mut right) = pair(start, false);
+        let mut wire = VecDeque::<(bool, Vec<u8>)>::new();
+        let mut now = start;
+        for step in 0..10_000 {
+            now = start + Duration::from_millis(step);
+            while let Some((to_right, bytes)) = wire.pop_front() {
+                let peer = if to_right { &mut right } else { &mut left };
+                peer.receive(&bytes, now).unwrap();
+            }
+            for (index, peer) in [&mut left, &mut right].into_iter().enumerate() {
+                for bytes in peer.poll(now).unwrap().wire {
+                    wire.push_back((index == 0, bytes));
+                }
+            }
+            if left.connected() && right.connected() && wire.is_empty() && step > 100 {
+                break;
+            }
+        }
+        assert!(left.connected() && right.connected());
+
+        let mut sent = 0u32;
+        for index in 0..200u32 {
+            match right.send(&index.to_be_bytes(), now) {
+                Ok(()) => sent += 1,
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("Запись отклонена: {error}"),
+            }
+        }
+        assert!(sent >= 32, "Отправлено только {sent} пакетов");
+        let later = now + Duration::from_millis(5);
+        let burst = right.poll(later).unwrap().wire;
+        assert!(burst.len() >= sent as usize && burst.len() <= QUEUE);
+        let mut received = Vec::new();
+        for bytes in burst {
+            left.receive(&bytes, later).unwrap();
+            received.extend(left.poll(later).unwrap().payloads);
+        }
+        let expected: Vec<Vec<u8>> = (0..sent)
+            .map(|index| index.to_be_bytes().to_vec())
+            .collect();
+        assert_eq!(received, expected);
+        // Следующая серия после выдачи тоже проходит.
+        right.send(b"after", later).unwrap();
+        assert!(!right.poll(later).unwrap().wire.is_empty());
     }
 
     #[test]
