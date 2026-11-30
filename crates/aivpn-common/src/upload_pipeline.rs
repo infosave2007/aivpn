@@ -478,11 +478,26 @@ async fn send_data_with_control(
 /// caller is expected to `.abort()` the task when the session ends.
 pub async fn run_upload_loop(
     rx: &mut mpsc::Receiver<Vec<u8>>,
+    control_rx: Option<&mut mpsc::Receiver<ControlPayload>>,
+    transport: &Arc<dyn DatagramTransport>,
+    enc: &mut impl PacketEncryptor,
+    config: &UploadConfig,
+    inspector: Option<&mut dyn OutboundInspector>,
+) -> Result<()> {
+    run_upload_loop_with_dequeue(rx, control_rx, transport, enc, config, inspector, || {}).await
+}
+
+/// Upload loop variant that notifies a local producer when it drains the
+/// bounded input channel, allowing the SOCKS5 smoltcp stack to retry queued
+/// TCP ACK/window-update packets as soon as channel capacity is released.
+pub async fn run_upload_loop_with_dequeue(
+    rx: &mut mpsc::Receiver<Vec<u8>>,
     mut control_rx: Option<&mut mpsc::Receiver<ControlPayload>>,
     transport: &Arc<dyn DatagramTransport>,
     enc: &mut impl PacketEncryptor,
     config: &UploadConfig,
     mut inspector: Option<&mut dyn OutboundInspector>,
+    mut on_dequeue: impl FnMut() + Send,
 ) -> Result<()> {
     if inspector.is_some() {
         transport.observe_wire();
@@ -576,7 +591,7 @@ pub async fn run_upload_loop(
             // Пакеты данных обрабатываются ограниченными сериями.
             _ = readiness_poll.tick(), if !enc.data_ready() || !transport.mask_data_ready() => {}
 
-            maybe_pkt = data_queue.next(rx), if pending_data.is_none() && enc.data_ready() && transport.mask_data_ready() => {
+            maybe_pkt = data_queue.next_with(rx, &mut on_dequeue), if pending_data.is_none() && enc.data_ready() && transport.mask_data_ready() => {
                 let pkt_data = match maybe_pkt {
                     Some(p) => p,
                     None => return Err(Error::Channel("TUN->UDP channel closed".into())),
@@ -626,7 +641,7 @@ pub async fn run_upload_loop(
                 for _ in 0..config.burst_size {
                     drain_pending_control(&mut control_rx, transport, enc).await?;
                     if !enc.data_ready() || !transport.mask_data_ready() { break; }
-                    match data_queue.try_next(rx) {
+                    match data_queue.try_next_with(rx, &mut on_dequeue) {
                         Ok(pkt) => {
                             if !enc.data_active(&pkt) { continue; }
                             if !enc.data_ready() || !transport.mask_data_ready() {
