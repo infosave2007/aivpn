@@ -185,6 +185,11 @@ impl TurnMask {
                 .all(|end| end.is_some_and(|end| end > now))
     }
 
+    /// Bounded queue depths used by RTC backpressure preflight.
+    pub(crate) fn queue_state(&self, now: Instant) -> (bool, usize, usize) {
+        (self.ready(now), self.pending.len(), self.wire.len())
+    }
+
     pub fn relayed_addr(&self) -> SocketAddr {
         self.relayed
     }
@@ -596,6 +601,20 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn queue_state_reports_full_pending_backpressure_without_growth() {
+        let now = Instant::now();
+        let (mut client, _) = pair(now);
+        for _ in 0..QUEUE {
+            client.send(&[0x80; 32], now).unwrap();
+        }
+        assert_eq!(client.queue_state(now), (false, QUEUE, 1));
+        assert!(client
+            .send(&[0x81; 32], now)
+            .is_err_and(|error| matches!(error, Error::Io(ref io) if io.kind() == std::io::ErrorKind::WouldBlock)));
+        assert_eq!(client.queue_state(now), (false, QUEUE, 1));
     }
 
     fn exchange(left: &mut TurnMask, right: &mut TurnMask, now: Instant) -> HashSet<u16> {

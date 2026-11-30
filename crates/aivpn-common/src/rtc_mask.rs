@@ -305,14 +305,18 @@ impl RtcMask {
 
     pub fn poll(&mut self, now: Instant) -> Result<RtcMaskOutput> {
         self.ensure_open(now)?;
-        self.poll_turn(now)?;
+        if self.wire.is_empty() {
+            self.poll_turn(now)?;
+        }
         if self.configured && self.deadline <= now {
             self.rtc
                 .handle_input(Input::Timeout(now))
                 .map_err(rtc_error)?;
             self.drain(now)?;
         }
-        self.poll_turn(now)?;
+        if self.wire.is_empty() {
+            self.poll_turn(now)?;
+        }
         Ok(RtcMaskOutput {
             wire: self.wire.drain(..).collect(),
             payloads: self.payloads.drain(..).collect(),
@@ -434,9 +438,31 @@ impl RtcMask {
     }
 
     fn drain(&mut self, now: Instant) -> Result<()> {
-        // Каждое изменение Rtc завершается Output::Timeout. Ограничение также
-        // защищает актор от бесконечного цикла внутри протокольного движка.
+        // Yield bounded batches to the outer UDP adapter instead of failing
+        // the RTC session when the TURN or wire queue is temporarily full.
         for _ in 0..256 {
+            if self.wire.len() >= QUEUE || (self.turn.is_some() && !self.wire.is_empty()) {
+                self.deadline = now + Duration::from_millis(1);
+                return Ok(());
+            }
+            if let Some(turn) = self.turn.as_ref() {
+                let (turn_ready, pending_depth, wire_depth) = turn.queue_state(now);
+                if wire_depth >= QUEUE || (!turn_ready && pending_depth >= QUEUE) {
+                    if self.configured {
+                        self.poll_turn(now)?;
+                    }
+                    self.deadline = if !self.wire.is_empty() {
+                        now + Duration::from_millis(1)
+                    } else {
+                        self.turn
+                            .as_ref()
+                            .and_then(TurnMask::deadline)
+                            .unwrap_or(now + Duration::from_millis(1))
+                            .max(now + Duration::from_millis(1))
+                    };
+                    return Ok(());
+                }
+            }
             match self.rtc.poll_output().map_err(rtc_error)? {
                 Output::Timeout(deadline) => {
                     self.deadline = deadline.max(now + Duration::from_millis(1));
@@ -446,12 +472,15 @@ impl RtcMask {
                     if let Some(turn) = self.turn.as_mut() {
                         match turn.send(&packet.contents, now) {
                             Err(Error::Io(error))
-                                if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                                if error.kind() == std::io::ErrorKind::WouldBlock =>
+                            {
+                                return Err(Error::Io(error));
+                            }
                             result => result?,
                         }
                         continue;
                     }
-                    if packet.contents.len() > WIRE_BUDGET || self.wire.len() >= QUEUE {
+                    if packet.contents.len() > WIRE_BUDGET {
                         return Err(Error::InvalidPacket("Превышен бюджет выхода RTC"));
                     }
                     self.wire.push_back(packet.contents.to_vec());
@@ -465,10 +494,14 @@ impl RtcMask {
                 Output::Event(_) => {}
             }
         }
-        Err(Error::InvalidPacket("RTC не возвращает срок ожидания"))
+        self.deadline = now + Duration::from_millis(1);
+        Ok(())
     }
 
     fn poll_turn(&mut self, now: Instant) -> Result<()> {
+        if !self.wire.is_empty() {
+            return Ok(());
+        }
         let Some(turn) = self.turn.as_mut() else {
             return Ok(());
         };
@@ -529,6 +562,67 @@ mod tests {
     use super::*;
     use std::collections::{HashSet, VecDeque};
     use std::time::Duration;
+
+    #[test]
+    fn turn_wire_backpressure_yields_and_resumes_without_dropping_media() {
+        let start = Instant::now();
+        let a = "192.0.2.1:50000".parse().unwrap();
+        let b = "192.0.2.2:443".parse().unwrap();
+        let mut left = RtcMask::new_turn(false, a, b, b, "turn.example", start).unwrap();
+        let mut right = RtcMask::new_turn(true, b, a, b, "turn.example", start).unwrap();
+        left.negotiate(&right.parameters(), start).unwrap();
+        right.negotiate(&left.parameters(), start).unwrap();
+        let mut wire = VecDeque::<(bool, Vec<u8>)>::new();
+        let mut connected_at = None;
+        for step in 0..10_000 {
+            let now = start + Duration::from_millis(step);
+            while let Some((to_right, packet)) = wire.pop_front() {
+                if to_right {
+                    right.receive(&packet, now).unwrap();
+                } else {
+                    left.receive(&packet, now).unwrap();
+                }
+            }
+            for (index, peer) in [&mut left, &mut right].into_iter().enumerate() {
+                let output = peer.poll(now).unwrap();
+                for packet in output.wire {
+                    wire.push_back((index == 0, packet));
+                }
+            }
+            if left.connected() && right.connected() {
+                connected_at = Some(now);
+                break;
+            }
+        }
+        let now = connected_at.expect("TURN/ICE/DTLS handshake did not complete")
+            + Duration::from_millis(1);
+        let turn = left.turn.as_mut().expect("TURN is configured");
+        assert!(turn.ready(now));
+        for _ in 0..QUEUE {
+            turn.send(&[0x80; 32], now).unwrap();
+        }
+        assert_eq!(turn.queue_state(now), (true, 0, QUEUE));
+
+        let expected = vec![42; MAX_INNER];
+        left.send(&expected, now).unwrap();
+        let mut received = Vec::new();
+        for step in 1..=1000 {
+            let tick = now + Duration::from_millis(step);
+            let output = left.poll(tick).unwrap();
+            for packet in output.wire {
+                right.receive(&packet, tick).unwrap();
+            }
+            let output = right.poll(tick).unwrap();
+            received.extend(output.payloads);
+            for packet in output.wire {
+                left.receive(&packet, tick).unwrap();
+            }
+            if received.iter().any(|packet| packet == &expected) {
+                break;
+            }
+        }
+        assert_eq!(received, vec![expected]);
+    }
 
     #[test]
     fn boundary_payloads_fit_both_directions_before_and_after_rtcp_reports() {
