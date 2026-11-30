@@ -242,6 +242,8 @@ proxy.all('/*', requireReadAccess(), async (c) => {
 
   const method = c.req.method
   const body = method === 'GET' || method === 'HEAD' ? null : c.req.raw.body
+  // Без тела заявленная длина заставила бы демон ждать байты, которых не будет.
+  if (!body) delete forwardHeaders['content-length']
   // У DELETE без Content-Length клиент Node не включает передачу по частям автоматически.
   if (body && method === 'DELETE' && !forwardHeaders['content-length']) {
     forwardHeaders['transfer-encoding'] = 'chunked'
