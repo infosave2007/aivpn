@@ -4,10 +4,14 @@ PKG_NAME:=aivpn
 PKG_VERSION:=1.3.1
 PKG_RELEASE:=2
 
-PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
-PKG_SOURCE_URL:=https://codeload.github.com/infosave2007/aivpn/tar.gz/refs/tags
-PKG_SOURCE_URL_FILE:=v$(PKG_VERSION)
-PKG_HASH:=6b6fee01e490864dfc3118462ac6d83e2921dc75754ed25a10fc436525b7aa01
+# Архив тега содержит этот рецепт и не может хранить собственный хеш.
+# Источник закреплен на коммите выпуска, сделанном до изменения рецепта.
+PKG_SOURCE_URL:=https://codeload.github.com/infosave2007/aivpn/tar.gz
+PKG_SOURCE_URL_FILE:=bf0c7b735bd3d2e6508ea182386f339a11e59638
+PKG_SOURCE:=$(PKG_NAME)-$(PKG_SOURCE_URL_FILE).tar.gz
+PKG_HASH:=fc1d0f9112f0b667cbe5ce63bb0371dcb1a4130ea968321415c74db3db5e00fb
+# Архив коммита распаковывается в каталог aivpn-<коммит>.
+PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_SOURCE_URL_FILE)
 
 PKG_BUILD_DEPENDS:=rust/host
 PKG_BUILD_PARALLEL:=1
