@@ -144,13 +144,64 @@ pub static ACTIVE_SESSION: Mutex<Option<Arc<SessionRuntime>>> = Mutex::new(None)
 /// descriptor yet), then upgrades to covert once the server pushes one.
 pub static BOOTSTRAP_DESCRIPTORS: Mutex<Vec<BootstrapDescriptor>> = Mutex::new(Vec::new());
 
-/// The `server_key` of the last session. The descriptor store above is
+/// Scope of the last session: the `server_key` and a fingerprint of the
+/// client PSK (see [`enter_session_scope`]). The descriptor store above is
 /// process-global and survives internal reconnects, but descriptors are
 /// server-specific — so when the user switches to a DIFFERENT server/profile we
 /// must clear the store, otherwise server A's rotated descriptors would shape
 /// the handshake to server B (covertness inversion + possible opening-packet
 /// mis-frame). See review M2.
 pub static LAST_SERVER_KEY: Mutex<Option<[u8; 32]>> = Mutex::new(None);
+
+/// Starts a session for `server_key` and the client `psk`, resetting the
+/// process-global descriptor, sticky-mask and streak state when the previous
+/// session belonged to another server or another client of the same server.
+///
+/// Bootstrap candidates are derived per PSK, and the server pins a session to
+/// the candidate it derives for that client: the handshake tag does not depend
+/// on the mask, so a sticky mask proven for client A of a server still passes
+/// the handshake of client B, but the server then reads B's data under its own
+/// candidate and rejects B's RTC offer. Control traffic flows while not one
+/// data packet does. Returns true when the scope changed.
+pub fn enter_session_scope(server_key: &[u8; 32], psk: Option<&[u8; 32]>) -> bool {
+    let mut hasher = blake3::Hasher::new_derive_key("aivpn mobile session scope v1");
+    hasher.update(server_key);
+    match psk {
+        Some(psk) => {
+            hasher.update(&[1]);
+            hasher.update(psk);
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+    let scope = *hasher.finalize().as_bytes();
+    let mut last = LAST_SERVER_KEY.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_ref() == Some(&scope) {
+        return false;
+    }
+    if let Ok(mut descriptors) = BOOTSTRAP_DESCRIPTORS.lock() {
+        descriptors.clear();
+    }
+    // §M1: the sticky-mask state is just as scoped as the descriptors — a mask
+    // proven to pass DATA for one server and client (and its stall /
+    // handshake-fail streaks) says nothing about another. Leaking it across a
+    // profile switch made the first attempts reuse the old mask instead of
+    // resolving fresh, and let stale streaks trip the fallback/abandon logic.
+    *LAST_GOOD_MASK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    DATA_STALL_STREAK.store(0, Ordering::Relaxed);
+    DATA_EXPLORATION_ROUND.store(0, Ordering::Relaxed);
+    HANDSHAKE_FAIL_STREAK.store(0, Ordering::Relaxed);
+    // The descriptor verdict is server-scoped for exactly the same reason. It is
+    // sticky for the whole PROCESS by design (the server re-pushes descriptors
+    // every session, so a one-shot clear would be refilled), but "server A's
+    // descriptors are unusable" says nothing about server B — leaving it set
+    // would silently pin every later profile in this process to public presets,
+    // which is the covertness loss the descriptors exist to avoid.
+    clear_descriptor_distrust();
+    *last = Some(scope);
+    true
+}
 
 /// Cap on retained pushed descriptors (a handful of epochs is plenty).
 pub const MAX_BOOTSTRAP_DESCRIPTORS: usize = 8;
@@ -1037,6 +1088,53 @@ mod tests {
         HANDSHAKE_FAIL_STREAK.store(streak, Ordering::Relaxed);
         DESCRIPTORS_DISTRUSTED.store(distrusted, Ordering::Relaxed);
         DISCARD_PERSISTED_DESCRIPTORS.store(discard, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn another_client_of_the_same_server_does_not_inherit_the_sticky_mask() {
+        const CHILD: &str = "AIVPN_SESSION_SCOPE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Глобальное состояние проверяется в отдельном процессе.
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mobile_tunnel::state::tests::another_client_of_the_same_server_does_not_inherit_the_sticky_mask",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let server = [3; 32];
+        let (first, second) = ([4; 32], [5; 32]);
+        let mask = crate::mask::preset_masks::webrtc_zoom_v3();
+        assert!(enter_session_scope(&server, Some(&first)));
+        *LAST_GOOD_MASK.lock().unwrap() = Some(mask.clone());
+        HANDSHAKE_FAIL_STREAK.store(2, Ordering::Relaxed);
+
+        // Переподключение того же профиля сохраняет проверенную маску.
+        assert!(!enter_session_scope(&server, Some(&first)));
+        assert_eq!(
+            LAST_GOOD_MASK
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|kept| kept.mask_id.clone()),
+            Some(mask.mask_id.clone())
+        );
+        assert_eq!(HANDSHAKE_FAIL_STREAK.load(Ordering::Relaxed), 2);
+
+        // Другой ключ того же сервера начинает с чистого состояния.
+        assert!(enter_session_scope(&server, Some(&second)));
+        assert!(LAST_GOOD_MASK.lock().unwrap().is_none());
+        assert_eq!(HANDSHAKE_FAIL_STREAK.load(Ordering::Relaxed), 0);
+
+        *LAST_GOOD_MASK.lock().unwrap() = Some(mask);
+        assert!(enter_session_scope(&server, None));
+        assert!(LAST_GOOD_MASK.lock().unwrap().is_none());
+        assert!(enter_session_scope(&[6; 32], None));
     }
 
     /// Sticky-mask liveness: after DATA_STALL_EXPLORE_THRESHOLD consecutive

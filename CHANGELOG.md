@@ -19,6 +19,7 @@
 - **macOS upgrade** - the installer stops a helper that an older installer started outside launchd, re-enables a disabled service and no longer aborts on a slow service stop.
 - **Saved profiles** - Linux and Windows keep an unreadable profile or settings file as `<name>.unreadable-<time>` instead of overwriting it on the next save. Linux saves profiles in folders that do not accept `chmod`.
 - **Android network loss** - when Wi-Fi or mobile data drops, the app picks the replacement network among the remaining ones instead of sometimes keeping the network being lost as its current path.
+- **Several keys for one server on Android and iOS** - switching to another key of the same server no longer reuses the mask proven for the previous key. The reused mask could fail three handshakes and fall back to a public preset, or connect with control traffic only and carry no data. The handshake mask now appears in the app log.
 
 ### Security
 

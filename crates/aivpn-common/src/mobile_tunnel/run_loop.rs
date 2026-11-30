@@ -331,37 +331,12 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
         .unwrap_or_else(|e| e.into_inner()) = None;
 
     // §M2 per-server descriptor isolation: if the user switched to a DIFFERENT
-    // server/profile since the last session, clear the process-global descriptor
-    // store so server A's rotated descriptors never shape server B's handshake.
-    // Same server → keep the store so an internal reconnect stays covert. Done
-    // BEFORE the preload/handshake-mask resolution below.
-    {
-        let mut last = LAST_SERVER_KEY.lock().unwrap_or_else(|e| e.into_inner());
-        if last.as_ref() != Some(&server_key) {
-            if let Ok(mut g) = BOOTSTRAP_DESCRIPTORS.lock() {
-                g.clear();
-            }
-            // §M1: the sticky-mask state is just as server-scoped as the
-            // descriptors — a mask proven to pass DATA against server A (and
-            // its stall / handshake-fail streaks) says nothing about server B.
-            // Leaking it across a profile switch made the first attempts on
-            // the new server reuse the old server's mask instead of resolving
-            // fresh, and let stale streaks trip the fallback/abandon logic.
-            *LAST_GOOD_MASK.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            DATA_STALL_STREAK.store(0, Ordering::Relaxed);
-            DATA_EXPLORATION_ROUND.store(0, Ordering::Relaxed);
-            HANDSHAKE_FAIL_STREAK.store(0, Ordering::Relaxed);
-            // The descriptor verdict is server-scoped for exactly the same
-            // reason. It is sticky for the whole PROCESS by design (the server
-            // re-pushes descriptors every session, so a one-shot clear would be
-            // refilled), but "server A's descriptors are unusable" says nothing
-            // about server B — leaving it set would silently pin every later
-            // profile in this process to public presets, which is the covertness
-            // loss the descriptors exist to avoid.
-            clear_descriptor_distrust();
-            *last = Some(server_key);
-        }
-    }
+    // server, or to another key of the same server, since the last session,
+    // clear the process-global descriptor and sticky-mask state so one
+    // profile's rotated descriptors and proven mask never shape another's
+    // handshake. Same profile → keep the store so an internal reconnect stays
+    // covert. Done BEFORE the preload/handshake-mask resolution below.
+    enter_session_scope(&server_key, psk.as_ref());
 
     // Re-populate the descriptor store from app-persisted descriptors BEFORE the
     // handshake so a COLD-START first handshake resolves a COVERT rotated
@@ -501,11 +476,22 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
             "production-secure требует действующий проверенный дескриптор".into(),
         ));
     }
+    let sticky_mask = LAST_GOOD_MASK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|mask| mask.mask_id.clone());
     let handshake_mask = resolve_sticky_handshake_mask(
         preferred_mask.as_deref(),
         &handshake_descriptors,
         psk.as_ref(),
         handshake_fail_streak,
+    );
+    log::info!(
+        "aivpn: handshake mask {} (sticky: {}, failed handshakes: {})",
+        handshake_mask.mask_id,
+        sticky_mask.as_deref() == Some(handshake_mask.mask_id.as_str()),
+        handshake_fail_streak
     );
     let post_pfs_preference = crate::mask::post_pfs_mask_preference(
         preferred_mask.as_deref(),
