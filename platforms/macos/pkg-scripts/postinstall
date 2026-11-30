@@ -20,14 +20,18 @@ chown root:wheel "$PLIST_PATH"
 # Сокет создаст новая служба; журнал и сведения о прежнем клиенте нужны
 # для диагностики и восстановления состояния после обновления.
 rm -f "$RUN_DIR/helper.sock"
-launchctl bootstrap system "$PLIST_PATH"
-for attempt in {1..10}; do
+# Служба могла быть отключена через launchctl disable или unload -w.
+launchctl enable "$job" || true
+if ! launchctl bootstrap system "$PLIST_PATH"; then
+    echo 'launchctl bootstrap завершился с ошибкой.' >&2
+fi
+for attempt in {1..20}; do
     if [[ -S "$RUN_DIR/helper.sock" ]] && launchctl print "$job" >/dev/null; then
         echo "Служба AIVPN готова."
         exit 0
     fi
     sleep 1
 done
-echo 'Служба AIVPN не создала рабочий сокет за 10 секунд.' >&2
+echo 'Служба AIVPN не создала рабочий сокет за 20 секунд.' >&2
 launchctl print "$job" >&2 || true
 exit 1

@@ -23,6 +23,7 @@ class InstallerTest(unittest.TestCase):
 case "$1" in
     print) test -e "$STAND/registered";;
     bootout) rm -f "$STAND/registered";;
+    enable) ;;
     bootstrap)
         test ! -e "$STAND/denied" || exit 5
         touch "$STAND/registered"
@@ -35,7 +36,7 @@ esac''',
             'pgrep': 'test -e "$STAND/unmanaged"',
             'xattr': ':',
             'chown': ':',
-            'pkill': 'echo unexpected-kill >> "$STAND/calls"; exit 7',
+            'pkill': 'echo "pkill $*" >> "$STAND/calls"; test -e "$STAND/stubborn" || rm -f "$STAND/unmanaged"',
         }
         for name, body in mocks.items():
             command = commands / name
@@ -64,7 +65,7 @@ esac''',
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = (self.root / 'calls').read_text()
         self.assertIn('launchctl bootout system/com.aivpn.helper', calls)
-        self.assertNotIn('unexpected-kill', calls)
+        self.assertNotIn('pkill', calls)
         for name in ['client.log', 'client.pid']:
             self.assertEqual((self.root / 'var/run/aivpn' / name).read_text(), 'previous')
 
@@ -74,7 +75,26 @@ esac''',
         (self.root / 'denied').unlink()
         self.assertNotEqual(self.script('postinstall').returncode, 0)
         (self.root / 'unmanaged').touch()
+        (self.root / 'stubborn').touch()
         self.assertNotEqual(self.script('preinstall').returncode, 0)
+        self.assertIn('pkill -KILL -x -u 0 aivpn-helper', (self.root / 'calls').read_text())
+
+    def test_helper_started_outside_launchd_is_stopped_for_the_upgrade(self):
+        (self.root / 'unmanaged').touch()
+        result = self.script('preinstall')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = (self.root / 'calls').read_text()
+        self.assertIn('pkill -TERM -x -u 0 aivpn-helper', calls)
+        self.assertNotIn('-KILL', calls)
+
+    def test_disabled_service_is_enabled_before_bootstrap(self):
+        (self.root / 'ready').touch()
+        result = self.script('postinstall')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = (self.root / 'calls').read_text().splitlines()
+        self.assertLess(calls.index('launchctl enable system/com.aivpn.helper'),
+                        calls.index('launchctl bootstrap system ' + str(self.root) +
+                                    '/Library/LaunchDaemons/com.aivpn.helper.plist'))
 
     def test_other_volume_leaves_the_running_system_alone(self):
         for stage in ['preinstall', 'postinstall']:
