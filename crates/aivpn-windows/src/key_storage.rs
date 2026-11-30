@@ -212,6 +212,21 @@ impl ConnectionKey {
     }
 }
 
+fn set_aside_unreadable(path: &std::path::Path) {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".unreadable-{seconds}"));
+    let target = path.with_file_name(name);
+    let message = match std::fs::rename(path, &target) {
+        Ok(()) => format!("aivpn: {path:?} could not be read and was kept as {target:?}"),
+        Err(error) => format!("aivpn: {path:?} could not be read: {error}"),
+    };
+    crate::vpn_manager::gui_log(&message);
+}
+
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct KeyStorage {
     pub keys: Vec<ConnectionKey>,
@@ -268,6 +283,8 @@ impl KeyStorage {
                     return storage;
                 }
             }
+            // Следующее сохранение не должно заменить нечитаемый файл пустым списком.
+            set_aside_unreadable(&path);
         }
         Self::default()
     }

@@ -151,7 +151,10 @@ impl AppSettings {
             std::fs::read_to_string(&path)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
+                .unwrap_or_else(|| {
+                    crate::private_json::set_aside_unreadable(&path);
+                    Self::default()
+                })
         } else {
             Self::default()
         }

@@ -78,25 +78,26 @@ impl KeyStorage {
     pub fn load() -> Self {
         let path = storage_path();
         let (keys, selected) = if path.exists() {
-            std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|s| {
-                    // Try new envelope format first; fall back to legacy bare array.
-                    serde_json::from_str::<StoredData>(&s)
-                        .map(|d| {
-                            // Validate saved selected index.
-                            let sel = d.selected.filter(|&i| i < d.keys.len());
-                            (d.keys, sel)
+            let parsed = std::fs::read_to_string(&path).ok().and_then(|s| {
+                // Try new envelope format first; fall back to legacy bare array.
+                serde_json::from_str::<StoredData>(&s)
+                    .map(|d| {
+                        // Validate saved selected index.
+                        let sel = d.selected.filter(|&i| i < d.keys.len());
+                        (d.keys, sel)
+                    })
+                    .or_else(|_| {
+                        serde_json::from_str::<Vec<ConnectionKey>>(&s).map(|keys| {
+                            let sel = if keys.is_empty() { None } else { Some(0) };
+                            (keys, sel)
                         })
-                        .or_else(|_| {
-                            serde_json::from_str::<Vec<ConnectionKey>>(&s).map(|keys| {
-                                let sel = if keys.is_empty() { None } else { Some(0) };
-                                (keys, sel)
-                            })
-                        })
-                        .ok()
-                })
-                .unwrap_or_default()
+                    })
+                    .ok()
+            });
+            parsed.unwrap_or_else(|| {
+                crate::private_json::set_aside_unreadable(&path);
+                (Vec::new(), None)
+            })
         } else {
             (Vec::new(), None)
         };
