@@ -354,6 +354,7 @@ mod initial_upload_tests {
             Arc::new(AtomicU64::new(0)),
             None,
             aivpn_common::mgmt::MgmtClient::new(),
+            None,
         ));
         // До Hello идут только управляющие сообщения, DATA остается в очереди.
         for _ in 0..2 {
