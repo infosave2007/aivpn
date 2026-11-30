@@ -171,32 +171,67 @@ impl FlowQueue {
         self.1
     }
 
+    #[cfg(test)]
     pub fn try_next(
         &mut self,
         rx: &mut mpsc::Receiver<Vec<u8>>,
     ) -> Result<Vec<u8>, mpsc::error::TryRecvError> {
+        self.try_next_with(rx, &mut || {})
+    }
+
+    /// Notifies the producer-side network stack once after freeing input slots.
+    pub fn try_next_with(
+        &mut self,
+        rx: &mut mpsc::Receiver<Vec<u8>>,
+        on_dequeue: &mut impl FnMut(),
+    ) -> Result<Vec<u8>, mpsc::error::TryRecvError> {
         let mut empty = mpsc::error::TryRecvError::Empty;
-        // Остаток остается в канале: его backpressure не дает терять пачку
-        // при переносе в уже заполненную очередь потоков.
+        let mut dequeued = false;
         for _ in self.0.len()..self.0.capacity {
             match rx.try_recv() {
-                Ok(packet) => self.push(packet),
+                Ok(packet) => {
+                    self.push(packet);
+                    dequeued = true;
+                }
                 Err(error) => {
                     empty = error;
                     break;
                 }
             }
         }
+        if dequeued {
+            on_dequeue();
+        }
         self.pop().ok_or(empty)
     }
 
+    #[cfg(test)]
     pub async fn next(&mut self, rx: &mut mpsc::Receiver<Vec<u8>>) -> Option<Vec<u8>> {
-        match self.try_next(rx) {
+        self.next_with(rx, &mut || {}).await
+    }
+
+    /// Async counterpart that reports input-channel capacity becoming available.
+    pub async fn next_with(
+        &mut self,
+        rx: &mut mpsc::Receiver<Vec<u8>>,
+        on_dequeue: &mut impl FnMut(),
+    ) -> Option<Vec<u8>> {
+        match self.try_next_with(rx, on_dequeue) {
             Ok(packet) => Some(packet),
             Err(mpsc::error::TryRecvError::Disconnected) => None,
             Err(mpsc::error::TryRecvError::Empty) => {
                 self.push(rx.recv().await?);
-                self.try_next(rx).ok()
+                let mut notified = false;
+                let result = self.try_next_with(rx, &mut || {
+                    if !notified {
+                        on_dequeue();
+                        notified = true;
+                    }
+                });
+                if !notified {
+                    on_dequeue();
+                }
+                result.ok()
             }
         }
     }
