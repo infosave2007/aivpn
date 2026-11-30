@@ -95,10 +95,15 @@ jobs:
           ip -6 route del blackhole 2001:db8::/32
         '
 
-    # Профиль AppArmor для bwrap на runner снимает права в его user namespace,
-    # поэтому одноразовый стенд запускается от root.
+    # Профиль AppArmor для bwrap на runner запрещает capabilities внутри песочницы,
+    # даже при запуске от root. Runner одноразовый, профиль снимается для этого теста.
     - name: Verify session continuity and recovery after link loss
-      run: sudo bash deploy/ci/test-client-reconnect.sh "$PWD/target/debug"
+      run: |
+        sudo aa-status 2>/dev/null | grep -i -E 'bwrap|userns' || true
+        for profile in /etc/apparmor.d/*bwrap*; do
+          if [ -f "$profile" ]; then sudo apparmor_parser -R "$profile" || true; fi
+        done
+        bash deploy/ci/test-client-reconnect.sh
 
     - name: Run tests
       run: cargo test --locked --workspace --exclude aivpn-windows --features "aivpn-server/management-api,aivpn-server/metrics,aivpn-server/dns,aivpn-server/passive-distribution,aivpn-server/neural,aivpn-client/client-dpi-gate,aivpn-client/app-routing,aivpn-linux/app-routing" --verbose
