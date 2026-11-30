@@ -33,7 +33,8 @@ use smoltcp::wire::DnsQueryType as DnsType;
 
 /// MTU: совпадает с WAN_SAFE_TUN_MTU в tunnel.rs
 const PROXY_MTU: usize = 1280;
-const TCP_BUF: usize = 65536;
+// 512 KiB TCP windows support higher throughput at VPN-scale RTTs.
+const TCP_BUF: usize = 512 * 1024;
 const UDP_PACKET_BUF: usize = 128;
 const UDP_PAYLOAD_BUF: usize = 65536;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -866,7 +867,7 @@ async fn handle_connect(
     let close_flag = Arc::new(AtomicBool::new(false));
     let _close_on_drop = CloseOnDrop(close_flag.clone());
     let write_eof = Arc::new(AtomicBool::new(false));
-    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel::<TcpOutbound>(1024);
+    let (outbound_tx, outbound_rx) = tokio::sync::mpsc::channel::<TcpOutbound>(1024);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
 
     if cmd_tx
@@ -911,7 +912,7 @@ async fn handle_connect(
         return;
     }
 
-    let (mut socks_rd, mut socks_wr) = session.stream.into_split();
+    let (mut socks_rd, socks_wr) = session.stream.into_split();
     let inbound_clone = Arc::clone(&inbound);
     let close_flag_rd = Arc::clone(&close_flag);
     let wake_tx_rd = wake_tx.clone();
@@ -954,18 +955,9 @@ async fn handle_connect(
         true
     });
 
+    let wake_tx_wr = wake_tx.clone();
     halves.spawn(async move {
-        while let Some(message) = outbound_rx.recv().await {
-            let result = match message {
-                TcpOutbound::Data(data) => socks_wr.write_all(&data).await,
-                // После передачи EOF ждем закрытия smoltcp. Вторая половина
-                // продолжает читать клиента, пока его отправка еще открыта.
-                TcpOutbound::Eof => socks_wr.shutdown().await,
-            };
-            if result.is_err() {
-                break;
-            }
-        }
+        forward_tcp_outbound(socks_wr, outbound_rx, wake_tx_wr).await;
         false
     });
 
@@ -978,6 +970,27 @@ async fn handle_connect(
     // read or channel recv after the connection has already torn down. A
     // no-op for whichever half already finished above.
     halves.abort_all();
+}
+
+async fn forward_tcp_outbound<W>(
+    mut socks_wr: W,
+    mut outbound_rx: mpsc::Receiver<TcpOutbound>,
+    wake_tx: std::sync::mpsc::SyncSender<()>,
+) where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    while let Some(message) = outbound_rx.recv().await {
+        let result = match message {
+            TcpOutbound::Data(data) => socks_wr.write_all(&data).await,
+            TcpOutbound::Eof => socks_wr.shutdown().await,
+        };
+        if result.is_err() {
+            break;
+        }
+        // A freed outbound slot lets smoltcp drain its TCP RX buffer and
+        // advertise a fresh receive window to the remote TCP sender.
+        let _ = wake_tx.try_send(());
+    }
 }
 
 fn smol_ip_to_std(ip: IpAddress) -> IpAddr {
