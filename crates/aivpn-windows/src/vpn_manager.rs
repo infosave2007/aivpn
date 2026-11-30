@@ -29,11 +29,17 @@ fn read_client_statuses(mut input: impl std::io::BufRead, mut receive: impl FnMu
             Err(_) => break,
             Ok(_) => {}
         }
-        if bytes.starts_with(b"AIVPN-STATUS ") {
-            if let Ok(line) = std::str::from_utf8(&bytes) {
-                if !receive(line.trim_end_matches(['\r', '\n'])) {
-                    break;
-                }
+        // Вывод утилиты без перевода строки может оказаться перед статусом.
+        const MARKER: &[u8] = b"AIVPN-STATUS ";
+        let Some(offset) = bytes
+            .windows(MARKER.len())
+            .position(|window| window == MARKER)
+        else {
+            continue;
+        };
+        if let Ok(line) = std::str::from_utf8(&bytes[offset..]) {
+            if !receive(line.trim_end_matches(['\r', '\n'])) {
+                break;
             }
         }
     }
@@ -45,7 +51,7 @@ mod connection_status_tests {
 
     #[test]
     fn localized_tool_output_does_not_close_the_status_pipe() {
-        let stream = b"AIVPN-STATUS connected 10.0.0.3\r\n\x8e\xea\xa8\xa1\xaa\xa0\r\nAIVPN-STATUS \xff\nAIVPN-STATUS reconnecting\nAIVPN-STATUS connected 10.0.0.3\n";
+        let stream = b"AIVPN-STATUS connected 10.0.0.3\r\n\x8e\xea\xa8\xa1\xaa\xa0\r\nAIVPN-STATUS \xff\n\x8e\xea\xa8 AIVPN-STATUS reconnecting\nAIVPN-STATUS connected 10.0.0.3\n";
         let mut received = Vec::new();
         read_client_statuses(&stream[..], |line| {
             received.push(line.to_owned());
