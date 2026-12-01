@@ -170,6 +170,7 @@ impl super::Gateway {
                             peer: packet.client_addr,
                             quic: packet.quic_inner,
                             context: packet.quic_context,
+                            retired_rtc: packet.retired_rtc,
                         })
                         .await
                     } else {
@@ -207,7 +208,7 @@ impl super::Gateway {
                 payload = socket.decoded() => {
                     if let Some(packet) = payload {
                         let index = gateway.worker_index_for_packet(&packet.payload, packet.peer, worker_count);
-                        let _ = worker_txs[index].try_send(QueuedPacket { local: None, packet_data: packet.payload, client_addr: packet.peer, masked: true, quic_inner: packet.quic, quic_context: packet.context });
+                        let _ = worker_txs[index].try_send(QueuedPacket { local: None, packet_data: packet.payload, client_addr: packet.peer, masked: true, quic_inner: packet.quic, quic_context: packet.context, retired_rtc: packet.retired_rtc });
                     }
                     continue;
                 }
@@ -249,6 +250,7 @@ impl super::Gateway {
                             masked: false,
                             quic_inner: false,
                             quic_context: None,
+                            retired_rtc: None,
                         };
 
                         // try_send, not send().await: awaiting a FULL worker

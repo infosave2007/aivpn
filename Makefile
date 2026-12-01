@@ -786,6 +786,7 @@ openwrt: releases/
 	@echo ""
 	@echo "Package with the OpenWrt SDK: copy platforms/openwrt/package/aivpn/ into"
 	@echo "  <sdk>/package/feeds/packages/aivpn and run: make package/aivpn/compile"
+	@echo "Binary-only upgrades from 1.3.1-1 and earlier: remove the old AIVPN WAN restart hook /etc/hotplug.d/iface/50-aivpn."
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Android APK

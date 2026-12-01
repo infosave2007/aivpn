@@ -551,6 +551,9 @@ mod tests {
                 .await
                 .unwrap();
             let address = relay.addresses()[0];
+            let (tcp_listener, udp_listener) = &relay.listeners[0];
+            let tcp_owner = Arc::downgrade(tcp_listener);
+            let udp_owner = Arc::downgrade(udp_listener);
             let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             client.send_to(&query(1), address).await.unwrap();
             let mut bytes = [0; 2048];
@@ -614,8 +617,24 @@ mod tests {
             relay.shutdown().await.unwrap();
             server.await.unwrap();
             assert_eq!(active.load(Ordering::SeqCst), 0);
-            let _udp = UdpSocket::bind(address).await.unwrap();
-            let _tcp = TcpListener::bind(address).await.unwrap();
+            // Соседний тест может сразу занять освободившийся порт. Проверяем
+            // владельцев конкретных слушателей, которые обслуживали запросы.
+            assert!(udp_owner.upgrade().is_none());
+            assert!(tcp_owner.upgrade().is_none());
+            // При параллельном fork дескриптор закроется в дочернем процессе
+            // при exec. Общий таймаут теста ограничивает ожидание.
+            loop {
+                match UdpSocket::bind(address).await {
+                    Ok(_udp) => match TcpListener::bind(address).await {
+                        Ok(_tcp) => break,
+                        Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+                        Err(e) => panic!("TCP bind: {e}"),
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+                    Err(e) => panic!("UDP bind: {e}"),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         })
         .await
         .unwrap();

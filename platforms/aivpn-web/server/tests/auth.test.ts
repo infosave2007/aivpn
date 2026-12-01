@@ -38,6 +38,13 @@ beforeAll(async () => {
 })
 afterAll(() => rmSync(directory, { recursive: true, force: true }))
 
+test('TOTP storage requires the complete authentication tag', () => {
+  const encrypted = encryptTotpSecret('test secret')
+  expect(decryptTotpSecret(encrypted)).toBe('test secret')
+  const prefix = Buffer.from(encrypted, 'base64').subarray(0, 24).toString('base64')
+  expect(() => decryptTotpSecret(prefix)).toThrow()
+})
+
 async function newUser(role: 'admin' | 'viewer' = 'viewer', totpSecret?: string) {
   const username = randomUUID()
   const db = await getDb() as any
@@ -285,6 +292,34 @@ test('proxy отдает начало ответа до завершения ups
     await reader.cancel()
     for (let i = 0; i < 100 && !closed; i++) await Bun.sleep(10)
     expect(closed).toBe(true)
+  } finally {
+    upstream.closeAllConnections()
+    await new Promise<void>(resolve => upstream.close(() => resolve()))
+  }
+})
+
+test('proxy передает тело DELETE без Content-Length и возвращает пустой ответ 204', async () => {
+  let received = ''
+  const upstream = http.createServer((req, res) => {
+    req.setEncoding('utf8')
+    req.on('data', chunk => { received += chunk })
+    req.on('end', () => { res.writeHead(204); res.end() })
+  })
+  await new Promise<void>(resolve => upstream.listen(config.UNIX_SOCK, resolve))
+  try {
+    const session = await login(await newUser('admin'))
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"name":"stand"}'))
+        controller.close()
+      },
+    })
+    const response = await app.request('/api/v1/clients/stand', {
+      method: 'DELETE', headers: { Authorization: `Bearer ${session.token}` }, body,
+    })
+    expect(received).toBe('{"name":"stand"}')
+    expect(response.status).toBe(204)
+    expect(response.body).toBeNull()
   } finally {
     upstream.closeAllConnections()
     await new Promise<void>(resolve => upstream.close(() => resolve()))

@@ -186,8 +186,24 @@ pub(super) fn protected_writer(file: &File) -> io::Result<()> {
             | WRITE_OWNER
             | windows_sys::Win32::Foundation::GENERIC_ALL
             | windows_sys::Win32::Foundation::GENERIC_WRITE;
-        if ace.Mask & writable != 0 && !privileged(ptr::addr_of!(ace.SidStart).cast_mut().cast()) {
-            return Err(unsafe_object());
+        if ace.Mask & writable != 0 {
+            let sid = ptr::addr_of!(ace.SidStart).cast_mut().cast();
+            if !privileged(sid) {
+                // Program Files наследует права записи службы установки компонентов Windows.
+                let mut installer_sid = ptr::null_mut();
+                checked(unsafe {
+                    ConvertStringSidToSidA(
+                        c"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+                            .as_ptr()
+                            .cast(),
+                        &mut installer_sid,
+                    )
+                })?;
+                let installer = Descriptor(installer_sid);
+                if unsafe { EqualSid(sid, installer.0) } == 0 {
+                    return Err(unsafe_object());
+                }
+            }
         }
     }
     Ok(())

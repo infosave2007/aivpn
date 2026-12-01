@@ -51,12 +51,14 @@ function Check-Protected([string]$Path) {
     if ($owner -notin @($systemSid,$adminSid)) { throw "Чужой владелец: $Path" }
     # WRITE_DATA, APPEND_DATA, WRITE_EA, WRITE_ATTRIBUTES, DELETE_CHILD,
     # DELETE, WRITE_DAC, WRITE_OWNER и общие права записи.
+    # Служба установки компонентов Windows имеет доступ к унаследованным каталогам Program Files.
+    $trustedInstallerSid = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
     $writeMask = [uint32]0x500D0156
     foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
         if ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
         if ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
             ([uint32]$rule.FileSystemRights -band $writeMask) -ne 0 -and
-            $rule.IdentityReference.Value -notin @($systemSid,$adminSid)) {
+            $rule.IdentityReference.Value -notin @($systemSid,$adminSid,$trustedInstallerSid)) {
             throw "Каталог или файл доступен для чужой записи: $Path"
         }
     }

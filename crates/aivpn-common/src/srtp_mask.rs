@@ -87,6 +87,13 @@ impl SrtpMask {
         })
     }
 
+    pub(crate) fn remote_media(&self) -> Option<crate::rtc_carrier::MediaSource> {
+        Some(crate::rtc_carrier::MediaSource {
+            ssrc: self.remote.as_ref()?.ssrc,
+            turn: false,
+        })
+    }
+
     pub fn parameters(&self) -> SrtpParameters {
         self.parameters.clone()
     }

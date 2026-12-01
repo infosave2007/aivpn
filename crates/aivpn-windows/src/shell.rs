@@ -728,6 +728,7 @@ impl crate::AivpnApp {
             egui::CollapsingHeader::new(t(lang, "bootstrap_section")).show(ui, |ui| {
                 ui.weak(t(lang, "bootstrap_hint"));
                 let mut changed = false;
+                let mut token_edited = false;
                 for (label, value, password) in [
                     (
                         t(lang, "bootstrap_cdn_url"),
@@ -756,13 +757,34 @@ impl crate::AivpnApp {
                     ),
                 ] {
                     ui.label(label);
-                    changed |= ui
+                    let edited = ui
                         .add(
                             egui::TextEdit::singleline(value)
                                 .password(password)
                                 .desired_width(f32::INFINITY),
                         )
                         .changed();
+                    changed |= edited;
+                    token_edited |= password && edited;
+                }
+                if self.settings.unreadable_token.is_some() {
+                    ui.label(text(
+                        lang,
+                        "Сохраненный токен недоступен в этом профиле Windows.",
+                        "The saved token is unavailable in this Windows profile.",
+                    ));
+                    if token_edited
+                        || ui
+                            .button(text(
+                                lang,
+                                "Удалить сохраненный токен",
+                                "Remove saved token",
+                            ))
+                            .clicked()
+                    {
+                        self.settings.unreadable_token = None;
+                        changed = true;
+                    }
                 }
                 if changed {
                     self.dirty_at.get_or_insert(Instant::now());
@@ -819,7 +841,7 @@ impl crate::AivpnApp {
     fn refresh_log(&mut self) {
         use std::io::{Read, Seek, SeekFrom};
         let mut output = String::new();
-        if let Some(dir) = dirs::data_local_dir() {
+        if let Some(dir) = crate::local_data_dir() {
             for name in ["client.log", "gui.log"] {
                 if let Ok(mut file) = std::fs::File::open(dir.join("AIVPN").join(name)) {
                     if let Ok(len) = file.seek(SeekFrom::End(0)) {

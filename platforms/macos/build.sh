@@ -39,6 +39,7 @@ SWIFT_SOURCES=(
 HELPER_SOURCES=(
     "$SCRIPT_DIR/LocalAdminIPC.swift"
     "$SCRIPT_DIR/ClientBinaryPolicy.swift"
+    "$SCRIPT_DIR/aivpn-helper/SessionLog.swift"
     "$SCRIPT_DIR/aivpn-helper/main.swift"
 )
 

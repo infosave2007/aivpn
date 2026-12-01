@@ -77,7 +77,7 @@ start_service() {
     procd_close_instance
 }
 
-# procd повторно запустит клиент, сохранив защиту на время восстановления WAN.
+# Ручное переподключение сохраняет правила блокировки.
 reconnect() {
     procd_send_signal aivpn "" TERM
 }

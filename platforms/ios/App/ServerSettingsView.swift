@@ -117,26 +117,8 @@ private enum ServerSettingsExitChoice: Hashable {
     case custom
 }
 
-/// Best-effort mask-id source for the "Active mask" picker.
-///
-/// Tries the authoritative `GET /api/v1/masks` listing first
-/// (`AdminApi.listMasks()`) — but as documented on that call, `classify_route`
-/// (crates/aivpn-server/src/mgmt_service.rs) currently has NO tunnel route
-/// for `/api/v1/masks`, so it always 404s over `aivpn_mgmt_request` today,
-/// for every role including Admin. Verified by reading `classify_route`'s
-/// match arms, not guessed — only `Status`/`Clients*`/`AuditLog`/
-/// `ConfigApply`/`ConfigConfirm`/`Pool*` are in the curated tunnel
-/// allowlist; `/api/v1/masks` is reachable only from the REST/web-panel
-/// path, a different trust boundary iOS has no access to.
-///
-/// Falls back to this session's already-received `VPNManager.maskCatalog`
-/// (`ControlPayload::MaskCatalog`, the same `mask_id`/`generated` shape,
-/// pushed by the server at handshake for this client's OWN connection
-/// masking) when the listing is empty or failed — the same set of masks
-/// the server knows about, just sourced from data already on hand instead
-/// of a call that cannot succeed yet. The "auto" resolution-mode sentinel
-/// is filtered out (mirrors ContentView.swift's mask picker) since it is
-/// not a concrete mask a `HeavySetting::ActiveMask` write can target.
+/// Для ролей Viewer и Admin список приходит из GET /api/v1/masks.
+/// Если список пуст или сервер старой версии, используем каталог текущей сессии.
 private func serverSettingsLoadMaskChoices() async -> [AdminMaskInfo] {
     if case .success(let masks) = await AdminApi.listMasks(), !masks.isEmpty {
         return masks

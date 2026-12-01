@@ -2,6 +2,9 @@
 
 use crate::protocol::ControlPayload;
 
+// Старому потоку нужно пережить задержку доставки MaskUpdate и пакетов в пути.
+pub const RECEIVE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub const FEATURE: u32 = 1 << 29;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

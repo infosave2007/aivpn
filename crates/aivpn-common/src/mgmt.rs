@@ -127,7 +127,7 @@ impl MgmtClient {
     /// в User (0). После переподключения роль определяется новым `Capabilities`.
     /// Счетчик `req_id` сохраняется, чтобы поздние ответы не совпали с новыми.
     pub fn reset(&self) {
-        let mut pending = self.pending.lock().expect("mgmt pending mutex poisoned");
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // Тот же mutex защищает проверку поколения перед передачей в канал.
         self.session_epoch
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
@@ -145,6 +145,14 @@ impl MgmtClient {
         {
             receiver.wake.notify_waiters();
         }
+    }
+
+    /// Сессия больше не примет запросов, даже по ранее переданной в JNI или FFI ссылке.
+    #[cfg(feature = "mobile-tunnel")]
+    pub(crate) fn close(&self) {
+        self.request_slots.close();
+        self.diagnostic_slots.close();
+        self.reset();
     }
 
     /// Диагностика пишет в ту же очередь RAW IP, что TUN и SOCKS.
@@ -334,9 +342,14 @@ impl MgmtClient {
         } else {
             &self.request_slots
         };
-        let _slot = slots
-            .try_acquire()
-            .map_err(|_| Error::Session("mgmt_call: management request queue is full".into()))?;
+        let _slot = slots.try_acquire().map_err(|error| match error {
+            tokio::sync::TryAcquireError::Closed => {
+                Error::Session("mgmt_call: session closed".into())
+            }
+            tokio::sync::TryAcquireError::NoPermits => {
+                Error::Session("mgmt_call: management request queue is full".into())
+            }
+        })?;
 
         // При отмене future запись удаляется, даже если внешний select прервал ожидание.
         struct PendingCleanup {

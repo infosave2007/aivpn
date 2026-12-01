@@ -37,7 +37,7 @@ clean:
 
 install: all
 	$(MAKE) -C $(KDIR) M=$(PWD) modules_install
-	depmod -a
+	depmod -a "$(KVER)"
 	@if [ -f "$(XDP_PROG_OBJ)" ]; then \
 		install -D -m 0644 $(XDP_PROG_OBJ) $(XDP_INSTALL_DIR)/xdp_prog.o; \
 		echo "  INSTALL $(XDP_INSTALL_DIR)/xdp_prog.o"; \

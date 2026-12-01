@@ -1,7 +1,0 @@
-#!/bin/sh
-# Переподключаем VPN после восстановления WAN, сохраняя правила блокировки
-
-[ "$ACTION" = "ifup" ] || exit 0
-[ "$INTERFACE" = "wan" ] || exit 0
-
-/etc/init.d/aivpn running && /etc/init.d/aivpn reconnect

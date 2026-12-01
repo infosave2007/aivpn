@@ -331,10 +331,8 @@ impl super::AivpnClient {
         }
         self.bytes_received
             .fetch_add(snapshot.rx_bytes_delta, Ordering::Relaxed);
-        self.last_data_rx = Instant::now();
-        self.upload_at_last_data_rx = self.bytes_sent.load(Ordering::Relaxed);
-        self.data_stall_started = None;
-        self.data_stall_strikes = 0;
+        self.data_liveness
+            .received_data(self.bytes_sent.load(Ordering::Relaxed));
         self.data_plane_proven = true;
         true
     }

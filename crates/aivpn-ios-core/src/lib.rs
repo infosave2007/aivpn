@@ -947,7 +947,7 @@ pub unsafe extern "C" fn aivpn_verify_bootstrap_descriptor(
 /// `ios_tunnel`, reset at the start of each `aivpn_run_tunnel` attempt.
 #[no_mangle]
 pub extern "C" fn aivpn_get_role() -> u8 {
-    crate::ios_tunnel::active_mgmt().cached_role()
+    crate::ios_tunnel::active_role()
 }
 
 /// Issue an in-tunnel management API call (Phase A in-app admin) and block
@@ -1010,9 +1010,17 @@ unsafe fn aivpn_mgmt_request_impl(
     out_buf: *mut u8,
     out_cap: usize,
 ) -> isize {
-    if path.is_null() || out_status.is_null() {
+    if path.is_null()
+        || out_status.is_null()
+        || (body_len > 0 && body.is_null())
+        || (out_cap > 0 && out_buf.is_null())
+        || body_len > aivpn_common::protocol::MAX_MGMT_BODY_SIZE
+    {
         return -1;
     }
+    let Some((mgmt, control_tx)) = crate::ios_tunnel::active_management() else {
+        return -1;
+    };
     // SAFETY: caller guarantees `path` is a NUL-terminated C string valid for
     // the duration of this call.
     let path_str = match unsafe { std::ffi::CStr::from_ptr(path) }.to_str() {
@@ -1027,10 +1035,6 @@ unsafe fn aivpn_mgmt_request_impl(
         unsafe { std::slice::from_raw_parts(body, body_len) }.to_vec()
     };
 
-    let Some(control_tx) = crate::ios_tunnel::active_control_tx() else {
-        return -1; // not connected
-    };
-
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1039,7 +1043,7 @@ unsafe fn aivpn_mgmt_request_impl(
         Err(_) => return -1,
     };
 
-    let result = rt.block_on(crate::ios_tunnel::active_mgmt().mgmt_call(
+    let result = rt.block_on(mgmt.mgmt_call(
         &control_tx,
         method,
         path_str,
@@ -1248,14 +1252,14 @@ pub unsafe extern "C" fn aivpn_run_benchmark(out_buf: *mut u8, out_cap: usize) -
     }
     let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let result = (|| {
-            let tx = crate::ios_tunnel::active_control_tx()
+            let (mgmt, tx) = crate::ios_tunnel::active_management()
                 .ok_or_else(|| "No active VPN session".to_string())?;
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?;
             rt.block_on(aivpn_common::diagnostics::run(
-                crate::ios_tunnel::active_mgmt().clone(),
+                mgmt,
                 tx,
                 std::time::Duration::from_secs(9),
             ))

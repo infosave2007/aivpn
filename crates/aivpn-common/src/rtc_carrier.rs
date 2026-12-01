@@ -34,7 +34,42 @@ impl RtcKind {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct MediaSource {
+    pub(crate) ssrc: u32,
+    pub(crate) turn: bool,
+}
+
+impl MediaSource {
+    pub fn matches(self, wire: &[u8]) -> bool {
+        let packet = if self.turn {
+            let Some(inner) = crate::turn_mask::channel_payload(wire) else {
+                return false;
+            };
+            inner
+        } else {
+            wire
+        };
+        if packet.len() < 8 || packet[0] >> 6 != 2 {
+            return false;
+        }
+        let ssrc_at = if (192..=223).contains(&packet[1]) {
+            4
+        } else {
+            8
+        };
+        packet.get(ssrc_at..ssrc_at + 4) == Some(self.ssrc.to_be_bytes().as_slice())
+    }
+}
+
 impl RtcCarrier {
+    pub fn remote_media(&self) -> Option<MediaSource> {
+        match self {
+            Self::Dtls(engine) => engine.remote_media(),
+            Self::Srtp(engine) => engine.remote_media(),
+        }
+    }
+
     pub fn for_mask(
         mask: &MaskProfile,
         server: bool,

@@ -1,7 +1,6 @@
 import Foundation
 import Combine
 import UserNotifications
-import Network
 
 // MARK: - Helper Protocol Types
 
@@ -155,36 +154,6 @@ class VPNManager: ObservableObject {
     private var minimumRecordingStatusTimestamp: UInt64 = 0
     private var lastRecordingNotificationTimestamp: UInt64 = 0
 
-    // MARK: - Network Path Monitoring (active reconnect trigger)
-
-    private var pathMonitor: NWPathMonitor?
-    private let pathMonitorQueue = DispatchQueue(label: "com.aivpn.pathmonitor")
-    private var lastPathStatus: NWPath.Status?
-    private var lastPathPrimaryInterfaceType: NWInterface.InterfaceType?
-    private var networkChangeReconnectWorkItem: DispatchWorkItem?
-
-    // Parameters from the most recent connect()/connectProxy() call, replayed by
-    // performFastReconnect() when NWPathMonitor detects a network change. Mirrors
-    // what Android's ConnectivityManager.NetworkCallback does (trigger a fast
-    // restart instead of waiting on the Rust client's passive 1s->60s backoff).
-    private var lastConnectFullTunnel: Bool = false
-    private var lastConnectMtlsCertPath: String?
-    private var lastConnectExcludeRoutes: String?
-    private var lastConnectAdaptiveLevel: Int = 0
-    private var lastConnectDnsProxy: String?
-    private var lastConnectKillSwitch: Bool = false
-    private var lastConnectPreferredMask: String?
-    private var lastConnectPolymorphicBase: String?
-    private var lastConnectShareMaskFeedback: Bool = false
-    private var lastConnectReceiveMaskHints: Bool = false
-    private var lastConnectCountryCode: String?
-    private var lastConnectBootstrapCdnUrl: String?
-    private var lastConnectBootstrapTelegramToken: String?
-    private var lastConnectBootstrapTelegramChat: String?
-    private var lastConnectBootstrapGithub: String?
-    private var lastConnectServerSigningKey: String?
-    private var lastConnectProxyPort: Int?
-
     private var proxyProcess: Process?
     private var proxyPollTimer: Timer?
     private var proxyPollStartTime: Date?
@@ -216,7 +185,6 @@ class VPNManager: ObservableObject {
             defaults.synchronize()
         }
 
-        startNetworkPathMonitor()
     }
 
     /// Перемещенное приложение использует системную копию через helper.
@@ -641,22 +609,6 @@ class VPNManager: ObservableObject {
         let normalizedKey = ConnectionKey.normalizeKeyValue(key)
 
         savedKey = normalizedKey
-        lastConnectFullTunnel = fullTunnel
-        lastConnectMtlsCertPath = mtlsCertPath
-        lastConnectExcludeRoutes = excludeRoutes
-        lastConnectAdaptiveLevel = adaptiveLevel
-        lastConnectDnsProxy = dnsProxy
-        lastConnectKillSwitch = killSwitch
-        lastConnectPreferredMask = preferredMask
-        lastConnectPolymorphicBase = polymorphicBase
-        lastConnectShareMaskFeedback = shareMaskFeedback
-        lastConnectReceiveMaskHints = receiveMaskHints
-        lastConnectCountryCode = countryCode
-        lastConnectBootstrapCdnUrl = bootstrapCdnUrl
-        lastConnectBootstrapTelegramToken = bootstrapTelegramToken
-        lastConnectBootstrapTelegramChat = bootstrapTelegramChat
-        lastConnectBootstrapGithub = bootstrapGithub
-        lastConnectServerSigningKey = serverSigningKey
 
         connectGeneration += 1
         AdminApi.invalidateSession()
@@ -728,12 +680,6 @@ class VPNManager: ObservableObject {
         let normalizedKey = ConnectionKey.normalizeKeyValue(key)
 
         savedKey = normalizedKey
-        lastConnectProxyPort = proxyPort
-        lastConnectPreferredMask = preferredMask
-        lastConnectPolymorphicBase = polymorphicBase
-        lastConnectShareMaskFeedback = shareMaskFeedback
-        lastConnectReceiveMaskHints = receiveMaskHints
-        lastConnectCountryCode = countryCode
 
         // Warn if an mTLS cert is configured — it is silently ignored in proxy mode
         if let certPath = selectedKey?.mtlsCertPath, !certPath.isEmpty {
@@ -929,16 +875,11 @@ class VPNManager: ObservableObject {
         }
     }
 
-    /// - Parameter completion: optional, called on the main thread once disconnect state
-    ///   has actually settled (after the helper IPC round-trip, or immediately for proxy
-    ///   mode). Used by performFastReconnect() to sequence a reconnect without racing
-    ///   isConnected/isConnecting, which are only flipped once the helper responds.
-    func disconnect(completion: (() -> Void)? = nil) {
+    func disconnect() {
         connectGeneration += 1
         AdminApi.invalidateSession()
         if isProxyMode {
             stopProxyMode()
-            completion?()
             return
         }
 
@@ -948,10 +889,7 @@ class VPNManager: ObservableObject {
             guard let self = self else { return }
             // Guard: skip all state resets if connect() was called again before this
             // callback fired (stale disconnect clobbering new connection state).
-            guard self.connectGeneration == disconnectGen else {
-                completion?()
-                return
-            }
+            guard self.connectGeneration == disconnectGen else { return }
             self.stopStatusPolling()
             self.trafficTimer?.invalidate()
             self.trafficTimer = nil
@@ -967,7 +905,6 @@ class VPNManager: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 self?.checkHelperAvailable()
             }
-            completion?()
         }
     }
 
@@ -1351,123 +1288,4 @@ class VPNManager: ObservableObject {
             }
         }
     }
-
-    // MARK: - Network Path Monitoring
-
-    /// Starts watching for network path changes (wifi<->cellular switches, sleep/wake,
-    /// connectivity drops/restores). Runs for the lifetime of the app — the handler only
-    /// acts when the VPN is supposed to be connected. This is the macOS analog of
-    /// Android's ConnectivityManager.NetworkCallback-driven fast restart: instead of
-    /// waiting for the Rust client's passive reconnect backoff to notice the network
-    /// changed, we proactively cycle disconnect()/connect() (or connectProxy()) so the
-    /// tunnel re-establishes on the new path immediately.
-    private func startNetworkPathMonitor() {
-        let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak self] path in
-            DispatchQueue.main.async {
-                self?.handlePathUpdate(path)
-            }
-        }
-        monitor.start(queue: pathMonitorQueue)
-        pathMonitor = monitor
-    }
-
-    private func handlePathUpdate(_ path: NWPath) {
-        let previousStatus = lastPathStatus
-        let previousPrimary = lastPathPrimaryInterfaceType
-        // availableInterfaces is priority-ordered; the first entry is the one
-        // traffic actually rides. Comparing the whole SET restarted the tunnel
-        // whenever any SECONDARY interface appeared or vanished (iPhone hotspot
-        // plugged in, dock ethernet blip, Wi-Fi re-validating while Ethernet is
-        // primary) even though the ridden path never changed — the same
-        // reconnect ping-pong fixed on Android for standby-SIM announcements.
-        let currentPrimary = path.availableInterfaces.first?.type
-
-        lastPathStatus = path.status
-        lastPathPrimaryInterfaceType = currentPrimary
-
-        // First callback only establishes the baseline — nothing has changed yet.
-        guard let previousStatus = previousStatus else { return }
-
-        // Network came back after being unreachable (e.g. wifi drop -> reconnect),
-        // or the interface traffic rides changed while still online (e.g.
-        // wifi -> cellular handover, or waking from sleep on a different network).
-        let networkRestored = previousStatus != .satisfied && path.status == .satisfied
-        let interfaceSwitched = path.status == .satisfied
-            && previousPrimary != nil && currentPrimary != nil
-            && currentPrimary != previousPrimary
-
-        guard networkRestored || interfaceSwitched else { return }
-        guard isConnected, !isConnecting else { return }
-
-        scheduleFastReconnect()
-    }
-
-    private func scheduleFastReconnect() {
-        networkChangeReconnectWorkItem?.cancel()
-        let workItem = DispatchWorkItem { [weak self] in
-            self?.performFastReconnect()
-        }
-        networkChangeReconnectWorkItem = workItem
-        // Short debounce: a real network switch (old interface down, new interface up)
-        // can fire NWPathMonitor's handler several times in quick succession.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: workItem)
-    }
-
-    /// Re-establishes the tunnel using the parameters from the most recent connect()
-    /// or connectProxy() call. Triggered by a detected network change rather than the
-    /// user; safe to call no-op if the VPN is no longer connected by the time it runs.
-    private func performFastReconnect() {
-        guard isConnected, !isConnecting else { return }
-        guard !savedKey.isEmpty else { return }
-
-        if isProxyMode {
-            let key = savedKey
-            let port = lastConnectProxyPort ?? 1080
-            let mask = lastConnectPreferredMask
-            let polymorphicBase = lastConnectPolymorphicBase
-            let shareMaskFeedback = lastConnectShareMaskFeedback
-            let receiveMaskHints = lastConnectReceiveMaskHints
-            let countryCode = lastConnectCountryCode
-            stopProxyMode()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                self?.connectProxy(key: key, proxyPort: port, preferredMask: mask,
-                                    polymorphicBase: polymorphicBase,
-                                    shareMaskFeedback: shareMaskFeedback,
-                                    receiveMaskHints: receiveMaskHints,
-                                    countryCode: countryCode)
-            }
-        } else {
-            let key = savedKey
-            let fullTunnel = lastConnectFullTunnel
-            let mtlsCertPath = lastConnectMtlsCertPath
-            let excludeRoutes = lastConnectExcludeRoutes
-            let adaptiveLevel = lastConnectAdaptiveLevel
-            let dnsProxy = lastConnectDnsProxy
-            let killSwitch = lastConnectKillSwitch
-            let preferredMask = lastConnectPreferredMask
-            let polymorphicBase = lastConnectPolymorphicBase
-            let shareMaskFeedback = lastConnectShareMaskFeedback
-            let receiveMaskHints = lastConnectReceiveMaskHints
-            let countryCode = lastConnectCountryCode
-            let bootstrapCdnUrl = lastConnectBootstrapCdnUrl
-            let bootstrapTelegramToken = lastConnectBootstrapTelegramToken
-            let bootstrapTelegramChat = lastConnectBootstrapTelegramChat
-            let bootstrapGithub = lastConnectBootstrapGithub
-            let serverSigningKey = lastConnectServerSigningKey
-            // Wait for disconnect's helper round-trip to actually flip isConnected/isConnecting
-            // before reconnecting — connect() no-ops while isConnected is still true.
-            disconnect { [weak self] in
-                self?.connect(key: key, fullTunnel: fullTunnel, mtlsCertPath: mtlsCertPath,
-                               excludeRoutes: excludeRoutes, adaptiveLevel: adaptiveLevel,
-                               dnsProxy: dnsProxy, killSwitch: killSwitch, preferredMask: preferredMask,
-                               polymorphicBase: polymorphicBase, shareMaskFeedback: shareMaskFeedback,
-                               receiveMaskHints: receiveMaskHints, countryCode: countryCode,
-                               bootstrapCdnUrl: bootstrapCdnUrl, bootstrapTelegramToken: bootstrapTelegramToken,
-                               bootstrapTelegramChat: bootstrapTelegramChat, bootstrapGithub: bootstrapGithub,
-                               serverSigningKey: serverSigningKey)
-            }
-        }
-    }
-
 }

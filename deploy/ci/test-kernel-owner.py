@@ -108,6 +108,32 @@ fn owner_correct_api_reaches_registration_once() {
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_dkms_removal_selects_one_registered_version(self):
+        script = ROOT / "platforms/linux-kernel/scripts/uninstall-dkms.sh"
+        with tempfile.TemporaryDirectory(prefix="aivpn-dkms-") as tmp:
+            stub = Path(tmp)
+            commands = {
+                "dkms": 'if [ "$1" = status ]; then printf "%s" "$STATUS"; else echo "$*" >> "$CALLS"; fi',
+                "modprobe": 'exit 0',
+                "rm": 'echo "$*" >> "$CALLS"',
+            }
+            for name, body in commands.items():
+                command = stub / name
+                command.write_text("#!/bin/sh\n" + body + "\n")
+                command.chmod(0o755)
+            calls = stub / "calls"
+            env = os.environ | {"PATH": tmp + os.pathsep + os.environ["PATH"], "CALLS": str(calls)}
+            for status in ("aivpn/0.2.0: added", "aivpn/0.2.0, 7.1, x86_64: installed"):
+                subprocess.run(["bash", script], env=env | {"STATUS": status},
+                               capture_output=True, check=True)
+                self.assertEqual(calls.read_text().splitlines(),
+                                 ["remove -m aivpn -v 0.2.0 --all", "-rf /usr/src/aivpn-0.2.0"])
+                calls.unlink()
+            ambiguous = "aivpn/0.2.0: added\naivpn/0.3.0: added"
+            result = subprocess.run(["bash", script], env=env | {"STATUS": ambiguous}, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(calls.exists())
+
     def test_make_rejects_missing_header_tree(self):
         with tempfile.TemporaryDirectory(prefix="aivpn-kernel-config-") as tmp:
             result = subprocess.run(["make", "-s", "-C", str(ROOT / "platforms/linux-kernel"),

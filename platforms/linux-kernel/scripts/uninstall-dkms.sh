@@ -3,15 +3,19 @@
 set -euo pipefail
 
 MODNAME="aivpn"
-VERSION="${1:-$(dkms status -m aivpn 2>/dev/null | awk -F'[,/]' 'NR==1{print $2}' | tr -d ' ')}"
-
-if [[ -z "${VERSION}" ]]; then
-    echo "ERROR: cannot determine installed version. Pass version as argument." >&2
+VERSION=${1:-}
+if [[ -z $VERSION ]]; then
+    VERSION=$(dkms status -m "$MODNAME" | awk -F'[,/:[:space:]]+' -v mod="$MODNAME" '$1 == mod {print $2}' | sort -u)
+fi
+if [[ ! $VERSION =~ ^[a-zA-Z0-9][a-zA-Z0-9._+~-]*$ ]]; then
+    echo "ERROR: pass one registered module version." >&2
     exit 1
 fi
 
-echo "[aivpn] Unloading module..."
-modprobe -r "${MODNAME}" 2>/dev/null || true
+if [[ -d /sys/module/$MODNAME ]]; then
+    echo "[aivpn] Unloading module..."
+    modprobe -r "${MODNAME}"
+fi
 
 echo "[aivpn] dkms remove..."
 dkms remove -m "${MODNAME}" -v "${VERSION}" --all

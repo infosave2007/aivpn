@@ -34,6 +34,28 @@ mod tests {
     use super::*;
     use aivpn_common::network_config::{VpnNetworkConfig, DEFAULT_VPN_MTU};
 
+    // Настоящий служебный работник запускается в отдельном процессе со своим
+    // кешем. Тесты первых пакетов и повторного выбора воспроизводят этот цикл.
+    fn in_fresh_worker(test: &str) -> bool {
+        const MARKER: &str = "AIVPN_TEST_FRESH_BOOTSTRAP";
+        let name = format!("managed_worker_config::tests::{test}");
+        if std::env::var(MARKER).ok().as_ref() == Some(&name) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(MARKER, &name)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
     #[test]
     fn worker_reactor_advances_while_service_confirmation_blocks() {
         let runtime = runtime().unwrap();
@@ -119,21 +141,7 @@ mod tests {
     #[test]
     #[cfg(not(feature = "production-secure"))]
     fn automatic_first_mask_matches_the_shared_client_bootstrap_contract() {
-        // Другие сессии в тестовом процессе запоминают успешную маску. Первая
-        // попытка проверяется в новом процессе без этого намеренного кеша.
-        const FRESH: &str = "AIVPN_TEST_FRESH_BOOTSTRAP";
-        if std::env::var_os(FRESH).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "managed_worker_config::tests::automatic_first_mask_matches_the_shared_client_bootstrap_contract", "--nocapture"])
-                .env(FRESH, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if !in_fresh_worker("automatic_first_mask_matches_the_shared_client_bootstrap_contract") {
             return;
         }
         let mut profile = profile();
@@ -205,6 +213,9 @@ mod tests {
 
     #[test]
     fn verified_inline_descriptor_shapes_the_first_worker_packet() {
+        if !in_fresh_worker("verified_inline_descriptor_shapes_the_first_worker_packet") {
+            return;
+        }
         let profile = profile();
         let config = client_config(&profile, "managed-test".into()).unwrap();
         assert!(config
@@ -226,6 +237,9 @@ mod tests {
 
     #[test]
     fn reconnect_uses_verified_memory_updates_without_reading_user_files() {
+        if !in_fresh_worker("reconnect_uses_verified_memory_updates_without_reading_user_files") {
+            return;
+        }
         use aivpn_common::mask::{derive_bootstrap_candidate, BootstrapDescriptor};
         use ed25519_dalek::Signer;
         let signing = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
@@ -259,6 +273,11 @@ mod tests {
 
     #[test]
     fn reconnect_changes_candidate_resets_after_success_and_stops_after_rejection() {
+        if !in_fresh_worker(
+            "reconnect_changes_candidate_resets_after_success_and_stops_after_rejection",
+        ) {
+            return;
+        }
         let profile = profile();
         let mut state = ReconnectState::default();
         let first = state.config(&profile, "managed-test".into()).unwrap();

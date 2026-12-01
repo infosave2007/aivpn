@@ -241,12 +241,13 @@ proxy.all('/*', requireReadAccess(), async (c) => {
   })
 
   const method = c.req.method
-  // DELETE with a body is valid per RFC 9110 §9.3.5; forward if Content-Length > 0
-  // or Transfer-Encoding is present (e.g. bulk-delete endpoints).
-  const deleteHasBody = method === 'DELETE'
-    && (Number(c.req.header('content-length') ?? 0) > 0
-      || !!c.req.header('transfer-encoding'))
-  const hasBody = (method !== 'GET' && method !== 'HEAD' && method !== 'DELETE') || deleteHasBody
+  const body = method === 'GET' || method === 'HEAD' ? null : c.req.raw.body
+  // Без тела заявленная длина заставила бы демон ждать байты, которых не будет.
+  if (!body) delete forwardHeaders['content-length']
+  // У DELETE без Content-Length клиент Node не включает передачу по частям автоматически.
+  if (body && method === 'DELETE' && !forwardHeaders['content-length']) {
+    forwardHeaders['transfer-encoding'] = 'chunked'
+  }
 
   // Cap the REQUEST body size on this buffered (non-SSE) forward path to bound
   // memory. Reject early when a declared Content-Length exceeds the limit; the
@@ -260,14 +261,12 @@ proxy.all('/*', requireReadAccess(), async (c) => {
   const tooLargeMsg = `Payload too large (limit ${maxBodyBytes} bytes; raise ${
     canonicalPath === '/api/v1/backup/import' ? 'PROXY_MAX_BACKUP_BODY_BYTES' : 'PROXY_MAX_BODY_BYTES'
   } if this request is legitimate)`
-  if (hasBody) {
+  if (body) {
     const declaredLen = Number(c.req.header('content-length'))
     if (Number.isFinite(declaredLen) && declaredLen > maxBodyBytes) {
       return c.json({ error: tooLargeMsg }, 413)
     }
   }
-
-  const body = hasBody ? c.req.raw.body : null
 
   try {
     const upstream = await forwardToUnixSocket(method, fullPath, forwardHeaders, body, maxBodyBytes, c.req.raw.signal)
@@ -280,6 +279,10 @@ proxy.all('/*', requireReadAccess(), async (c) => {
       }
     }
 
+    if (method === 'HEAD' || [204, 205, 304].includes(upstream.status)) {
+      upstream.body.resume()
+      return new Response(null, { status: upstream.status, headers: responseHeaders })
+    }
     // Readable.toWeb сохраняет backpressure и закрывает сокет при отмене чтения.
     return new Response(Readable.toWeb(upstream.body) as ReadableStream<Uint8Array>, {
       status: upstream.status,

@@ -1,18 +1,17 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=aivpn
-PKG_VERSION:=1.3.1
+PKG_VERSION:=1.3.2
 PKG_RELEASE:=1
 
-PKG_SOURCE_PROTO:=git
-PKG_SOURCE_URL:=https://github.com/infosave2007/aivpn.git
-# Рецепт выпуска использует тег основного репозитория.
-PKG_SOURCE_VERSION:=v$(PKG_VERSION)
-# TODO(security): значение "skip" отключает проверку архива исходников.
-# Настоящий хеш можно получить только средствами OpenWrt. В buildroot или SDK
-# с этим пакетом выполните `make package/aivpn/download V=s` либо
-# `./scripts/download.pl`, затем укажите полученный sha256 вместо "skip".
-PKG_MIRROR_HASH:=skip
+# Архив тега содержит этот рецепт и не может хранить собственный хеш.
+# Источник закреплен на коммите выпуска, сделанном до изменения рецепта.
+PKG_SOURCE_URL:=https://codeload.github.com/infosave2007/aivpn/tar.gz
+PKG_SOURCE_URL_FILE:=b0b31c6735cdce38be4e7d4a4cbc4cd7fa06fdba
+PKG_SOURCE:=$(PKG_NAME)-$(PKG_SOURCE_URL_FILE).tar.gz
+PKG_HASH:=e6f37ee7e2b9743e8199c7dea814e7e5943848d97b6f048037ccc0b3effb53ec
+# Архив коммита распаковывается в каталог aivpn-<коммит>.
+PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_SOURCE_URL_FILE)
 
 PKG_BUILD_DEPENDS:=rust/host
 PKG_BUILD_PARALLEL:=1
@@ -51,8 +50,6 @@ define Package/aivpn/install
 	$(INSTALL_CONF) ./files/aivpn.config $(1)/etc/config/aivpn
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/aivpn.init $(1)/etc/init.d/aivpn
-	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface
-	$(INSTALL_DATA) ./files/aivpn.hotplug $(1)/etc/hotplug.d/iface/50-aivpn
 endef
 
 $(eval $(call BuildPackage,aivpn))

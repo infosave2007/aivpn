@@ -17,6 +17,18 @@ const PERMISSION_TIME: Duration = Duration::from_secs(300);
 const REFRESH_AFTER: Duration = Duration::from_secs(180);
 const CHANNEL: u16 = 0x4000;
 
+pub(crate) fn channel_payload(wire: &[u8]) -> Option<&[u8]> {
+    if wire.len() < 4 || wire[..2] != CHANNEL.to_be_bytes() {
+        return None;
+    }
+    let n = usize::from(u16::from_be_bytes([wire[2], wire[3]]));
+    if !(1..=1376).contains(&n) || (wire.len() != 4 + n && wire.len() != 4 + n.next_multiple_of(4))
+    {
+        return None;
+    }
+    Some(&wire[4..4 + n])
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Allocate,
@@ -272,16 +284,9 @@ impl TurnMask {
             return Ok(());
         }
         if wire[0] & 0xc0 == 0x40 {
-            if self.ready(now)
-                && wire.len() >= 4
-                && u16::from_be_bytes([wire[0], wire[1]]) == CHANNEL
-            {
-                let length = usize::from(u16::from_be_bytes([wire[2], wire[3]]));
-                if (1..=1376).contains(&length)
-                    && (wire.len() == length + 4 || wire.len() == length.next_multiple_of(4) + 4)
-                    && self.payloads.len() < QUEUE
-                {
-                    self.payloads.push_back(wire[4..4 + length].to_vec());
+            if self.ready(now) && self.payloads.len() < QUEUE {
+                if let Some(payload) = channel_payload(wire) {
+                    self.payloads.push_back(payload.to_vec());
                 }
             }
             return Ok(());

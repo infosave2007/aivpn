@@ -89,6 +89,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     // immediately instead of waiting out the RX-silence watchdogs.
     private var pathMonitor: NWPathMonitor?
     private var pathChanges = NetworkPathChanges()
+    private var pathConfirmation: DispatchWorkItem?
     // L5: count of inbound (packetFlow → Rust) packets dropped because the
     // bridge socket buffer was full (write() EAGAIN). Debug visibility only.
     // Touched exclusively on bridgeQueue.
@@ -680,6 +681,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private func closeBridgeResources() {
         isStopped = true
         bridgeQueue.sync {
+            pathConfirmation?.cancel()
+            pathConfirmation = nil
             pathMonitor?.cancel()
             pathMonitor = nil
             rehomeWatch?.cancel()
@@ -784,7 +787,12 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler?(serialize(["error": "bad request"]))
                 return
             }
-            let body = (json["body_b64"] as? String).flatMap { Data(base64Encoded: $0) } ?? Data()
+            let encodedBody = json["body_b64"] ?? ""
+            guard let encodedBody = encodedBody as? String,
+                  let body = Data(base64Encoded: encodedBody) else {
+                completionHandler?(serialize(["error": "bad request"]))
+                return
+            }
             // aivpn_mgmt_request blocks its calling thread for up to 10s
             // awaiting the correlated response — never block the IPC callout
             // queue with that (the app's 1s get_traffic polls arrive on it).
@@ -1032,27 +1040,41 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - Network path monitoring (H2)
 
-    /// Watches for interface changes (WiFi↔cellular, airplane-mode flip, hotspot
-    /// handoff). On a meaningful change the current Rust session is stopped via
-    /// aivpn_stop_tunnel() so the in-extension retry loop (startTunnel's thread)
-    /// reconnects on the NEW path immediately, instead of waiting for the
-    /// RX-silence watchdogs to notice the dead flow on the old one. The handler
-    /// runs on bridgeQueue; pathChanges is touched only there.
     private func startPathMonitor() {
-        pathMonitor?.cancel()
-        pathChanges = NetworkPathChanges()
-        let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak self] path in
+        bridgeQueue.async { [weak self] in
             guard let self = self, !self.isStopped else { return }
-            let interfaces = path.availableInterfaces.map { "\($0.type)#\($0.name)" }
-            guard self.pathChanges.update(satisfied: path.status == .satisfied, interfaces: interfaces) else { return }
-            os_log(.info, "aivpn: primary network path changed - restarting tunnel session")
-            // Stops ONLY the Rust session: isStopped stays false, so the retry
-            // loop treats the exit as an internal error and reconnects.
-            aivpn_stop_tunnel()
+            self.pathConfirmation?.cancel()
+            self.pathConfirmation = nil
+            self.pathMonitor?.cancel()
+            self.pathChanges = NetworkPathChanges()
+            let monitor = NWPathMonitor()
+            self.pathMonitor = monitor
+            monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+                guard let self = self, let monitor = monitor,
+                      self.pathMonitor === monitor, !self.isStopped else { return }
+                let interfaces = path.availableInterfaces.filter {
+                    ($0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet)
+                        && path.usesInterfaceType($0.type)
+                }.map { "\($0.type)#\($0.name)" }
+                guard self.pathChanges.update(satisfied: path.status == .satisfied,
+                                              interfaces: interfaces) else { return }
+                self.pathConfirmation?.cancel()
+                self.pathConfirmation = nil
+                guard let candidate = self.pathChanges.pending else { return }
+                let work = DispatchWorkItem { [weak self, weak monitor] in
+                    guard let self = self, let monitor = monitor,
+                          self.pathMonitor === monitor, !self.isStopped else { return }
+                    self.pathConfirmation = nil
+                    if self.pathChanges.confirm(candidate) {
+                        os_log(.info, "aivpn: confirmed underlying network change - restarting session")
+                        aivpn_stop_tunnel()
+                    }
+                }
+                self.pathConfirmation = work
+                self.bridgeQueue.asyncAfter(deadline: .now() + 1, execute: work)
+            }
+            monitor.start(queue: self.bridgeQueue)
         }
-        monitor.start(queue: bridgeQueue)
-        pathMonitor = monitor
     }
 
     // MARK: - Pool re-home healing

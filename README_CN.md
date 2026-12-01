@@ -278,14 +278,14 @@ sudo ./aivpn-client -k "aivpn://..." --full-tunnel
 
 ### 客户端 — macOS
 
-从 [Releases](https://github.com/infosave2007/aivpn/releases) 下载 `aivpn-macos.dmg`，将 **Aivpn.app** 拖入 Applications，启动 — 出现在菜单栏。粘贴连接密钥并点击 **Connect**。
+打开从 [Releases](https://github.com/infosave2007/aivpn/releases) 下载的 `aivpn-macos.dmg`，运行 **AIVPN Installer.pkg**。安装包会安装菜单栏应用、客户端和特权辅助服务。从“应用程序”中启动 AIVPN，粘贴连接密钥并点击 **Connect**。
 
 命令行：
 ```
 sudo ./aivpn-client -k "aivpn://..."
 ```
 
-> 应用通过 `sudo` 请求密码以创建 `utun` 接口。
+> 安装需要管理员授权。通过图形界面连接时，由已安装的辅助服务创建 VPN 接口。
 
 ### 客户端 — Windows
 

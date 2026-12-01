@@ -251,15 +251,52 @@ async fn exercise_idle_transition(mut base: MaskProfile, new_tag_offset: Option<
         .await,
         ControlPayload::KeepaliveAck { echo_ts: 22 }
     ));
-    let state = session.lock();
-    let (offset, length) = kernel_wire_layout(&state, base.tag_offset, base.mdh_len() as u16);
-    assert_eq!(
-        (offset, length),
-        (variant.tag_offset, variant.mdh_len() as u16)
-    );
-    assert_ne!(
-        kernel_offload::kernel_session_sig(&state, offset, length),
-        kernel_offload::kernel_session_sig(&state, base.tag_offset, base.mdh_len() as u16),
-        "Фиксация маски меняет отпечаток раскладки для ядра"
-    );
+    {
+        let state = session.lock();
+        let (offset, length) = kernel_wire_layout(&state, base.tag_offset, base.mdh_len() as u16);
+        assert_eq!(
+            (offset, length),
+            (variant.tag_offset, variant.mdh_len() as u16)
+        );
+        assert_ne!(
+            kernel_offload::kernel_session_sig(&state, offset, length),
+            kernel_offload::kernel_session_sig(&state, base.tag_offset, base.mdh_len() as u16),
+            "Фиксация маски меняет отпечаток раскладки для ядра"
+        );
+    }
+
+    // Пакет отправлен с промежуточной раскладкой. К моменту доставки сервер уже
+    // вернулся к основной, поэтому текущая маска и каталог указывают одну длину.
+    let late = MimicryEngine::new(variant.clone())
+        .build_packet(&keepalive(31), &keys, &mut counter, None)
+        .unwrap();
+    {
+        let mut state = session.lock();
+        state.pending_mask = Some((base.clone(), Instant::now() - Duration::from_secs(1)));
+        assert!(state.commit_pending_mask());
+    }
+    deliver(&gateway, &peer, &late).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(
+                receive_control(
+                    &peer,
+                    &keys,
+                    &mut receive_window,
+                    &mut receive_lengths,
+                    &tag_offsets
+                )
+                .await,
+                ControlPayload::KeepaliveAck { echo_ts: 31 }
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(session
+        .lock()
+        .previous_payload_offset(Instant::now() + aivpn_common::mask_transition::RECEIVE_GRACE)
+        .is_none());
 }

@@ -23,6 +23,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.net.InetAddress
 
+internal fun shouldSwitchUnderlyingNetwork(currentUsable: Boolean, wifiUpgrade: Boolean, captivePortal: Boolean): Boolean =
+    !currentUsable || (wifiUpgrade && !captivePortal)
+
 /**
  * Android VPN service — thin orchestrator over the Rust core (libaivpn_core.so).
  *
@@ -1135,7 +1138,8 @@ class AivpnService : VpnService() {
                     val wifiUpgrade = previousCaps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true &&
                         caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                     // Дополнительная SIM или другая живая сеть не меняет выбранный путь.
-                    if (previousAlive && !wifiUpgrade) return
+                    if (!shouldSwitchUnderlyingNetwork(previousAlive, wifiUpgrade,
+                            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL))) return
                     currentUnderlyingNetwork = network
                     if (isRunning && !networkTrigger) {
                         Log.d(TAG, "Underlying network switched: $previous -> $network; restarting tunnel")
@@ -1150,7 +1154,9 @@ class AivpnService : VpnService() {
                     knownCapabilities.remove(network)
                     Log.d(TAG, "Underlying network lost: $network")
                     if (network != currentUnderlyingNetwork && network != transportUnderlyingNetwork) return
-                    currentUnderlyingNetwork = findUsableUnderlyingNetwork(cm)
+                    // Система еще может сообщать возможности теряемой сети, поэтому
+                    // замену выбираем только среди остальных.
+                    currentUnderlyingNetwork = findUsableUnderlyingNetwork(cm, exclude = network)
                     // Потеря сети прерывает также DNS и незавершенный handshake.
                     if (isRunning && !networkTrigger) {
                         Log.d(TAG, "Underlying network lost; reconnecting via $currentUnderlyingNetwork")
@@ -1797,11 +1803,11 @@ class AivpnService : VpnService() {
         throw CancellationException("Cancelled while waiting for network")
     }
 
-    private fun findUsableUnderlyingNetwork(cm: ConnectivityManager): Network? {
+    private fun findUsableUnderlyingNetwork(cm: ConnectivityManager, exclude: Network? = null): Network? {
         fun usable(network: Network): Boolean =
-            cm.getNetworkCapabilities(network)?.let(::isUsableUnderlyingNetwork) == true
+            network != exclude && cm.getNetworkCapabilities(network)?.let(::isUsableUnderlyingNetwork) == true
         cm.activeNetwork?.takeIf(::usable)?.let { return it }
-        val networks = cm.allNetworks.mapNotNull { network ->
+        val networks = cm.allNetworks.filter { it != exclude }.mapNotNull { network ->
             cm.getNetworkCapabilities(network)?.takeIf(::isUsableUnderlyingNetwork)?.let { network to it }
         }
         // При активном VPN activeNetwork указывает на него. Порядок allNetworks

@@ -76,7 +76,7 @@ fn fill(seed: &[u8; 32], direction: Direction, sequence: u64, bytes: &mut [u8]) 
         .fill(bytes);
 }
 
-fn checksum(bytes: &[u8]) -> u16 {
+pub(crate) fn checksum(bytes: &[u8]) -> u16 {
     let mut sum: u32 = bytes
         .as_chunks::<2>()
         .0

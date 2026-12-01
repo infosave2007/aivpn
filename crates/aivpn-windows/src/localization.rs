@@ -40,6 +40,8 @@ pub struct AppSettings {
     pub bootstrap_cdn_url: String,
     #[serde(default)]
     pub bootstrap_telegram_token: String,
+    #[serde(skip)]
+    pub(crate) unreadable_token: Option<String>,
     #[serde(default)]
     pub bootstrap_telegram_chat: String,
     #[serde(default)]
@@ -70,7 +72,7 @@ fn default_preferred_mask() -> String {
 }
 
 fn settings_path() -> PathBuf {
-    dirs::data_local_dir()
+    crate::local_data_dir()
         .unwrap_or_default()
         .join("AIVPN")
         .join("settings.json")
@@ -111,14 +113,11 @@ impl AppSettings {
                                 }
                             }
                             Err(e) => {
-                                // Corrupted or from a different user/machine — drop it
-                                // rather than risk treating ciphertext as a live token,
-                                // same treatment KeyStorage gives an undecryptable key.
                                 crate::vpn_manager::gui_log(&format!(
-                                    "aivpn: dropping corrupt bootstrap_telegram_token: {e}"
+                                    "Недоступен сохраненный токен bootstrap: {e}"
                                 ));
-                                s.bootstrap_telegram_token = String::new();
-                                needs_save = true;
+                                s.unreadable_token =
+                                    Some(std::mem::take(&mut s.bootstrap_telegram_token));
                             }
                         }
                     }
@@ -132,7 +131,7 @@ impl AppSettings {
             }
         }
         // Migrate from legacy lang.txt
-        let lang_txt = dirs::data_local_dir()
+        let lang_txt = crate::local_data_dir()
             .unwrap_or_default()
             .join("AIVPN")
             .join("lang.txt");
@@ -156,6 +155,7 @@ impl AppSettings {
             connect_on_startup: false,
             bootstrap_cdn_url: String::new(),
             bootstrap_telegram_token: String::new(),
+            unreadable_token: None,
             bootstrap_telegram_chat: String::new(),
             bootstrap_github: String::new(),
             server_signing_key: String::new(),
@@ -177,6 +177,8 @@ impl AppSettings {
                 &on_disk.bootstrap_telegram_token,
             )
             .map_err(|e| format!("Cannot encrypt bootstrap token; settings were not saved: {e}"))?;
+        } else if let Some(stored) = &self.unreadable_token {
+            on_disk.bootstrap_telegram_token.clone_from(stored);
         }
         let json = serde_json::to_vec_pretty(&on_disk).map_err(|e| e.to_string())?;
         let nonce = base64::Engine::encode(
@@ -718,5 +720,34 @@ mod appearance_settings_tests {
             after[field] = before[field].clone();
         }
         assert_eq!(after, before);
+    }
+}
+
+#[cfg(test)]
+mod token_storage_tests {
+    use super::*;
+
+    #[test]
+    fn unrelated_edits_preserve_unavailable_token_until_explicit_removal() {
+        let path = settings_path();
+        let opaque = "opaque-dpapi-fixture";
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let value = serde_json::json!({ "bootstrap_telegram_token": opaque });
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+        let mut settings = AppSettings::load();
+        assert!(settings.bootstrap_telegram_token.is_empty());
+        settings.kill_switch = true;
+        settings.save().unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["bootstrap_telegram_token"], opaque);
+        assert_eq!(saved["kill_switch"], true);
+
+        settings.unreadable_token = None;
+        settings.save().unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["bootstrap_telegram_token"], "");
     }
 }
