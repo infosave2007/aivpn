@@ -143,6 +143,7 @@ struct QueuedPacket {
     masked: bool,
     quic_inner: bool,
     quic_context: Option<mask_socket::QuicContext>,
+    retired_rtc: Option<mask_socket::RetiredRtcReceipt>,
 }
 
 /// Hash a socket address for privacy-preserving logging (MED-4)
@@ -2867,6 +2868,73 @@ mod tests {
         let mut s = Session::new([9u8; 16], addr, keys, [0u8; 32]);
         s.client_id = client_id;
         Arc::new(parking_lot::Mutex::new(s))
+    }
+
+    #[tokio::test]
+    async fn gateway_data_liveness_uses_assigned_addresses_and_regular_downlink() {
+        use aivpn_common::data_liveness::{DataLiveness, Reply};
+        let mut gateway = Gateway::new(make_test_gateway_config("data-liveness")).unwrap();
+        let client_ip = "10.0.0.2".parse().unwrap();
+        let gateway_ip = gateway.config.network_config.server_vpn_ip;
+        let session = make_bare_session(None);
+        session.lock().vpn_ip = Some(client_ip);
+        let mut downlink = gateway.chain_reverse_rx.take().unwrap();
+        let (writer, mut tun) = tokio::sync::mpsc::channel(2);
+        gateway.tun_write_tx = Some(writer);
+        let mut liveness = DataLiveness::new(0, [21; 8]);
+        let request = liveness.request(client_ip, gateway_ip);
+        liveness.probe_sent(std::time::Instant::now());
+
+        // До допуска сессии ответ не отправляется.
+        gateway
+            .forward_client_data(&session, &request, true)
+            .await
+            .unwrap();
+        assert!(downlink.try_recv().is_err());
+        assert!(tun.try_recv().is_err());
+        session.lock().is_site_peer = true;
+        gateway
+            .forward_client_data(&session, &request, true)
+            .await
+            .unwrap();
+        let reply = downlink.try_recv().unwrap();
+        assert_eq!(liveness.receive_reply(&reply, 0), Reply::Verified);
+        let mut unrelated = DataLiveness::new(0, [99; 8]);
+        unrelated.request(client_ip, gateway_ip);
+        unrelated.probe_sent(std::time::Instant::now());
+        assert_eq!(unrelated.receive_reply(&reply, 0), Reply::Ignored);
+        let mut wrong_address = DataLiveness::new(0, [21; 8]);
+        wrong_address.request("10.0.0.3".parse().unwrap(), gateway_ip);
+        wrong_address.probe_sent(std::time::Instant::now());
+        assert_eq!(wrong_address.receive_reply(&reply, 0), Reply::Ignored);
+
+        // Старый сервер также может ответить обычным ICMP. После успешного
+        // echo потеря трех следующих ответов обнаруживается при живом control.
+        liveness.received_data(0);
+        let now = std::time::Instant::now();
+        let mut recovered = false;
+        for t in 1..55 {
+            let tick = now + std::time::Duration::from_secs(t);
+            match liveness.poll(tick, t * 700, std::time::Duration::ZERO) {
+                aivpn_common::data_liveness::Action::Probe => liveness.probe_sent(tick),
+                aivpn_common::data_liveness::Action::Reconnect => {
+                    recovered = true;
+                    break;
+                }
+                aivpn_common::data_liveness::Action::Wait => {}
+            }
+        }
+        assert!(recovered);
+        assert!(tun.try_recv().is_err());
+
+        // Обычный ICMP, включая echo к другому узлу, идет своей прежней дорогой.
+        let other = liveness.request(client_ip, "10.0.0.8".parse().unwrap());
+        gateway
+            .forward_client_data(&session, &other, true)
+            .await
+            .unwrap();
+        assert_eq!(tun.try_recv().unwrap(), other);
+        assert!(downlink.try_recv().is_err());
     }
 
     #[tokio::test]

@@ -1858,13 +1858,15 @@ impl Tunnel {
     /// Disable full-tunnel mode on Windows
     #[cfg(target_os = "windows")]
     fn disable_full_tunnel(&mut self) {
-        use std::process::Command;
-
         if let Err(error) = self.owned_windows_tunnel_routes.clear_full_ipv4() {
             warn!("Не удалось удалить собственные маршруты полного туннеля: {error}");
         }
         if let Some(server_ip) = self.server_ip.as_ref().filter(|ip| !ip.contains(':')) {
-            let _ = Command::new("route").args(["delete", server_ip]).status();
+            if let Err(error) =
+                Self::run_windows_route(&["delete", server_ip], "remove server bypass route")
+            {
+                warn!("Could not run route cleanup: {error}");
+            }
         }
         info!("Full tunnel routes removed");
     }

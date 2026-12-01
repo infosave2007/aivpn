@@ -1678,21 +1678,23 @@ impl App {
             }
             Message::LayoutChanged(layout) => {
                 self.set_layout(layout);
-                self.settings.save();
+                self.persist_settings();
             }
             Message::ColorSchemeChanged(scheme) => {
                 self.settings.color_scheme = Some(scheme);
                 if scheme != ColorScheme::System {
                     self.settings.dark_mode = scheme == ColorScheme::Dark;
                 }
-                self.settings.save();
+                self.persist_settings();
             }
             Message::SystemThemeChanged(mode) => self.system_theme = mode,
             Message::ToggleKeyVisibility => self.dlg_key_visible = !self.dlg_key_visible,
             Message::CancelRemoveProfile => self.pending_remove = None,
             Message::ConfirmRemoveProfile => {
                 if let Some(idx) = self.pending_remove.take() {
-                    self.storage.remove(idx);
+                    if let Err(error) = self.storage.remove(idx) {
+                        self.show_storage_error(error);
+                    }
                 }
             }
             Message::BrowseMtlsCert => {
@@ -2093,13 +2095,16 @@ impl App {
             Message::SaveLogPathChosen(path) => {
                 if let Some(path) = path {
                     let content = self.log_lines.join("\n");
-                    let _ = std::fs::write(&path, content);
+                    if let Err(error) = std::fs::write(&path, content) {
+                        self.show_storage_error(format!("Не удалось сохранить журнал: {error}"));
+                    }
                 }
             }
             Message::SelectProfile(idx) => {
                 if idx < self.storage.keys.len() {
-                    self.storage.selected = Some(idx);
-                    self.storage.save();
+                    if let Err(error) = self.storage.select(idx) {
+                        self.show_storage_error(error);
+                    }
                 }
             }
             Message::ShowAddDialog => {
@@ -2171,7 +2176,10 @@ impl App {
                                     conn_key.exclude_routes = previous.exclude_routes.clone();
                                     conn_key.proxy_listen = previous.proxy_listen.clone();
                                 }
-                                self.storage.update(idx, conn_key);
+                                if let Err(error) = self.storage.update(idx, conn_key) {
+                                    self.dlg_error = Some(error);
+                                    return Task::none();
+                                }
                             }
                             DialogMode::None => {}
                         }
@@ -2197,47 +2205,54 @@ impl App {
                 } else {
                     "ru".to_string()
                 };
-                self.settings.save();
+                self.persist_settings();
             }
             Message::ToggleKillSwitch(v) => {
                 self.settings.kill_switch = v;
-                self.settings.save();
+                self.persist_settings();
             }
             Message::AdaptiveLevelChanged(opt) => {
                 self.settings.adaptive_level = opt.to_level();
-                self.settings.save();
+                self.persist_settings();
             }
             Message::DnsProxyChanged(s) => {
                 self.settings.dns_proxy = s;
-                self.settings.save();
+                self.persist_settings();
             }
             Message::ExcludeRoutesChanged(s) => {
                 self.settings.exclude_routes = s;
-                self.settings.save();
+                self.persist_settings();
             }
             Message::SplitEnabledChanged(value) => {
                 self.settings.split_enabled = value;
-                self.settings.save();
+                self.persist_settings();
             }
             Message::IncludeRoutesChanged(s) => {
                 self.settings.include_routes = s;
-                self.settings.save();
+                self.persist_settings();
             }
             Message::ToggleSocks5(v) => {
                 self.settings.socks5_enabled = v;
-                self.settings.save();
+                self.persist_settings();
             }
             Message::Socks5AddrChanged(s) => {
                 self.settings.socks5_addr = s;
-                self.settings.save();
+                self.persist_settings();
             }
             Message::ToggleAutostart(v) => {
-                self.settings.autostart = v;
-                self.settings.save();
-                if v {
-                    write_autostart_entry();
+                let result = if v {
+                    write_autostart_entry()
                 } else {
-                    remove_autostart_entry();
+                    remove_autostart_entry()
+                };
+                match result {
+                    Ok(()) => {
+                        self.settings.autostart = v;
+                        self.persist_settings();
+                    }
+                    Err(error) => {
+                        self.show_storage_error(format!("Не удалось изменить автозапуск: {error}"))
+                    }
                 }
             }
             Message::MaskOptionChanged(mask_id) => {
@@ -2248,19 +2263,19 @@ impl App {
                     // stored value stays true and could still be persisted/reused).
                     self.settings.polymorphic_mask = false;
                 }
-                self.settings.save();
+                self.persist_settings();
             }
             Message::TogglePolymorphicMask(v) => {
                 self.settings.polymorphic_mask = v;
-                self.settings.save();
+                self.persist_settings();
             }
             Message::ToggleShareMaskFeedback(v) => {
                 self.settings.share_mask_feedback = v;
-                self.settings.save();
+                self.persist_settings();
             }
             Message::ToggleReceiveMaskHints(v) => {
                 self.settings.receive_mask_hints = v;
-                self.settings.save();
+                self.persist_settings();
             }
             Message::CountryCodeChanged(s) => {
                 let cleaned: String = s
@@ -2270,7 +2285,7 @@ impl App {
                     .collect::<String>()
                     .to_uppercase();
                 self.settings.country_code = cleaned;
-                self.settings.save();
+                self.persist_settings();
             }
             // ── Extra settings section (aivpn_common::ui_ext) ──────────────
             // Generic handling: the GUI mutates whatever field the descriptor
@@ -2335,23 +2350,23 @@ impl App {
             }
             Message::BootstrapCdnUrlChanged(s) => {
                 self.settings.bootstrap_cdn_url = s;
-                self.settings.save();
+                self.persist_settings();
             }
             Message::BootstrapTelegramTokenChanged(s) => {
                 self.settings.bootstrap_telegram_token = s;
-                self.settings.save();
+                self.persist_settings();
             }
             Message::BootstrapTelegramChatChanged(s) => {
                 self.settings.bootstrap_telegram_chat = s;
-                self.settings.save();
+                self.persist_settings();
             }
             Message::BootstrapGithubChanged(s) => {
                 self.settings.bootstrap_github = s;
-                self.settings.save();
+                self.persist_settings();
             }
             Message::ServerSigningKeyChanged(s) => {
                 self.settings.server_signing_key = s;
-                self.settings.save();
+                self.persist_settings();
             }
             Message::StatsRefresh(s) => {
                 if self.has_desktop_session() {
@@ -3877,6 +3892,17 @@ impl App {
             admin::pin_target(self.desktop_administration_target(), future),
             mapper,
         )
+    }
+
+    fn persist_settings(&mut self) {
+        if let Err(error) = self.settings.save() {
+            self.show_storage_error(format!("Не удалось сохранить настройки: {error}"));
+        }
+    }
+
+    fn show_storage_error(&mut self, error: String) {
+        self.push_log(error);
+        self.logs_open = true;
     }
 
     fn push_log(&mut self, line: String) {

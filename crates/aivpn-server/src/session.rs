@@ -161,6 +161,7 @@ pub struct Session {
     /// Pending mask awaiting grace period before activation.
     /// Stored as (new_mask, timestamp_when_MaskUpdate_was_sent).
     pub pending_mask: Option<(MaskProfile, Instant)>,
+    previous_payload_layout: Option<(usize, Instant)>,
     /// Подтвержденное поколение и единственное незавершенное обновление.
     pub mask_revision: u64,
     pub mask_receipt: Option<aivpn_common::mask_transition::MaskReceipt>,
@@ -634,6 +635,7 @@ impl Session {
             last_server_send: now,
             mask: None,
             pending_mask: None,
+            previous_payload_layout: None,
             mask_receipt: None,
             mask_revision: 0,
             legacy_mask_changed: false,
@@ -1318,12 +1320,25 @@ impl Session {
         true
     }
 
+    pub(crate) fn previous_payload_offset(&self, now: Instant) -> Option<usize> {
+        self.previous_payload_layout
+            .filter(|(_, until)| now < *until)
+            .map(|(offset, _)| offset)
+    }
+
     fn activate_pending_mask(&mut self) -> bool {
         let Some((new_mask, _)) = self.pending_mask.take() else {
             return false;
         };
         info!("Committing deferred mask switch to '{}'", new_mask.mask_id);
         self.legacy_mask_changed = self.pending_mask_exchange.is_none();
+        self.previous_payload_layout = self.mask.as_ref().map(|mask| {
+            let len = mask.mdh_len();
+            (
+                len + mask.effective_tag_prefix_len(len),
+                Instant::now() + aivpn_common::mask_transition::RECEIVE_GRACE,
+            )
+        });
         self.mask = Some(new_mask);
         self.mask_revision = self.mask_revision.saturating_add(1);
         self.rebuild_mdh_pool();

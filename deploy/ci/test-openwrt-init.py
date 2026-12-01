@@ -74,6 +74,10 @@ procd_close_instance() { record close; }
         self.assertIn(['set', 'env', 'AIVPN_PRESHARED_KEY=test-psk'], calls)
         self.assertFalse(any('test-psk' in call for call in calls if 'command' in call))
 
+    def test_package_leaves_wan_events_to_the_running_client(self):
+        recipe = (INIT.parent.parent / 'Makefile').read_text()
+        self.assertNotIn('/etc/hotplug.d/iface/50-aivpn', recipe)
+
     def test_reconnect_signals_client_without_removing_guard(self):
         result, calls, _ = self.start(action='reconnect')
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -151,55 +151,17 @@ impl AppSettings {
             std::fs::read_to_string(&path)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
+                .unwrap_or_else(|| {
+                    crate::private_json::set_aside_unreadable(&path);
+                    Self::default()
+                })
         } else {
             Self::default()
         }
     }
 
-    pub fn save(&self) {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        let path = settings_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-            // settings.json can hold a real credential (the bootstrap
-            // Telegram bot token), so keep the directory owner-only here
-            // too — don't rely on key_storage::save() having run first.
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-        let Ok(json) = serde_json::to_string_pretty(self) else {
-            return;
-        };
-
-        // Write 0600 to a temp file then atomically rename (same pattern as
-        // key_storage.rs): a crash mid-write can't corrupt the existing
-        // settings and the Telegram token is never world-readable.
-        let nonce = base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            aivpn_common::crypto::random_bytes(16),
-        );
-        let tmp = path.with_extension(format!("{nonce}.tmp"));
-        let write_result = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(json.as_bytes()).and_then(|_| f.sync_all()));
-        match write_result {
-            Ok(()) => {
-                if let Err(e) = std::fs::rename(&tmp, &path) {
-                    eprintln!("aivpn: failed to persist settings: {e}");
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            }
-            Err(e) => {
-                eprintln!("aivpn: failed to write settings temp file: {e}");
-                let _ = std::fs::remove_file(&tmp);
-            }
-        }
+    pub fn save(&self) -> std::io::Result<()> {
+        crate::private_json::save(&settings_path(), self)
     }
 }
 
@@ -235,13 +197,10 @@ fn desktop_exec_argument(path: &str) -> String {
 }
 
 /// Write an XDG autostart .desktop entry so AIVPN launches at login.
-pub fn write_autostart_entry() {
-    let path = match autostart_path() {
-        Some(p) => p,
-        None => return,
-    };
+pub fn write_autostart_entry() -> std::io::Result<()> {
+    let path = autostart_path().ok_or_else(|| std::io::Error::other("Не найден каталог XDG"))?;
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
     // When running as an AppImage, current_exe() points inside the ephemeral
     // /tmp/.mount-* squashfs that vanishes on quit, so an autostart entry
@@ -259,13 +218,15 @@ pub fn write_autostart_entry() {
     let content = format!(
         "[Desktop Entry]\nType=Application\nExec={exe}\nName=AIVPN\nX-GNOME-Autostart-enabled=true\n"
     );
-    let _ = std::fs::write(&path, content);
+    std::fs::write(&path, content)
 }
 
 /// Remove the XDG autostart .desktop entry.
-pub fn remove_autostart_entry() {
-    if let Some(path) = autostart_path() {
-        let _ = std::fs::remove_file(path);
+pub fn remove_autostart_entry() -> std::io::Result<()> {
+    let path = autostart_path().ok_or_else(|| std::io::Error::other("Не найден каталог XDG"))?;
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 

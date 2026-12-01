@@ -88,6 +88,9 @@ impl<T> FairQueue<T> {
         self.active.clear();
         self.len = 0;
     }
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.lanes.values_mut().flatten()
+    }
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
         self.lanes.retain(|_, lane| {
             lane.retain(|item| keep(item));

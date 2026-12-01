@@ -22,29 +22,42 @@ if [[ ! -f "$KO" ]]; then
 	echo "module not built: $KO — run 'make' first" >&2
 	exit 1
 fi
-if lsmod | grep -q '^aivpn'; then
+if [[ -d /sys/module/aivpn ]]; then
 	echo "aivpn already loaded — rmmod first" >&2
 	exit 1
 fi
 
 MARK="aivpn-smoke-$$"
-echo "$MARK begin" > /dev/kmsg || true
+echo "$MARK begin" > /dev/kmsg
+loaded=false
+trap 'if [[ $loaded == true ]]; then rmmod aivpn; fi' EXIT
 
 echo "== insmod =="
 insmod "$KO"
+loaded=true
 
 echo "== /proc/aivpn/stats =="
 cat /proc/aivpn/stats
 
 echo "== lsmod =="
-lsmod | grep '^aivpn' || true
+lsmod | grep '^aivpn '
 
 echo "== rmmod =="
 rmmod aivpn
+loaded=false
 
-echo "$MARK end" > /dev/kmsg || true
+echo "$MARK end" > /dev/kmsg
 
 echo "== kernel messages during window =="
-dmesg | sed -n "/$MARK begin/,/$MARK end/p" | grep -iE 'aivpn|oops|warn|bug|panic|call trace' || echo "(clean — no oops/warn)"
+dmesg | awk -v mark="$MARK" '
+    index($0, mark " begin") { active = 1 }
+    active {
+        line = tolower($0)
+        if (line ~ /oops:|warning:|bug:|kernel panic|call trace:/) { bad = 1; print }
+        else if (line ~ /aivpn/) { print }
+    }
+    active && index($0, mark " end") { done = 1; active = 0 }
+    END { if (!done || bad) exit 1 }
+'
 
 echo "OK: load/observe/unload cycle completed cleanly"

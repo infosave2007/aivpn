@@ -67,7 +67,7 @@ impl ConnectionKey {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct KeyStorage {
     pub keys: Vec<ConnectionKey>,
     pub selected: Option<usize>,
@@ -78,25 +78,26 @@ impl KeyStorage {
     pub fn load() -> Self {
         let path = storage_path();
         let (keys, selected) = if path.exists() {
-            std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|s| {
-                    // Try new envelope format first; fall back to legacy bare array.
-                    serde_json::from_str::<StoredData>(&s)
-                        .map(|d| {
-                            // Validate saved selected index.
-                            let sel = d.selected.filter(|&i| i < d.keys.len());
-                            (d.keys, sel)
+            let parsed = std::fs::read_to_string(&path).ok().and_then(|s| {
+                // Try new envelope format first; fall back to legacy bare array.
+                serde_json::from_str::<StoredData>(&s)
+                    .map(|d| {
+                        // Validate saved selected index.
+                        let sel = d.selected.filter(|&i| i < d.keys.len());
+                        (d.keys, sel)
+                    })
+                    .or_else(|_| {
+                        serde_json::from_str::<Vec<ConnectionKey>>(&s).map(|keys| {
+                            let sel = if keys.is_empty() { None } else { Some(0) };
+                            (keys, sel)
                         })
-                        .or_else(|_| {
-                            serde_json::from_str::<Vec<ConnectionKey>>(&s).map(|keys| {
-                                let sel = if keys.is_empty() { None } else { Some(0) };
-                                (keys, sel)
-                            })
-                        })
-                        .ok()
-                })
-                .unwrap_or_default()
+                    })
+                    .ok()
+            });
+            parsed.unwrap_or_else(|| {
+                crate::private_json::set_aside_unreadable(&path);
+                (Vec::new(), None)
+            })
         } else {
             (Vec::new(), None)
         };
@@ -107,87 +108,61 @@ impl KeyStorage {
         }
     }
 
-    pub fn save(&self) {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-            // The keys file holds the full aivpn:// connection key (incl. the
-            // PSK) in plaintext; keep the directory owner-only too.
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
+    fn save(&self) -> Result<(), String> {
         let data = StoredData {
             keys: self.keys.clone(),
             selected: self.selected,
         };
-        let Ok(json) = serde_json::to_string_pretty(&data) else {
-            return;
-        };
+        crate::private_json::save(&self.path, &data)
+            .map_err(|e| format!("Не удалось сохранить профили: {e}"))
+    }
 
-        // Write 0600 to a temp file then atomically rename, so a crash mid-write
-        // can't corrupt the existing keys and the PSK is never world-readable.
-        let nonce = base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            aivpn_common::crypto::random_bytes(16),
-        );
-        let tmp = self.path.with_extension(format!("{nonce}.tmp"));
-        let write_result = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(json.as_bytes()).and_then(|_| f.sync_all()));
-        match write_result {
-            Ok(()) => {
-                if let Err(e) = std::fs::rename(&tmp, &self.path) {
-                    eprintln!("aivpn: failed to persist keys: {e}");
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            }
-            Err(e) => {
-                eprintln!("aivpn: failed to write keys temp file: {e}");
-                let _ = std::fs::remove_file(&tmp);
-            }
-        }
+    fn change(&mut self, edit: impl FnOnce(&mut Self)) -> Result<(), String> {
+        let mut next = self.clone();
+        edit(&mut next);
+        next.save()?;
+        *self = next;
+        Ok(())
     }
 
     pub fn add(&mut self, key: ConnectionKey) -> Result<(), String> {
         if self.keys.iter().any(|k| k.key == key.key) {
-            return Err("Key already exists".to_string());
+            return Err("Key already exists".into());
         }
-        let first = self.keys.is_empty();
-        self.keys.push(key);
-        if first {
-            self.selected = Some(0);
-        }
-        self.save();
-        Ok(())
+        self.change(|next| {
+            next.keys.push(key);
+            if next.keys.len() == 1 {
+                next.selected = Some(0);
+            }
+        })
     }
 
-    pub fn remove(&mut self, idx: usize) {
+    pub fn select(&mut self, idx: usize) -> Result<(), String> {
         if idx >= self.keys.len() {
-            return;
+            return Err("Профиль не найден".into());
         }
-        self.keys.remove(idx);
-        // Keep the selection pointing at the SAME profile: indices above the
-        // removed slot shift down by one; removing the selected profile
-        // falls back to the nearest remaining one.
-        self.selected = match self.selected {
-            Some(s) if s > idx => Some(s - 1),
-            Some(s) if s == idx && self.keys.is_empty() => None,
-            Some(s) if s == idx => Some(s.min(self.keys.len() - 1)),
-            keep => keep,
-        };
-        self.save();
+        self.change(|next| next.selected = Some(idx))
     }
 
-    pub fn update(&mut self, idx: usize, key: ConnectionKey) {
-        if idx < self.keys.len() {
-            self.keys[idx] = key;
-            self.save();
+    pub fn remove(&mut self, idx: usize) -> Result<(), String> {
+        if idx >= self.keys.len() {
+            return Err("Профиль не найден".into());
         }
+        self.change(|next| {
+            next.keys.remove(idx);
+            next.selected = match next.selected {
+                Some(s) if s > idx => Some(s - 1),
+                Some(s) if s == idx => next.keys.len().checked_sub(1).map(|last| s.min(last)),
+                keep => keep,
+            };
+        })
+    }
+
+    pub fn update(&mut self, idx: usize, key: ConnectionKey) -> Result<(), String> {
+        if idx >= self.keys.len() {
+            return Err("Профиль не найден".into());
+        }
+        self.change(|next| next.keys[idx] = key)
     }
 
     pub fn selected_key(&self) -> Option<&ConnectionKey> {
@@ -205,6 +180,44 @@ fn storage_path() -> PathBuf {
 #[cfg(test)]
 mod import_validation_tests {
     use super::*;
+    #[test]
+    fn failed_writes_leave_profile_selection_and_contents_intact() {
+        let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(aivpn_common::crypto::random_bytes(16));
+        let dir = std::env::temp_dir().join(format!("aivpn-profile-{nonce}"));
+        std::fs::create_dir(&dir).unwrap();
+        let blocked = dir.join("file");
+        std::fs::write(&blocked, b"existing file").unwrap();
+        let original = ConnectionKey {
+            name: "one".into(),
+            key: "one".into(),
+            ..Default::default()
+        };
+        let second = ConnectionKey {
+            name: "two".into(),
+            key: "two".into(),
+            ..Default::default()
+        };
+        let mut storage = KeyStorage {
+            path: blocked.join("keys.json"),
+            keys: vec![original.clone(), second],
+            selected: Some(0),
+        };
+        let extra = ConnectionKey {
+            name: "three".into(),
+            key: "three".into(),
+            ..Default::default()
+        };
+        assert!(storage.add(extra.clone()).is_err());
+        assert!(storage.update(0, extra).is_err());
+        assert!(storage.select(1).is_err());
+        assert!(storage.remove(0).is_err());
+        assert_eq!(storage.keys.len(), 2);
+        assert_eq!(storage.selected_key().unwrap().name, original.name);
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"existing file");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn rejects_empty_profiles_and_trims_pasted_keys() {
         for value in ["null", "[]", "{}", r#"{"s":""}"#, r#"{"s":"   "}"#] {

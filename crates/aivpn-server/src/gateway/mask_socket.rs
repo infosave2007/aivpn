@@ -8,7 +8,7 @@ use aivpn_common::{
     error::Result,
     mask_state::MaskState,
     quic_mask::{QuicMask, QuicMaskOutput, QuicRouting},
-    rtc_carrier::{RtcCarrier as RtcMask, RtcKind},
+    rtc_carrier::{MediaSource, RtcCarrier as RtcMask, RtcKind},
     Error,
 };
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -42,6 +42,119 @@ struct RtcAdmission {
     offer: MaskState,
     answer: MaskState,
     inner_budget: usize,
+    source: MediaSource,
+    created: Instant,
+    receive_only: AtomicBool,
+}
+
+pub(super) struct RetiredRtcReceipt {
+    owner: SessionOwner,
+    until: Instant,
+}
+
+impl RetiredRtcReceipt {
+    pub(super) fn accepts(
+        &self,
+        session: &Arc<parking_lot::Mutex<crate::session::Session>>,
+        peer: SocketAddr,
+    ) -> bool {
+        if Instant::now() >= self.until || !self.owner.ptr_eq(&Arc::downgrade(session)) {
+            return false;
+        }
+        let session = session.lock();
+        !session.is_removed()
+            && session.is_ratcheted
+            && session.client_admitted
+            && session.client_addr == peer
+    }
+}
+
+struct LateRtcPeer {
+    admission: Arc<RtcAdmission>,
+    incoming: mpsc::Sender<Vec<u8>>,
+    until: Instant,
+}
+
+type LateRtcPeers = Arc<DashMap<SocketAddr, LateRtcPeer>>;
+
+struct RtcLifetime {
+    admission: Arc<RtcAdmission>,
+    retired: LateRtcPeers,
+    peer: SocketAddr,
+}
+
+impl RtcLifetime {
+    async fn drain(
+        &self,
+        rtc: &mut RtcMask,
+        incoming: &mut mpsc::Receiver<Vec<u8>>,
+        decoded: &mpsc::Sender<DecodedPacket>,
+    ) -> Result<()> {
+        // В маршрутах остается один предыдущий приемник на адрес. Старый актор
+        // продолжает владеть тем же разрешением семафора до выхода.
+        let deadline = self
+            .retired
+            .get(&self.peer)
+            .filter(|entry| Arc::ptr_eq(&entry.admission, &self.admission))
+            .map(|entry| entry.until);
+        let Some(deadline) = deadline else {
+            return Ok(());
+        };
+        loop {
+            let now = Instant::now();
+            if now >= deadline
+                || !self
+                    .retired
+                    .get(&self.peer)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.admission, &self.admission))
+            {
+                break;
+            }
+            let Some(owner) = self.admission.owner.upgrade() else {
+                break;
+            };
+            {
+                let owner = owner.lock();
+                if owner.is_removed()
+                    || !owner.is_ratcheted
+                    || !owner.client_admitted
+                    || owner.client_addr != self.peer
+                {
+                    break;
+                }
+                // Сюда попадают также последние кадры, уже разобранные до смены маски.
+                // Исходящие пакеты старого движка не посылаем.
+                for payload in rtc.poll(now)?.payloads {
+                    let _ = decoded.try_send(DecodedPacket {
+                        payload,
+                        peer: self.peer,
+                        quic: false,
+                        context: None,
+                        retired_rtc: Some(RetiredRtcReceipt {
+                            owner: self.admission.owner.clone(),
+                            until: deadline,
+                        }),
+                    });
+                }
+            }
+            let Ok(Some(packet)) = tokio::time::timeout_at(deadline.into(), incoming.recv()).await
+            else {
+                break;
+            };
+            if self.admission.source.matches(&packet) {
+                rtc.receive(&packet, Instant::now())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RtcLifetime {
+    fn drop(&mut self) {
+        self.retired.remove_if(&self.peer, |_, entry| {
+            Arc::ptr_eq(&entry.admission, &self.admission)
+        });
+    }
 }
 
 enum MaskEngine {
@@ -156,6 +269,7 @@ pub(crate) struct DecodedPacket {
     pub peer: SocketAddr,
     pub quic: bool,
     pub context: Option<QuicContext>,
+    pub(super) retired_rtc: Option<RetiredRtcReceipt>,
 }
 
 impl QuicContext {
@@ -243,6 +357,13 @@ impl QuicCommitGuard<'_> {
         }
         self.context.active.store(true, Ordering::Release);
         let previous = self.socket.peers.insert(self.peer, self.current.clone());
+        if let Some(previous) = previous.as_ref().filter(|p| {
+            p.rtc
+                .as_ref()
+                .is_some_and(|rtc| rtc.owner.ptr_eq(&Arc::downgrade(session)))
+        }) {
+            self.socket.keep_rtc_tail(self.peer, previous);
+        }
         if let Some(previous) = previous.and_then(|previous| previous.quic) {
             if !previous.context.same_generation(self.context) {
                 previous.context.retire_locked();
@@ -683,6 +804,87 @@ mod tests {
     #[tokio::test]
     async fn sdes_srtp_uses_existing_socket_and_repeated_offer_does_not_restart_keys() {
         exercise_rtc_socket("whatsapp_voip_v1").await;
+    }
+
+    #[tokio::test]
+    async fn previous_rtc_uplink_survives_a_mask_change_only_for_the_same_live_session() {
+        use aivpn_common::{mask::preset_masks, mask_io, transport::udp_transport};
+        use std::time::Duration;
+        let raw = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let address = raw.local_addr().unwrap();
+        let server = MaskSocket::new(raw.clone());
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        udp.connect(address).await.unwrap();
+        let peer = udp.local_addr().unwrap();
+        let mask = preset_masks::webrtc_yandex_telemost_v1();
+        let client =
+            mask_io::client(udp_transport(udp), &mask, address, "localhost".into()).unwrap();
+        let owner = Arc::new(parking_lot::Mutex::new(crate::session::Session::new(
+            [7; 16],
+            peer,
+            aivpn_common::crypto::derive_session_keys(&[8; 32], None, &[9; 32]),
+            [9; 32],
+        )));
+        {
+            let mut session = owner.lock();
+            session.mask = Some(mask.clone());
+            session.client_admitted = true;
+            session.is_ratcheted = true;
+        }
+        let offer = client.mask_state_offer(&mask).await.unwrap().unwrap();
+        let answer = server.accept_rtc_offer(&offer, &owner, peer).unwrap();
+        client.accept_mask_state(&answer).await.unwrap();
+
+        let mut wire = [0; 1500];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !client.mask_data_ready() || !server.rtc_data_ready(peer) {
+                if let Ok((n, source)) = raw.try_recv_from(&mut wire) {
+                    server.route_incoming(&wire[..n], source);
+                } else {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut held = Vec::new();
+        for message in [b"in flight".as_slice(), b"after revoke"] {
+            client.send_data(message).await.unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let (n, source) = raw.recv_from(&mut wire).await.unwrap();
+                    if wire[0] >> 6 == 2 && !(192..=223).contains(&wire[1]) {
+                        break wire[..n].to_vec();
+                    }
+                    server.route_incoming(&wire[..n], source);
+                }
+            })
+            .await
+            .unwrap();
+            held.push(frame);
+        }
+        owner.lock().mask = Some(preset_masks::quic_https_v2());
+        let _ = server.send_data_with_mask(b"new carrier", peer, true).await;
+        assert!(!server.rtc_data_ready(peer));
+        assert!(server.route_incoming(&held[0], peer));
+        let delayed = tokio::time::timeout(Duration::from_secs(1), server.decoded())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delayed.payload, b"in flight");
+        let receipt = delayed.retired_rtc.unwrap();
+        assert!(receipt.accepts(&owner, peer));
+
+        owner.lock().client_admitted = false;
+        assert!(!receipt.accepts(&owner, peer));
+        server.route_incoming(&held[1], peer);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), server.decoded())
+                .await
+                .is_err()
+        );
+        client.close().await.unwrap();
     }
 
     async fn exercise_rtc_socket(id: &str) {
@@ -1416,6 +1618,7 @@ mod tests {
                 peer,
                 quic: true,
                 context: Some(fixture.active.clone()),
+                retired_rtc: None,
             })
             .await
             .unwrap();
@@ -1650,6 +1853,7 @@ mod tests {
                 peer,
                 quic: true,
                 context: Some(active.clone()),
+                retired_rtc: None,
             })
             .await
             .unwrap();
@@ -1677,6 +1881,7 @@ pub(crate) struct MaskSocket {
     reply_sources: Arc<crate::udp_source::ReplySources>,
     peers: Arc<DashMap<SocketAddr, Peer>>,
     quic_transports: Arc<DashMap<SocketAddr, Vec<Peer>>>,
+    retired_rtc: LateRtcPeers,
     pending_permits: Arc<Semaphore>,
     #[cfg(test)]
     preauth_work: Arc<parking_lot::Mutex<super::preauth::PreauthBudget>>,
@@ -1796,18 +2001,24 @@ impl MaskSocket {
         let generation = outgoing.downgrade();
         let owner = Arc::downgrade(session);
         let ready = Arc::new(AtomicBool::new(false));
+        let admission = Arc::new(RtcAdmission {
+            created: Instant::now(),
+            receive_only: AtomicBool::new(false),
+            session_id,
+            owner: owner.clone(),
+            offer: offer.clone(),
+            answer: answer.clone(),
+            inner_budget,
+            source: engine
+                .remote_media()
+                .ok_or(Error::InvalidPacket("Не согласован источник RTC"))?,
+        });
         let created = Peer {
             ready: ready.clone(),
             quic: None,
             incoming,
             outgoing,
-            rtc: Some(Arc::new(RtcAdmission {
-                session_id,
-                owner: owner.clone(),
-                offer: offer.clone(),
-                answer: answer.clone(),
-                inner_budget,
-            })),
+            rtc: Some(admission.clone()),
         };
         // Session и DashMap guard не удерживаются при ожидании lifecycle gate.
         drop(session_guard);
@@ -1858,12 +2069,11 @@ impl MaskSocket {
                     None
                 }
             };
-            if let Some(previous) = previous
-                .as_ref()
-                .and_then(|previous| previous.rtc.as_ref())
-                .filter(|previous| previous.session_id == session_id)
-            {
-                latest_session.retire_rtc_offer(previous.offer.offer_id);
+            if let Some(old) = previous.as_ref() {
+                if let Some(rtc) = old.rtc.as_ref().filter(|rtc| rtc.owner.ptr_eq(&owner)) {
+                    latest_session.retire_rtc_offer(rtc.offer.offer_id);
+                    self.keep_rtc_tail(peer, old);
+                }
             }
             drop(latest_session);
             if let Some(previous) = previous
@@ -1881,6 +2091,11 @@ impl MaskSocket {
         let peers = self.peers.clone();
         let decoded = self.decoded.clone();
         let observer = self.wire_observer.clone();
+        let lifetime = RtcLifetime {
+            admission,
+            retired: self.retired_rtc.clone(),
+            peer,
+        };
         self.spawn_transport(async move {
             let _permit = permit;
             if let Err(error) = drive(
@@ -1892,7 +2107,7 @@ impl MaskSocket {
                 decoded,
                 peer,
                 VecDeque::new(),
-                Some(owner),
+                Some(&lifetime),
                 ready,
                 observer,
                 None,
@@ -1931,6 +2146,7 @@ impl MaskSocket {
             reply_sources: Arc::new(crate::udp_source::ReplySources::default()),
             peers: Arc::new(DashMap::new()),
             quic_transports: Arc::new(DashMap::new()),
+            retired_rtc: Default::default(),
             pending_permits: Arc::new(Semaphore::new(PENDING_QUIC)),
             #[cfg(test)]
             preauth_work: Arc::new(parking_lot::Mutex::new(super::preauth::PreauthBudget::new(
@@ -2038,6 +2254,34 @@ impl MaskSocket {
             && !current.incoming.is_closed()
     }
 
+    fn keep_rtc_tail(&self, peer: SocketAddr, previous: &Peer) {
+        let Some(admission) = previous.rtc.as_ref() else {
+            return;
+        };
+        if !previous.ready.load(Ordering::Acquire) || previous.incoming.is_closed() {
+            return;
+        }
+        let grace = LateRtcPeer {
+            admission: admission.clone(),
+            incoming: previous.incoming.clone(),
+            until: Instant::now() + aivpn_common::mask_transition::RECEIVE_GRACE,
+        };
+        match self.retired_rtc.entry(peer) {
+            Entry::Occupied(mut entry) => {
+                if entry.get().admission.created >= admission.created {
+                    return;
+                }
+                entry.insert(grace);
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(grace);
+            }
+        }
+        admission.receive_only.store(true, Ordering::Release);
+        self.retired_rtc
+            .remove_if(&peer, |_, entry| entry.incoming.is_closed());
+    }
+
     pub fn route_incoming(&self, packet: &[u8], peer: SocketAddr) -> bool {
         let quic = self.quic_transports.get(&peer).and_then(|transports| {
             transports
@@ -2053,6 +2297,24 @@ impl MaskSocket {
         if let Some(sender) = quic {
             self.queue_quic_rx(&sender, packet, peer);
             return true;
+        }
+        if let Some(retired) = self.retired_rtc.get(&peer) {
+            if packet.len() <= 1380
+                && retired.admission.source.matches(packet)
+                && Instant::now() < retired.until
+            {
+                let _ = retired.incoming.try_send(packet.to_vec());
+                drop(retired);
+                // При совпадении SSRC в двух поколениях выбор делает проверка SRTP.
+                if !self.peers.get(&peer).is_some_and(|current| {
+                    current
+                        .rtc
+                        .as_ref()
+                        .is_some_and(|rtc| rtc.source.matches(packet))
+                }) {
+                    return true;
+                }
+            }
         }
         if let Some(sender) = self.peers.get(&peer) {
             if sender.rtc.is_none() || !aivpn_common::rtc_mask::is_wire_packet(packet) {
@@ -2371,15 +2633,17 @@ impl MaskSocket {
                     quic.context.retire_locked();
                     remove_quic_route(&self.quic_transports, peer, &quic.context);
                 }
-            } else {
-                self.peers.remove_if(&peer, |_, current| {
-                    current.incoming.same_channel(&previous.incoming)
-                });
+            } else if let Some((_, old)) = self.peers.remove_if(&peer, |_, current| {
+                current.incoming.same_channel(&previous.incoming)
+            }) {
+                self.keep_rtc_tail(peer, &old);
             }
         }
     }
 
     pub fn retire_other_rtc_session(&self, peer: SocketAddr, session_id: [u8; 16]) {
+        self.retired_rtc
+            .remove_if(&peer, |_, entry| entry.admission.session_id != session_id);
         self.peers.remove_if(&peer, |_, current| {
             current
                 .rtc
@@ -2437,6 +2701,7 @@ impl MaskSocket {
                 {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
+                self.keep_rtc_tail(peer, previous);
                 sender = None;
             }
         }
@@ -2509,7 +2774,7 @@ async fn drive(
     decoded: mpsc::Sender<DecodedPacket>,
     peer: SocketAddr,
     replies: VecDeque<Vec<u8>>,
-    owner: Option<SessionOwner>,
+    rtc_lifetime: Option<&RtcLifetime>,
     ready: Arc<AtomicBool>,
     observer: Option<WireObserver>,
     context: Option<QuicContext>,
@@ -2529,10 +2794,15 @@ async fn drive(
     lease_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let now = Instant::now();
+        if rtc_lifetime
+            .is_some_and(|lifetime| lifetime.admission.receive_only.load(Ordering::Acquire))
+        {
+            break;
+        }
         let owner = context
             .as_ref()
             .and_then(QuicContext::owner)
-            .or_else(|| owner.clone());
+            .or_else(|| rtc_lifetime.as_ref().map(|rtc| rtc.admission.owner.clone()));
         if context
             .as_ref()
             .is_some_and(|context| context.retired.load(Ordering::Acquire))
@@ -2608,6 +2878,7 @@ async fn drive(
                     peer,
                     quic,
                     context: context.clone(),
+                    retired_rtc: None,
                 })
                 .is_err()
                 && decoded.is_closed()
@@ -2658,6 +2929,9 @@ async fn drive(
                 } else { std::future::pending::<()>().await; }
             } => {}
         }
+    }
+    if let (Some(lifetime), MaskEngine::Rtc(rtc)) = (&rtc_lifetime, &mut engine) {
+        lifetime.drain(rtc, &mut incoming, &decoded).await?;
     }
     let closing = match &context {
         Some(context) if context.retired.load(Ordering::Acquire) => Vec::new(),

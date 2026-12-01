@@ -5,6 +5,7 @@
 
 pub mod client_wire;
 pub mod crypto;
+pub mod data_liveness;
 pub mod diagnostics;
 pub mod dns_candidates;
 #[cfg(feature = "transport")]

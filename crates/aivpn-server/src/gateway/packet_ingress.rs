@@ -218,12 +218,13 @@ impl super::Gateway {
                 return Ok(());
             }
         }
-        let (client_id, site, session_id) = {
+        let (client_id, site, session_id, vpn_ip) = {
             let session = session.lock();
             (
                 session.client_id.clone(),
                 session.is_site_peer,
                 session.session_id,
+                session.vpn_ip,
             )
         };
         let mut packet = payload.to_vec();
@@ -253,6 +254,18 @@ impl super::Gateway {
                     }
                 }
             }
+        }
+        let gateway = self.config.network_config.server_vpn_ip;
+        if self.chain_reverse_rx.is_none()
+            && vpn_ip.is_some_and(|ip| {
+                aivpn_common::data_liveness::is_gateway_probe(&packet, ip, gateway)
+            })
+        {
+            if let Some(reply) = Self::build_icmp_echo_reply(&packet, &gateway) {
+                // Обычная очередь DATA применит те же ограничения downlink, что и к трафику клиента.
+                let _ = self.chain_reverse_tx.try_send(reply);
+            }
+            return Ok(());
         }
         if self.diagnostic_upload(session, &packet).await? {
             return Ok(());
@@ -312,7 +325,7 @@ impl super::Gateway {
                 );
             }
         }
-        self.handle_unmasked_packet_with_source(packet_data, client_addr, false, local, None)
+        self.handle_unmasked_packet_with_source(packet_data, client_addr, false, local, None, None)
             .await
     }
 
@@ -326,6 +339,7 @@ impl super::Gateway {
             packet.quic,
             packet.context.as_ref().and_then(|context| context.local),
             packet.context.as_ref(),
+            packet.retired_rtc.as_ref(),
         )
         .await
     }
@@ -337,6 +351,7 @@ impl super::Gateway {
         quic_inner: bool,
         local: Option<crate::udp_source::LocalEndpoint>,
         quic_context: Option<&super::mask_socket::QuicContext>,
+        retired_rtc: Option<&super::mask_socket::RetiredRtcReceipt>,
     ) -> Result<()> {
         if let Some(context) = quic_context {
             if !self
@@ -383,6 +398,13 @@ impl super::Gateway {
                 None
             }
         };
+        if retired_rtc.is_some_and(|receipt| {
+            !existing
+                .as_ref()
+                .is_some_and(|(session, _, _, _)| receipt.accepts(session, client_addr))
+        }) {
+            return Ok(());
+        }
         let (session, counter, is_ratcheted_tag) = if let Some((
             session,
             counter,
@@ -939,11 +961,19 @@ impl super::Gateway {
         // Клиент применяет MaskUpdate сразу. До фиксации сервер принимает обе
         // раскладки, иначе новый Keepalive не сможет завершить переход без downlink.
         // Здесь только читаем кандидата: испорченный ciphertext не меняет маску.
-        if let Some((mask, _)) = session.lock().pending_mask.as_ref() {
-            let mdh_len = packet_layout_for_mask(mask).0;
-            let offset = mask.effective_tag_prefix_len(mdh_len) + mdh_len;
-            if !payload_offsets.contains(&offset) {
-                payload_offsets.push(offset);
+        {
+            let session = session.lock();
+            if let Some((mask, _)) = session.pending_mask.as_ref() {
+                let mdh_len = packet_layout_for_mask(mask).0;
+                let offset = mask.effective_tag_prefix_len(mdh_len) + mdh_len;
+                if !payload_offsets.contains(&offset) {
+                    payload_offsets.push(offset);
+                }
+            }
+            if let Some(offset) = session.previous_payload_offset(Instant::now()) {
+                if !payload_offsets.contains(&offset) {
+                    payload_offsets.push(offset);
+                }
             }
         }
         // During mask transition (bootstrap → runtime), also try the catalog
@@ -1158,7 +1188,7 @@ impl super::Gateway {
                 return Ok(());
             }
 
-            if let Some(socket) = self.udp_socket.as_ref() {
+            if let Some(socket) = self.udp_socket.as_ref().filter(|_| retired_rtc.is_none()) {
                 if let Some(guard) = &mut generation_guard {
                     guard.authenticate(&session);
                 }

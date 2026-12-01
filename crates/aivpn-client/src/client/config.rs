@@ -75,12 +75,8 @@ pub struct ClientConfig {
     /// are authenticated by the session channel and are not independently
     /// signature-verifiable.
     pub mask_verify_mode: aivpn_common::mask::MaskVerifyMode,
-    /// 3b: shared handle to the process-wide native network-change listener
-    /// (see `net_change.rs`), spawned ONCE in `main.rs` before the reconnect
-    /// loop and threaded into every `ClientConfig`/`run()` call across
-    /// reconnects. `None` when no platform listener is implemented, or the
-    /// platform-specific registration failed — the client then relies solely
-    /// on the existing poll-based watchdogs (unchanged behavior).
+    /// Событие ОС ускоряет проверку маршрута до сервера. Периодическая
+    /// проверка работает и без нативного слушателя.
     pub network_change_notify: Option<Arc<tokio::sync::Notify>>,
     /// 3c: true when `main.rs` selected this run's `initial_mask` via the
     /// "3 consecutive handshakes never connected" resilience fallback

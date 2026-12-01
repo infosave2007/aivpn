@@ -7,6 +7,20 @@ use super::*;
 use aivpn_common::mgmt_error::ManagementError;
 
 impl super::Gateway {
+    fn data_liveness_feature(&self, session: &Arc<parking_lot::Mutex<Session>>) -> u32 {
+        let receives_data = self.kernel_accel.is_none()
+            || session
+                .lock()
+                .mask
+                .as_ref()
+                .is_some_and(aivpn_common::mask_io::requires_userspace);
+        if receives_data && self.chain_reverse_rx.is_none() && !self.chain_reverse_tx.is_closed() {
+            aivpn_common::data_liveness::FEATURE
+        } else {
+            0
+        }
+    }
+
     pub(super) fn telemetry_snapshot(
         &self,
         session: &Arc<parking_lot::Mutex<Session>>,
@@ -1196,7 +1210,8 @@ impl super::Gateway {
         let role = self.session_role(session);
         let caps = ControlPayload::Capabilities {
             role: role.as_u8(),
-            features: aivpn_common::mask_transition::FEATURE
+            features: self.data_liveness_feature(session)
+                | aivpn_common::mask_transition::FEATURE
                 | aivpn_common::mask_assessment::FEATURE
                 | if session.lock().client_packet_features.is_some() {
                     aivpn_common::protocol::CLIENT_PACKET_FEATURES
@@ -2069,7 +2084,8 @@ impl super::Gateway {
                     if features & aivpn_common::mask_transition::FEATURE != 0 {
                         let reply = ControlPayload::Capabilities {
                             role: self.session_role(session).as_u8(),
-                            features: aivpn_common::protocol::CLIENT_PACKET_FEATURES
+                            features: self.data_liveness_feature(session)
+                                | aivpn_common::protocol::CLIENT_PACKET_FEATURES
                                 | aivpn_common::mask_transition::FEATURE
                                 | aivpn_common::mask_assessment::FEATURE,
                         };

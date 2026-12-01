@@ -62,12 +62,11 @@ impl DataPadding<'_> {
         } else {
             let profile = mask.reverse_profile.as_deref().unwrap_or(mask);
             let mut rng = rand::thread_rng();
-            let target = self
-                .plan
+            let current_plan = self.plan.filter(|plan| plan.matches_profile(mask));
+            let target = current_plan
                 .map(|plan| plan.target_size)
                 .unwrap_or_else(|| profile.size_distribution.sample(&mut rng));
-            let strategy = self
-                .plan
+            let strategy = current_plan
                 .and_then(|plan| plan.padding_override.as_ref())
                 .unwrap_or(&profile.padding_strategy);
             let padding = strategy
@@ -132,6 +131,19 @@ enum DelayMode {
     Profile,
     Light,
     Immediate,
+}
+
+impl DelayMode {
+    fn for_profile(mask: &MaskProfile, level: ShapingLevel) -> Self {
+        match level {
+            ShapingLevel::Adaptive if aivpn_common::mask_io::needs_state(mask) => DelayMode::Native,
+            ShapingLevel::Adaptive => DelayMode::Adaptive,
+            ShapingLevel::Strict => DelayMode::Profile,
+            ShapingLevel::Full => DelayMode::Immediate,
+            ShapingLevel::Light => DelayMode::Light,
+            ShapingLevel::Off => DelayMode::Immediate,
+        }
+    }
 }
 
 struct Pending {
@@ -251,14 +263,7 @@ impl DownlinkPacer {
         now: Instant,
         level: ShapingLevel,
     ) -> bool {
-        let mode = match level {
-            ShapingLevel::Adaptive if aivpn_common::mask_io::needs_state(mask) => DelayMode::Native,
-            ShapingLevel::Adaptive => DelayMode::Adaptive,
-            ShapingLevel::Strict => DelayMode::Profile,
-            ShapingLevel::Full => DelayMode::Immediate,
-            ShapingLevel::Light => DelayMode::Light,
-            ShapingLevel::Off => DelayMode::Immediate,
-        };
+        let mode = DelayMode::for_profile(mask, level);
         self.enqueue_mode(session_id, mask, packet, now, mode)
     }
 
@@ -285,7 +290,7 @@ impl DownlinkPacer {
         }
         // Для размера и паузы берется обратный профиль, заголовки не нужны.
         let source = mask.reverse_profile.as_deref().unwrap_or(mask);
-        self.sync_profile(session_id, mask);
+        self.sync_profile(session_id, mask, mode, now);
 
         if self.streams.contains_key(&session_id) {
             let occupied = self
@@ -403,23 +408,49 @@ impl DownlinkPacer {
         })
     }
 
-    fn sync_profile(&mut self, session_id: [u8; 16], mask: &MaskProfile) {
-        let changed = self
-            .streams
-            .get(&session_id)
-            .map(|stream| !stream.profile_key.matches(mask))
-            .unwrap_or(false);
-        if !changed {
+    pub fn refresh_profile(
+        &mut self,
+        session_id: [u8; 16],
+        mask: &MaskProfile,
+        level: ShapingLevel,
+        now: Instant,
+    ) {
+        self.sync_profile(session_id, mask, DelayMode::for_profile(mask, level), now);
+    }
+
+    fn sync_profile(
+        &mut self,
+        session_id: [u8; 16],
+        mask: &MaskProfile,
+        mode: DelayMode,
+        now: Instant,
+    ) {
+        let Some(stream) = self.streams.get_mut(&session_id) else {
+            return;
+        };
+        if stream.profile_key.matches(mask) {
             return;
         }
-        // Смена id, version или подписи: старая очередь не переносится.
-        self.drop_queued(session_id);
-        if let Some(stream) = self.streams.get_mut(&session_id) {
-            let source = mask.reverse_profile.as_deref().unwrap_or(mask);
-            stream.engine = MimicryEngine::new(source.clone());
-            stream.pacer.reset();
-            stream.last_sent = None;
-            stream.profile_key = ProfileKey::new(mask);
+        let source = mask.reverse_profile.as_deref().unwrap_or(mask);
+        stream.engine = MimicryEngine::new(source.clone());
+        stream.pacer.reset();
+        stream.last_sent = None;
+        stream.profile_key = ProfileKey::new(mask);
+        // В очереди еще обычные IP-пакеты. Меняются только расписание и padding.
+        for pending in stream.fifo.iter_mut() {
+            pending.mode = mode;
+        }
+        if let Some(head) = stream.head.as_mut() {
+            self.ready.remove(&(head.deadline, session_id));
+            (head.target_size, head.deadline, head.padding_override) = sample_shape(
+                &mut stream.engine,
+                &mut stream.pacer,
+                mode,
+                Duration::ZERO,
+                now,
+                None,
+            );
+            self.ready.insert((head.deadline, session_id), ());
         }
     }
 
@@ -461,24 +492,6 @@ impl DownlinkPacer {
         }
         self.total -= before - stream.len_packets();
         self.debug_check();
-    }
-
-    fn drop_queued(&mut self, session_id: [u8; 16]) {
-        let removed = if let Some(stream) = self.streams.get_mut(&session_id) {
-            let count = stream.len_packets();
-            let deadline = stream.head.take().map(|head| head.deadline);
-            stream.fifo.clear();
-            Some((count, deadline))
-        } else {
-            None
-        };
-        let Some((count, deadline)) = removed else {
-            return;
-        };
-        self.total = self.total.saturating_sub(count);
-        if let Some(deadline) = deadline {
-            self.ready.remove(&(deadline, session_id));
-        }
     }
 
     fn make_room_for_new_stream(&mut self) -> bool {
@@ -927,8 +940,13 @@ mod tests {
         assert!(pacer.enqueue_shaped(sid_at(1), &next, vec![2], now, ShapingLevel::Adaptive));
         assert_eq!(pacer.next_deadline(), Some(now + sampled_delay(40.0)));
         let sent = pacer.pop_ready(now + sampled_delay(40.0)).unwrap();
-        assert_eq!(sent.packet, vec![2]);
+        assert_eq!(sent.packet, vec![1]);
         assert_eq!(sent.target_size, 600);
+        for index in 1..25 {
+            let packet = pacer.pop_ready(pacer.next_deadline().unwrap()).unwrap();
+            assert_eq!(packet.packet, vec![if index == 24 { 2 } else { 1 }]);
+            assert_eq!(packet.target_size, 600);
+        }
         assert!(pacer.is_empty());
     }
 
@@ -1071,17 +1089,20 @@ mod tests {
     }
 
     #[test]
-    fn queued_shape_is_stale_after_profile_changes_without_new_enqueue() {
+    fn packet_popped_during_switch_uses_current_profile_for_padding() {
         let now = Instant::now();
-        let mut mask = profile("old", 1, 1, 400, 10.0);
+        let mask = profile("old", 1, 1, 400, 10.0);
         let mut pacer = DownlinkPacer::new();
         pacer.enqueue(sid_at(1), &mask, vec![1], now, false);
-        mask.version += 1;
+        let mut current = profile("new", 2, 2, 600, 10.0);
+        current.padding_strategy = PaddingStrategy::MatchDistribution;
         let old = pacer.pop_ready(now + Duration::from_millis(10)).unwrap();
-        assert!(
-            !old.matches_profile(&mask),
-            "Старый план применяется к новой маске до следующего enqueue"
-        );
+        let padding = DataPadding {
+            level: ShapingLevel::Full,
+            plan: Some(&old),
+        };
+        assert_eq!(padding.calculate(&current, 100).unwrap(), 500);
+        assert_eq!(old.packet, vec![1]);
     }
 
     #[test]
@@ -1232,17 +1253,17 @@ mod tests {
         assert!(!pacer.enqueue(sid_at(65), &mask, vec![1], due, false));
         assert!(!pacer.enqueue(first, &mask, vec![1], due, false));
 
-        // Смена профиля освобождает 64 места и уменьшает общий счетчик.
-        assert!(pacer.enqueue(first, &mask_b, vec![7], due, false));
-        assert!(pacer.enqueue(sid_at(65), &mask, vec![1], due, false));
+        // Смена профиля сохраняет занятые места и лимиты.
+        assert!(!pacer.enqueue(first, &mask_b, vec![7], due, false));
+        assert!(!pacer.enqueue(sid_at(65), &mask, vec![1], due, false));
         let changed = pacer.pop_ready(due + sampled_delay(10.0)).unwrap();
         assert_eq!(changed.session_id, first);
-        assert_eq!(changed.packet, vec![7]);
+        assert_eq!(changed.packet, vec![0]);
         assert_eq!(changed.target_size, 220);
     }
 
     #[test]
-    fn profile_and_session_change_does_not_carry_packets() {
+    fn profile_change_preserves_ip_packets_only_within_their_session() {
         let t0 = Instant::now();
         let mask_a = profile("a", 1, 8, 111, 15.0);
         let mask_b = profile("b", 2, 9, 222, 40.0);
@@ -1265,8 +1286,15 @@ mod tests {
         got.sort_by_key(|(session_id, _, _)| *session_id);
         assert_eq!(
             got,
-            vec![(left, vec![0x30], 222), (right, vec![0x20], 222),]
+            vec![(left, vec![0x10], 222), (right, vec![0x20], 222),]
         );
+        for value in [0x11, 0x12, 0x30] {
+            let sent = pacer.pop_ready(pacer.next_deadline().unwrap()).unwrap();
+            assert_eq!(
+                (sent.session_id, sent.packet, sent.target_size),
+                (left, vec![value], 222)
+            );
+        }
         assert!(pacer.is_empty());
 
         // Новая сессия не видит пакеты старой, даже если та еще не пуста.

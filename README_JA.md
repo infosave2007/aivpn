@@ -339,14 +339,14 @@ Linux GUI には Material と KDE / Breeze の 2 つのレイアウトがあり�
 
 ### クライアント — macOS
 
-[Releases](https://github.com/infosave2007/aivpn/releases) から `aivpn-macos.dmg` をダウンロードし、**Aivpn.app** をアプリケーションフォルダにドラッグして起動すると、メニューバーに表示されます。接続キーを貼り付けて **Connect** をクリックします。
+[Releases](https://github.com/infosave2007/aivpn/releases) から取得した `aivpn-macos.dmg` を開き、**AIVPN Installer.pkg** を実行します。アプリ、クライアント、特権ヘルパーがインストールされます。「アプリケーション」から AIVPN を起動し、接続キーを貼り付けて **Connect** をクリックします。
 
 CLI:
 ```bash
 sudo ./aivpn-client -k "aivpn://..."
 ```
 
-> `utun` インターフェースを作成するため、アプリは `sudo` 経由でパスワードを求めます。
+> インストールには管理者権限が必要です。GUI での接続時は、インストールされたヘルパーが VPN インターフェースを作成します。
 
 ### クライアント — Windows
 

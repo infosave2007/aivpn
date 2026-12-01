@@ -36,7 +36,7 @@ jobs:
     # every other workspace crate — including aivpn-linux, which the old
     # default-members build never covered — is built, tested and linted.
     - name: Desktop native dependencies
-      run: sudo apt-get update && sudo apt-get install -y clang llvm libbpf-dev libelf-dev pkg-config
+      run: sudo apt-get update && sudo apt-get install -y clang llvm libbpf-dev libelf-dev pkg-config bubblewrap iproute2 iputils-ping
 
     - name: Build
       run: cargo build --workspace --exclude aivpn-windows --features "aivpn-client/app-routing,aivpn-linux/app-routing" --verbose
@@ -82,6 +82,7 @@ jobs:
         python3 deploy/ci/test-server-entrypoint.py
         python3 deploy/ci/test-openwrt-init.py
         python3 deploy/ci/test-macos-admin-ipc.py
+        python3 deploy/ci/test-macos-install.py
 
     # Разрешение действует только на одноразовом runner, маршруты создаются в новом namespace.
     - name: Prepare network namespace regression tests
@@ -93,6 +94,16 @@ jobs:
           ip -6 route add blackhole 2001:db8::/32
           ip -6 route del blackhole 2001:db8::/32
         '
+
+    # Профиль AppArmor для bwrap на runner запрещает capabilities внутри песочницы,
+    # даже при запуске от root. Runner одноразовый, профиль снимается для этого теста.
+    - name: Verify session continuity and recovery after link loss
+      run: |
+        sudo aa-status 2>/dev/null | grep -i -E 'bwrap|userns' || true
+        for profile in /etc/apparmor.d/*bwrap*; do
+          if [ -f "$profile" ]; then sudo apparmor_parser -R "$profile" || true; fi
+        done
+        bash deploy/ci/test-client-reconnect.sh
 
     - name: Run tests
       run: cargo test --locked --workspace --exclude aivpn-windows --features "aivpn-server/management-api,aivpn-server/metrics,aivpn-server/dns,aivpn-server/passive-distribution,aivpn-server/neural,aivpn-client/client-dpi-gate,aivpn-client/app-routing,aivpn-linux/app-routing" --verbose
@@ -160,8 +171,13 @@ jobs:
     - name: Install cargo-audit
       run: cargo install cargo-audit --locked
 
+    # RUSTSEC-2026-0620 (AVX-512 backend of curve25519-dalek): 5.x is at the
+    # fixed 5.1.0. 4.1.3 comes through x25519-dalek 2 and ed25519-dalek 2 and
+    # has no fixed 4.x release; it selects the AVX-512 backend only on a
+    # nightly compiler, and every AIVPN build uses stable. X25519 itself is
+    # not affected. Drop the exception with the move to the dalek 3 crates.
     - name: cargo audit
-      run: cargo audit
+      run: cargo audit --ignore RUSTSEC-2026-0620
 
   windows-check:
     runs-on: ubuntu-latest
@@ -231,6 +247,11 @@ jobs:
 
     - name: Helper certificate failure tests
       run: python3 deploy/ci/test-helper-certificate.py
+
+    - name: macOS helper log and connection status tests
+      run: |
+        bash platforms/macos/tests/session-log.sh
+        bash platforms/macos/tests/connection-status.sh
 
     - name: macOS client path tests
       run: python3 deploy/ci/test-macos-client-paths.py
