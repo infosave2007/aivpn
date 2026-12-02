@@ -1453,8 +1453,8 @@ pub async fn run_with_context(
     const HANDSHAKE_FALLBACK_THRESHOLD: u32 = 3;
     let mut handshake_fail_streak: u32 = 0;
     #[cfg(target_os = "linux")]
-    let _network_session = if (proxy_listen.is_none() || guard.routing_mark().is_some())
-        && crate::network_session::needed()
+    let _network_session = if proxy_listen.is_none()
+        || (guard.routing_mark().is_some() && crate::network_session::needed())
     {
         let owner = crate::network_session::keep_alive().unwrap_or_else(|error| {
             error!("Не удалось закрепить владельца сети: {error}");

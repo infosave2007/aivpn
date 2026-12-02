@@ -32,6 +32,13 @@ pub fn dispatch(default: DefaultMode) -> Option<ExitCode> {
     let mut arguments: Vec<OsString> = std::env::args_os().collect();
     let first = arguments.get(1).map(OsString::as_os_str);
     let role = match first.and_then(|value| value.to_str()) {
+        #[cfg(target_os = "macos")]
+        Some("__macos-route-guard") if arguments.len() == 2 => {
+            return Some(match crate::macos_routes::run_guard() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => failed(error),
+            });
+        }
         Some("cli") => Role::Cli,
         Some("app-routing") => Role::Routing,
         Some("setup") => Role::Setup,

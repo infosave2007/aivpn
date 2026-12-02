@@ -807,6 +807,13 @@ impl AivpnClient {
         info!("Connecting to AIVPN server...");
         self.state = ClientState::Connecting;
 
+        #[cfg(target_os = "macos")]
+        if self.config.proxy_listen.is_none() && !self.config.control_only {
+            if let Some(tunnel) = self.tunnel.legacy_mut() {
+                tunnel.prepare_macos_routes(None)?;
+            }
+        }
+
         // Resolve the server address with a hard 10 s timeout so a hung DNS
         // server cannot stall the reconnect loop indefinitely.
         if let Some(cfg) = self.config.transport.clone() {
@@ -876,6 +883,12 @@ impl AivpnClient {
         // A configured transport replaces the direct UDP socket entirely. The
         // protocol above this point is unchanged either way — it only ever sees
         // `DatagramTransport`.
+        #[cfg(target_os = "macos")]
+        if self.config.proxy_listen.is_none() && !self.config.control_only {
+            if let Some(tunnel) = self.tunnel.legacy_mut() {
+                tunnel.prepare_macos_routes(Some(server_addr.ip()))?;
+            }
+        }
         self.open_udp_socket(server_addr).await?;
         // DNS и выбор исходного адреса UDP предшествуют маршрутам TUN:
         // подсеть VPN может совпадать с адресом физического DNS или сервера.

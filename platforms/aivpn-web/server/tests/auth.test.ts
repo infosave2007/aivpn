@@ -236,6 +236,26 @@ test('отзыв сессии закрывает уже открытый SSE', a
   }
 }, 8_000)
 
+test('ошибка источника SSE возвращает событие state и освобождает лимит', async () => {
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(502, { 'Content-Type': 'application/json' })
+    res.end('{"error":"private upstream error"}')
+  })
+  await new Promise<void>(resolve => upstream.listen(config.UNIX_SOCK, resolve))
+  try {
+    const session = await login(await newUser())
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const minted = await post('/web/events/ticket', {}, { Authorization: `Bearer ${session.token}` })
+      const { ticket } = await minted.json() as { ticket: string }
+      const response = await app.request(`/web/events?ticket=${ticket}`)
+      expect(response.status).toBe(200)
+      expect(await response.text()).toBe('event: state\ndata: {"error":"upstream unavailable"}\n\n')
+    }
+  } finally {
+    await new Promise<void>((resolve, reject) => upstream.close(error => error ? reject(error) : resolve()))
+  }
+})
+
 test('медленный SSE-клиент ограничивает чтение upstream и освобождает соединение', async () => {
   let produced = 0
   let closed = false

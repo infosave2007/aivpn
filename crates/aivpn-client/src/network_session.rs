@@ -165,6 +165,29 @@ pub fn prepare() -> io::Result<Arc<NetworkSession>> {
             return Ok(session);
         }
     }
+    use std::os::unix::process::CommandExt;
+    if !needed() {
+        // У клиента уже есть права. Socketpair не зависит от устройства /run
+        // и остается доступным на OpenWrt и в контейнерах.
+        let (parent, child_socket) = UnixStream::pair()?;
+        let child = Command::new("/proc/self/exe")
+            .args([HELPER_ROLE, "--privileged-tun-session"])
+            .process_group(0)
+            .stdin(Stdio::from(OwnedFd::from(child_socket)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let session = Arc::new(NetworkSession {
+            alive: AtomicBool::new(true),
+            stream: Mutex::new(LocalStream::new(parent)),
+            child: Mutex::new(Some(child)),
+        });
+        slot.current = Arc::downgrade(&session);
+        if slot.owners > 0 {
+            slot.held = Some(session.clone());
+        }
+        return Ok(session);
+    }
     validate_image(Path::new(IMAGE), false)?;
     validate_image(Path::new("/usr/bin/pkexec"), true)?;
     let child = Command::new("/usr/bin/pkexec")
@@ -174,6 +197,7 @@ pub fn prepare() -> io::Result<Arc<NetworkSession>> {
             HELPER_ROLE,
             "--tun-session",
         ])
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
