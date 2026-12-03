@@ -361,6 +361,7 @@ mod initial_upload_tests {
             Arc::new(AtomicU64::new(0)),
             Some([42; 32]),
             aivpn_common::mgmt::MgmtClient::new(),
+            None,
         ));
         let mut nonces = Vec::new();
         for _ in 0..3 {
@@ -420,6 +421,7 @@ mod initial_upload_tests {
             Arc::new(AtomicU64::new(0)),
             None,
             aivpn_common::mgmt::MgmtClient::new(),
+            None,
         ));
         // До Hello идут только управляющие сообщения, DATA остается в очереди.
         for _ in 0..2 {
@@ -885,6 +887,9 @@ impl super::AivpnClient {
                 &self.config.server_public_key,
             )),
             self.mgmt.clone(),
+            self.proxy_handle
+                .as_ref()
+                .map(|handle| handle.wake_tx.clone()),
         ));
 
         // Main loop: download + shutdown + upload health
@@ -1239,6 +1244,7 @@ impl super::AivpnClient {
         last_tx_ms: Arc<AtomicU64>,
         initial_eph_pub: Option<[u8; 32]>,
         mgmt: aivpn_common::mgmt::MgmtClient,
+        upload_wake: Option<std::sync::mpsc::SyncSender<()>>,
     ) -> Result<()> {
         /// Wraps MimicryEngine to implement the shared PacketEncryptor trait.
         struct MimicryEncryptor {
@@ -1460,13 +1466,18 @@ impl super::AivpnClient {
         #[cfg(not(feature = "client-dpi-gate"))]
         let inspector: Option<&mut dyn upload_pipeline::OutboundInspector> = None;
 
-        upload_pipeline::run_upload_loop(
+        upload_pipeline::run_upload_loop_with_dequeue(
             &mut rx,
             Some(&mut control_rx),
             &transport,
             &mut enc,
             &config,
             inspector,
+            move || {
+                if let Some(wake_tx) = &upload_wake {
+                    let _ = wake_tx.try_send(());
+                }
+            },
         )
         .await
     }
