@@ -23,6 +23,8 @@ const MASK: usize = libc::RTAX_NETMASK as usize;
 const IFACE: usize = libc::RTAX_IFP as usize;
 const SOURCE: usize = libc::RTAX_IFA as usize;
 const HEADER: usize = size_of::<libc::rt_msghdr>();
+const RECEIVE_BUFFER: libc::c_int = 256 * 1024;
+const CLEANUP_PATIENCE: Duration = Duration::from_secs(10);
 type Addresses = [Vec<u8>; 8];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,7 +169,35 @@ impl RoutingSocket {
         {
             return Err(io::Error::last_os_error());
         }
+        // Удаление utun порождает всплеск сообщений. Больший буфер уменьшает
+        // риск потерять в нем ответ ядра; ошибка здесь не мешает работе.
+        let size = RECEIVE_BUFFER;
+        unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw const size).cast(),
+                size_of_val(&size) as _,
+            )
+        };
         Ok(Self { fd, sequence: 0 })
+    }
+
+    /// Сокет получает все сообщения маршрутизации системы. Непрочитанные
+    /// сообщения заполняют буфер, и ответ на следующий запрос в него уже не
+    /// помещается, поэтому перед запросом накопленное отбрасывается.
+    fn discard_pending(&mut self) {
+        let mut scratch = [0u8; 2048];
+        while unsafe {
+            libc::recv(
+                self.fd.as_raw_fd(),
+                scratch.as_mut_ptr().cast(),
+                scratch.len(),
+                libc::MSG_DONTWAIT,
+            )
+        } > 0
+        {}
     }
 
     fn request(
@@ -177,6 +207,7 @@ impl RoutingSocket {
         path: Option<&PathInfo>,
         exact: bool,
     ) -> io::Result<Answer> {
+        self.discard_pending();
         self.sequence = self.sequence.wrapping_add(1);
         let mut req: Addresses = Default::default();
         req[DEST] = socket_address(prefix.address);
@@ -536,15 +567,32 @@ fn save(routes: &[Route]) -> io::Result<()> {
     Ok(())
 }
 
+fn transient(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
 fn cleanup(socket: &mut RoutingSocket, routes: &mut Vec<Route>) -> io::Result<()> {
+    // Когда клиент погибает, ядро удаляет utun и рассылает сотни сообщений
+    // об удаленных маршрутах. Ответ на запрос может потеряться в этом потоке,
+    // поэтому проход повторяется, пока поток не утихнет.
+    let deadline = Instant::now() + CLEANUP_PATIENCE;
+    loop {
+        match cleanup_pass(socket, routes) {
+            Err(error) if transient(&error) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn cleanup_pass(socket: &mut RoutingSocket, routes: &mut Vec<Route>) -> io::Result<()> {
     let mut failure = None;
     routes.retain(|route| {
-        if failure.as_ref().is_some_and(|error: &io::Error| {
-            matches!(
-                error.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            )
-        }) {
+        if failure.as_ref().is_some_and(transient) {
             return true;
         }
         match socket.remove(route) {
