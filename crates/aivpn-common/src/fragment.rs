@@ -36,8 +36,21 @@ pub struct Reassembler {
     pending: HashMap<u64, Assembly>,
 }
 
-/// Каждый фрагмент шифруется отдельно с собственными nonce и sequence number.
-pub fn split(kind: InnerType, payload: &[u8]) -> Result<Vec<Vec<u8>>> {
+/// Borrowed fragment data and its wire header. The payload is never copied.
+pub struct FragmentPart<'a> {
+    pub header: [u8; HEADER_SIZE],
+    pub payload: &'a [u8],
+}
+
+pub struct FragmentIter<'a> {
+    kind: InnerType,
+    payload: &'a [u8],
+    id: u64,
+    offset: usize,
+}
+
+/// Creates a zero-copy iterator over the wire-compatible fragment layout.
+pub fn iter(kind: InnerType, payload: &[u8]) -> Result<FragmentIter<'_>> {
     if !matches!(
         kind,
         InnerType::Data | InnerType::Control | InnerType::FecRepair
@@ -46,17 +59,51 @@ pub fn split(kind: InnerType, payload: &[u8]) -> Result<Vec<Vec<u8>>> {
     {
         return Err(Error::InvalidPacket("Invalid fragmented payload"));
     }
-    let id: u64 = rand::random();
-    Ok(payload
-        .chunks(FRAGMENT_DATA_SIZE)
-        .enumerate()
-        .map(|(index, chunk)| {
-            let mut bytes = Vec::with_capacity(HEADER_SIZE + chunk.len());
-            bytes.extend_from_slice(&[1, kind as u8, 0, 0]);
-            bytes.extend_from_slice(&id.to_be_bytes());
-            bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-            bytes.extend_from_slice(&((index * FRAGMENT_DATA_SIZE) as u32).to_be_bytes());
-            bytes.extend_from_slice(chunk);
+    Ok(FragmentIter {
+        kind,
+        payload,
+        id: rand::random(),
+        offset: 0,
+    })
+}
+
+impl<'a> Iterator for FragmentIter<'a> {
+    type Item = FragmentPart<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.offset >= self.payload.len() {
+            return None;
+        }
+        let offset = self.offset;
+        let end = (offset + FRAGMENT_DATA_SIZE).min(self.payload.len());
+        let mut header = [0u8; HEADER_SIZE];
+        header[..4].copy_from_slice(&[1, self.kind as u8, 0, 0]);
+        header[4..12].copy_from_slice(&self.id.to_be_bytes());
+        header[12..16].copy_from_slice(&(self.payload.len() as u32).to_be_bytes());
+        header[16..20].copy_from_slice(&(offset as u32).to_be_bytes());
+        self.offset = end;
+        Some(FragmentPart {
+            header,
+            payload: &self.payload[offset..end],
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.payload.len().saturating_sub(self.offset);
+        let count = remaining.div_ceil(FRAGMENT_DATA_SIZE);
+        (count, Some(count))
+    }
+}
+
+impl ExactSizeIterator for FragmentIter<'_> {}
+
+/// Compatibility wrapper retaining the existing owned-fragment API.
+pub fn split(kind: InnerType, payload: &[u8]) -> Result<Vec<Vec<u8>>> {
+    Ok(iter(kind, payload)?
+        .map(|part| {
+            let mut bytes = Vec::with_capacity(HEADER_SIZE + part.payload.len());
+            bytes.extend_from_slice(&part.header);
+            bytes.extend_from_slice(part.payload);
             bytes
         })
         .collect())
@@ -227,6 +274,41 @@ impl Reassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_copy_iterator_preserves_fragment_wire_layout() {
+        for length in [1, FRAGMENT_DATA_SIZE, FRAGMENT_DATA_SIZE + 1, 1800] {
+            let payload: Vec<u8> = (0..length).map(|n| (n % 251) as u8).collect();
+            let parts: Vec<_> = iter(InnerType::Control, &payload).unwrap().collect();
+            assert_eq!(parts.len(), length.div_ceil(FRAGMENT_DATA_SIZE));
+            let id = u64::from_be_bytes(parts[0].header[4..12].try_into().unwrap());
+            let mut rebuilt = Vec::with_capacity(length);
+            for (index, part) in parts.iter().enumerate() {
+                let offset = index * FRAGMENT_DATA_SIZE;
+                assert_eq!(&part.header[..4], &[1, InnerType::Control as u8, 0, 0]);
+                assert_eq!(u64::from_be_bytes(part.header[4..12].try_into().unwrap()), id);
+                assert_eq!(u32::from_be_bytes(part.header[12..16].try_into().unwrap()) as usize, length);
+                assert_eq!(u32::from_be_bytes(part.header[16..20].try_into().unwrap()) as usize, offset);
+                assert_eq!(part.payload.as_ptr(), payload[offset..].as_ptr());
+                assert_eq!(part.payload.len(), FRAGMENT_DATA_SIZE.min(length - offset));
+                rebuilt.extend_from_slice(part.payload);
+            }
+            assert_eq!(rebuilt, payload);
+            let legacy = split(InnerType::Control, &payload).unwrap();
+            assert_eq!(legacy.len(), parts.len());
+            for (encoded, part) in legacy.iter().zip(parts.iter()) {
+                assert_eq!(&encoded[..HEADER_SIZE], &part.header);
+                assert_eq!(&encoded[HEADER_SIZE..], part.payload);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_copy_iterator_rejects_invalid_inputs() {
+        assert!(iter(InnerType::Fragment, &[1]).is_err());
+        assert!(iter(InnerType::Data, &[]).is_err());
+        assert!(iter(InnerType::Control, &vec![0; MAX_REASSEMBLED_SIZE + 1]).is_err());
+    }
 
     #[test]
     fn large_control_reassembles_out_of_order_with_duplicates() {

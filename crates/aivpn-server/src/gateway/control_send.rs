@@ -62,14 +62,7 @@ impl Gateway {
         session: &Arc<parking_lot::Mutex<Session>>,
         padding: Option<super::downlink_pacing::DataPadding<'_>>,
     ) -> Result<(std::net::SocketAddr, bool, Vec<Vec<u8>>)> {
-        let (kind, pieces) = if payload.len() > aivpn_common::fragment::FRAGMENT_DATA_SIZE {
-            (
-                InnerType::Fragment,
-                aivpn_common::fragment::split(kind, payload)?,
-            )
-        } else {
-            (kind, vec![payload.to_vec()])
-        };
+        let fragmented = payload.len() > aivpn_common::fragment::FRAGMENT_DATA_SIZE;
         let (address, stateful) = {
             let session = session.lock();
             (
@@ -80,15 +73,25 @@ impl Gateway {
                     .is_some_and(aivpn_common::mask_io::needs_state),
             )
         };
-        let mut packets = Vec::with_capacity(pieces.len());
-        for encoded in pieces {
+        let mut packets = Vec::with_capacity(if fragmented {
+            payload.len().div_ceil(aivpn_common::fragment::FRAGMENT_DATA_SIZE)
+        } else {
+            1
+        });
+
+        let mut build_packet = |fragment_header: Option<&[u8; 20]>,
+                                fragment_payload: &[u8]|
+         -> Result<Vec<u8>> {
             let (mut inner_payload, _nonce, counter, keys, _client_addr, mask) = {
                 let mut sess = session.lock();
                 let inner_header = InnerHeader {
-                    inner_type: kind,
+                    inner_type: if fragmented { InnerType::Fragment } else { kind },
                     seq_num: sess.next_seq() as u16,
                 };
-                let inner_payload = inner_header.encode().to_vec();
+                let mut inner_payload = Vec::with_capacity(
+                    4 + fragment_header.map_or(0, |_| 20) + fragment_payload.len(),
+                );
+                inner_payload.extend_from_slice(&inner_header.encode());
                 let (nonce, counter) = sess.next_send_nonce();
                 let keys = sess.keys.clone();
                 let client_addr = sess.client_addr;
@@ -101,7 +104,10 @@ impl Gateway {
                     sess.mask.clone(),
                 )
             };
-            inner_payload.extend_from_slice(&encoded);
+            if let Some(header) = fragment_header {
+                inner_payload.extend_from_slice(header);
+            }
+            inner_payload.extend_from_slice(fragment_payload);
             let base = mask
                 .as_ref()
                 .map(|mask| mask.packet_framing(mdh.len()).prefix_len())
@@ -146,7 +152,15 @@ impl Gateway {
                 packet.extend_from_slice(mdh);
                 packet.extend_from_slice(&ciphertext);
             }
-            packets.push(packet);
+            Ok(packet)
+        };
+
+        if fragmented {
+            for part in aivpn_common::fragment::iter(kind, payload)? {
+                packets.push(build_packet(Some(&part.header), part.payload)?);
+            }
+        } else {
+            packets.push(build_packet(None, payload)?);
         }
         Ok((address, stateful, packets))
     }
