@@ -138,16 +138,14 @@ impl OwnedIp {
         let own_tun = field(args, "dev") == Some(tun);
         let block = blackhole && family == "-6" && matches!(prefix.as_str(), "::/1" | "8000::/1");
         if !own_tun && !block {
-            let peer = self.peer.as_ref().ok_or_else(denied)?;
-            let host = prefix
-                .split('/')
-                .next()
-                .and_then(|v| v.parse::<IpAddr>().ok());
-            let host_prefix = if peer.address.is_ipv6() { 128 } else { 32 };
-            let exact = prefix
-                .split_once('/')
-                .is_none_or(|(_, p)| p.parse::<u8>() == Ok(host_prefix));
-            if host == Some(peer.address) && exact {
+            let peer = self.peer.as_ref().filter(|peer| {
+                let (address, bits) = prefix.split_once('/').unzip();
+                let address = address.unwrap_or(prefix.as_str()).parse::<IpAddr>();
+                let width = if peer.address.is_ipv6() { 128 } else { 32 };
+                address == Ok(peer.address)
+                    && bits.is_none_or(|bits| bits.parse::<u8>() == Ok(width))
+            });
+            if let Some(peer) = peer {
                 body = vec![prefix.clone()];
                 if let Some(gateway) = &peer.gateway {
                     body.extend(["via".into(), gateway.clone()]);
@@ -196,9 +194,14 @@ impl OwnedIp {
         if row["type"].as_str().unwrap_or("unicast") != kind {
             return false;
         }
-        if row["dev"].as_str() != field(&route.body, "dev")
-            || row["gateway"].as_str() != field(&route.body, "via")
-        {
+        // IPv6 blackhole не задает dev при установке, ядро добавляет lo.
+        let device = row["dev"].as_str();
+        let same_device = if kind == "blackhole" {
+            matches!(device, None | Some("lo"))
+        } else {
+            device == field(&route.body, "dev")
+        };
+        if !same_device || row["gateway"].as_str() != field(&route.body, "via") {
             return false;
         }
         (row["protocol"].as_str() == Some(PROTOCOL) || row["protocol"].as_u64() == Some(244))
@@ -216,7 +219,7 @@ impl OwnedIp {
         self.routes.remove(key);
         Ok(())
     }
-    fn put(&mut self, route: Route, tun: &str) -> io::Result<i32> {
+    fn put(&mut self, route: Route) -> io::Result<i32> {
         let key = (route.family.clone(), route.prefix.clone());
         if self.routes.len() >= 65536 && !self.routes.contains_key(&key) {
             return Err(io::Error::other("Превышен размер журнала маршрутов"));
@@ -233,9 +236,9 @@ impl OwnedIp {
                         Some("blackhole" | "unreachable" | "prohibit")
                     );
                 }
-                r["dev"].as_str() == Some(tun)
-                    || (r["dev"].as_str() == field(&route.body, "dev")
-                        && r["gateway"].as_str() == field(&route.body, "via"))
+                r["type"].as_str().unwrap_or("unicast") == "unicast"
+                    && r["dev"].as_str() == field(&route.body, "dev")
+                    && r["gateway"].as_str() == field(&route.body, "via")
             });
             return if compatible { Ok(0) } else { Err(denied()) };
         }
@@ -266,7 +269,7 @@ impl OwnedIp {
         for (command, plan) in commands.into_iter().zip(plans) {
             let code = match plan {
                 Plan::Command(argv) => ip(&argv)?,
-                Plan::Put(route) => self.put(route, tun)?,
+                Plan::Put(route) => self.put(route)?,
                 Plan::Delete(family, prefix) => {
                     self.remove(&(family, prefix))?;
                     0
@@ -278,21 +281,19 @@ impl OwnedIp {
         Ok(statuses)
     }
     pub(super) fn clear(&mut self) -> io::Result<()> {
+        let mut failure = None;
         for key in self.routes.keys().cloned().collect::<Vec<_>>() {
-            self.remove(&key)?;
+            if let Err(error) = self.remove(&key) {
+                failure.get_or_insert(error);
+            }
         }
         self.peer = None;
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 }
 impl Drop for OwnedIp {
     fn drop(&mut self) {
-        let keys = self
-            .routes
-            .iter()
-            .filter(|(_, r)| r.body.first().map(String::as_str) != Some("blackhole"))
-            .map(|(k, _)| k.clone())
-            .collect::<Vec<_>>();
+        let keys: Vec<_> = self.routes.keys().cloned().collect();
         for key in keys {
             let _ = self.remove(&key);
         }

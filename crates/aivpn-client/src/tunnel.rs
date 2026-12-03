@@ -5,7 +5,9 @@
 
 use std::io;
 use tokio::io::AsyncWriteExt;
-use tracing::{debug, error, info, warn};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use tracing::error;
+use tracing::{debug, info, warn};
 
 use crate::kill_switch::KillSwitch;
 use aivpn_common::error::{Error, Result};
@@ -204,8 +206,13 @@ pub struct Tunnel {
     config: TunnelConfig,
     reader: Option<tun::DeviceReader>,
     writer: Option<tun::DeviceWriter>,
-    /// Saved default gateway for full-tunnel restore
-    saved_default_gw: Option<String>,
+
+    #[cfg(target_os = "macos")]
+    macos_routes: Option<crate::macos_routes::RouteGuard>,
+    #[cfg(target_os = "macos")]
+    macos_bypass: Option<(std::net::IpAddr, crate::macos_routes::PathInfo)>,
+    #[cfg(target_os = "macos")]
+    macos_default_paths: Vec<(std::net::IpAddr, crate::macos_routes::PathInfo)>,
     full_tunnel_routes_active: bool,
     /// Server IP for bypass route cleanup
     server_ip: Option<String>,
@@ -214,13 +221,12 @@ pub struct Tunnel {
     /// Only read in Windows-gated code paths; allow(dead_code) silences Linux/macOS build warnings.
     #[allow(dead_code)]
     wintun_if_index: Option<String>,
-    /// CIDRs added by apply_split_routes — removed on Drop.
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    split_routes_applied: Vec<String>,
     #[cfg(target_os = "windows")]
     owned_windows_split_routes: windows_routes::OwnedSplitRoutes,
     #[cfg(target_os = "windows")]
     owned_windows_tunnel_routes: windows_routes::OwnedSplitRoutes,
+    #[cfg(target_os = "windows")]
+    owned_windows_server_bypass: windows_routes::OwnedSplitRoutes,
     #[cfg(target_os = "windows")]
     owned_windows_ipv4_addresses: windows_routes::OwnedIpv4Addresses,
     #[cfg(target_os = "linux")]
@@ -231,6 +237,7 @@ pub struct Tunnel {
     owned_ipv6_routes: Vec<Vec<String>>,
     #[cfg(target_os = "linux")]
     owned_ipv6_bypass: Option<Vec<String>>,
+    #[cfg(target_os = "linux")]
     ipv6_server_bypass: Option<(String, String)>,
     transport_mark: Option<u32>,
     #[cfg(any(target_os = "macos", windows))]
@@ -295,16 +302,21 @@ impl Tunnel {
             config,
             reader: None,
             writer: None,
-            saved_default_gw: None,
+            #[cfg(target_os = "macos")]
+            macos_routes: None,
+            #[cfg(target_os = "macos")]
+            macos_bypass: None,
+            #[cfg(target_os = "macos")]
+            macos_default_paths: Vec::new(),
             full_tunnel_routes_active: false,
             server_ip: None,
             wintun_if_index: None,
-            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-            split_routes_applied: Vec::new(),
             #[cfg(target_os = "windows")]
             owned_windows_split_routes: windows_routes::OwnedSplitRoutes::default(),
             #[cfg(target_os = "windows")]
             owned_windows_tunnel_routes: windows_routes::OwnedSplitRoutes::default(),
+            #[cfg(target_os = "windows")]
+            owned_windows_server_bypass: windows_routes::OwnedSplitRoutes::default(),
             #[cfg(target_os = "windows")]
             owned_windows_ipv4_addresses: windows_routes::OwnedIpv4Addresses::default(),
             #[cfg(target_os = "linux")]
@@ -315,6 +327,7 @@ impl Tunnel {
             owned_ipv6_routes: Vec::new(),
             #[cfg(target_os = "linux")]
             owned_ipv6_bypass: None,
+            #[cfg(target_os = "linux")]
             ipv6_server_bypass: None,
             transport_mark: None,
             #[cfg(any(target_os = "macos", windows))]
@@ -339,61 +352,6 @@ impl Tunnel {
             (true, false) => stderr,
             (true, true) => format!("route exited with status {}", output.status),
         }
-    }
-
-    #[cfg(target_os = "windows")]
-    fn run_windows_route(args: &[&str], context: &str) -> Result<std::process::Output> {
-        std::process::Command::new("route")
-            .args(args)
-            .output()
-            .map_err(|e| {
-                Error::Io(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("Failed to run route for {}: {}", context, e),
-                ))
-            })
-    }
-
-    #[cfg(target_os = "windows")]
-    fn add_windows_route_with_retry(
-        &self,
-        add_args: &[&str],
-        delete_args: &[&str],
-        success_message: &str,
-        context: &str,
-    ) -> Result<()> {
-        let first_attempt = Self::run_windows_route(add_args, context)?;
-        if first_attempt.status.success() {
-            info!("{}", success_message);
-            return Ok(());
-        }
-
-        let first_error = Self::windows_command_output(&first_attempt);
-        debug!("Initial route add failed for {}: {}", context, first_error);
-
-        let delete_attempt = Self::run_windows_route(delete_args, context)?;
-        if !delete_attempt.status.success() {
-            debug!(
-                "Route delete before retry failed for {}: {}",
-                context,
-                Self::windows_command_output(&delete_attempt)
-            );
-        }
-
-        let retry_attempt = Self::run_windows_route(add_args, context)?;
-        if retry_attempt.status.success() {
-            info!("{}", success_message);
-            return Ok(());
-        }
-
-        Err(Error::Io(io::Error::new(
-            io::ErrorKind::Other,
-            format!(
-                "Failed to configure {} after retry: {}",
-                context,
-                Self::windows_command_output(&retry_attempt)
-            ),
-        )))
     }
 
     /// Create TUN device (works on Linux, macOS, Windows)
@@ -460,21 +418,22 @@ impl Tunnel {
         }
 
         #[cfg(target_os = "linux")]
-        let helper_tun = if crate::network_session::needed() {
-            use std::os::fd::IntoRawFd;
-            let (descriptor, lease) = crate::network_session::create_tun(
-                &self.config.tun_name,
-                self.config.client_network_config()?,
-            )?;
-            config_builder = tun::Configuration::default();
-            config_builder
-                .raw_fd(descriptor.into_raw_fd())
-                .tun_name(&self.config.tun_name)
-                .mtu(self.config.mtu);
-            Some(lease)
-        } else {
-            None
-        };
+        let helper_tun =
+            if crate::network_session::current().is_some() || crate::network_session::needed() {
+                use std::os::fd::IntoRawFd;
+                let (descriptor, lease) = crate::network_session::create_tun(
+                    &self.config.tun_name,
+                    self.config.client_network_config()?,
+                )?;
+                config_builder = tun::Configuration::default();
+                config_builder
+                    .raw_fd(descriptor.into_raw_fd())
+                    .tun_name(&self.config.tun_name)
+                    .mtu(self.config.mtu);
+                Some(lease)
+            } else {
+                None
+            };
 
         let dev = tun::create_as_async(&config_builder).map_err(|e| {
             let msg = e.to_string();
@@ -637,7 +596,7 @@ impl Tunnel {
         {
             self.configure_macos().await?;
             // configure_macos() only installs the VPN subnet route.  If full-tunnel
-            // mode was already active (saved_default_gw is set), the 0/1 + 128/1
+            // mode was already active, the 0/1 + 128/1
             // default-route overrides were wiped by the ifconfig/route cleanup above.
             // Re-install them so internet traffic keeps flowing through the tunnel
             // after a server-pushed network-config update (ServerHello override).
@@ -750,111 +709,14 @@ impl Tunnel {
             );
         }
 
-        // Delete any stale routes to prevent conflicts
-        info!("Cleaning up stale routes...");
-        let _ = Command::new("/sbin/route")
-            .args(["-n", "delete", "-host", peer_addr])
-            .status();
-        let _ = Command::new("/sbin/route")
-            .args([
-                "-n",
-                "delete",
-                "-net",
-                &vpn_network_addr,
-                "-netmask",
-                &tun_netmask,
-            ])
-            .status();
-
-        // Yield for 100 ms to let macOS finish tearing down stale routes before
-        // re-adding them. Using tokio::time::sleep avoids blocking the async executor.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-        // Add host route for the peer (10.0.0.1) - REQUIRED for point-to-point
-        info!("Adding host route for peer {} via {}", peer_addr, tun_name);
-        let status = Command::new("/sbin/route")
-            .args(["-n", "add", "-host", peer_addr, "-interface", tun_name])
-            .status()
-            .map_err(|e| {
-                Error::Io(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("Failed to add host route: {}", e),
-                ))
-            })?;
-
-        if !status.success() {
-            error!(
-                "route add -host {} failed with status: {}",
-                peer_addr, status
-            );
-            return Err(Error::Io(io::Error::new(
-                io::ErrorKind::Other,
-                format!("Failed to add host route: {}", status),
-            )));
-        } else {
-            info!("✓ Added host route {} via {}", peer_addr, tun_name);
-        }
-
-        // Add subnet route for 10.0.0.0/24
-        // Must use -interface <tun_name> on a P2P TUN; passing the client IP as
-        // a gateway produces "not in table" / silent failure on macOS because the
-        // kernel has no ARP resolution path for a TUN peer address.
-        info!(
-            "Adding subnet route {}/{} via interface {}",
-            vpn_network_addr, self.config.prefix_len, tun_name
-        );
-        let status = Command::new("/sbin/route")
-            .args([
-                "-n",
-                "add",
-                "-net",
-                &vpn_network_addr,
-                "-netmask",
-                &tun_netmask,
-                "-interface",
-                tun_name,
-            ])
-            .status()
-            .map_err(|e| {
-                Error::Io(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("Failed to add subnet route: {}", e),
-                ))
-            })?;
-
-        if !status.success() {
-            error!(
-                "route add -net {}/{} failed with status: {}",
-                vpn_network_addr, self.config.prefix_len, status
-            );
-            // Don't fail completely - host route is more important
-            debug!("Subnet route may already exist or not be needed");
-        } else {
-            info!(
-                "Added subnet route {}/{} via interface {}",
-                vpn_network_addr, self.config.prefix_len, tun_name
-            );
-        }
-
-        // Verify routes — diagnostic-only (just logs which routes are
-        // present). Best-effort: this must never fail the whole connect
-        // attempt just because `netstat` couldn't exec (missing from PATH,
-        // sandboxed environment, transient ENOMEM/EMFILE) — that would abort
-        // an otherwise fully working `configure_macos()` → `create()` →
-        // `connect()` over a logging command.
-        info!("Verifying routes...");
-        if let Ok(output) = Command::new("netstat").args(["-rn", "-f", "inet"]).output() {
-            let routes = String::from_utf8_lossy(&output.stdout);
-            if routes.contains(&vpn_network_addr) {
-                info!("Routes verified:");
-                for line in routes.lines().filter(|l| l.contains(&vpn_network_addr)) {
-                    debug!("  {}", line.trim());
-                }
-            }
-        } else {
-            warn!("Failed to run netstat for route verification (diagnostic-only, continuing)");
-        }
-
+        let peer = format!("{peer_addr}/32");
+        let network = format!("{vpn_network_addr}/{}", self.config.prefix_len);
+        let interface = crate::macos_routes::PathInfo::tunnel(tun_name)?;
+        let routes = vec![
+            (peer.as_str(), interface.clone()),
+            (network.as_str(), interface),
+        ];
+        self.macos_routes()?.add(routes)?;
         Ok(())
     }
 
@@ -873,11 +735,10 @@ impl Tunnel {
     /// постоянных привилегий от установщика приложения.
     #[cfg(target_os = "linux")]
     pub(crate) fn run_ip_privileged(args: &[&str]) -> io::Result<i32> {
-        Ok(Self::run_ip_batch_privileged(&[("cmd", args)])?
+        Self::run_ip_batch_privileged(&[("cmd", args)])?
             .into_iter()
-            .next()
-            .expect("run_ip_batch_privileged returns one entry per input command")
-            .1)
+            .find_map(|(name, code)| (name == "cmd").then_some(code))
+            .ok_or_else(|| io::Error::other("Нет результата сетевой команды"))
     }
 
     /// Shell-quote a single argument for safe interpolation into a script
@@ -1481,101 +1342,56 @@ impl Tunnel {
         self.server_ip = Some(server_ip);
     }
 
-    /// Enable full-tunnel mode: route all traffic through VPN
+    #[cfg(target_os = "macos")]
+    pub(crate) fn prepare_macos_routes(&mut self, peer: Option<std::net::IpAddr>) -> Result<()> {
+        if self.macos_routes.is_none() {
+            self.macos_routes = Some(crate::macos_routes::RouteGuard::start()?);
+        }
+        if self.config.full_tunnel {
+            if let Some(ip) = peer {
+                let path = crate::macos_routes::physical_path(ip, false)?;
+                if let Ok(default) = crate::macos_routes::physical_path(ip, true) {
+                    if path.same_egress(&default) {
+                        self.macos_default_paths.push((ip, default));
+                    }
+                }
+                self.macos_bypass = Some((ip, path));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_routes(&mut self) -> io::Result<&mut crate::macos_routes::RouteGuard> {
+        self.macos_routes
+            .as_mut()
+            .ok_or_else(|| io::Error::other("Нет процесса управления маршрутами macOS"))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn macos_path_changed(&self) -> bool {
+        self.macos_bypass
+            .as_ref()
+            .is_some_and(|(_, path)| !path.source_exists())
+            || self.macos_default_paths.iter().any(|(ip, path)| {
+                crate::macos_routes::physical_path(*ip, true)
+                    .is_ok_and(|current| !current.same_egress(path) || !current.same_source(path))
+            })
+    }
+
     #[cfg(target_os = "macos")]
     pub fn enable_full_tunnel(&mut self) -> Result<()> {
-        use std::process::Command;
-
-        let tun_name = &self.config.tun_name;
-
-        // 1. Get current default gateway
-        let output = Command::new("route")
-            .args(["-n", "get", "default"])
-            .output()
-            .map_err(|e| {
-                Error::Io(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("Failed to get default route: {}", e),
-                ))
-            })?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let default_gw = stdout
-            .lines()
-            .find(|l| l.trim().starts_with("gateway:"))
-            .and_then(|l| l.split(':').nth(1))
-            .map(|s| s.trim().to_string());
-
-        let gw = match default_gw {
-            Some(g) => g,
-            None if self.server_ip.as_ref().is_some_and(|ip| ip.contains(':')) => String::new(),
-            None => {
-                error!("Could not determine default gateway");
-                return Err(Error::Io(io::Error::new(
-                    io::ErrorKind::Other,
-                    "Could not determine default gateway",
-                )));
-            }
-        };
-
-        info!("Current default gateway: {}", gw);
-        self.saved_default_gw = (!gw.is_empty()).then(|| gw.clone());
+        let interface = crate::macos_routes::PathInfo::tunnel(&self.config.tun_name)?;
+        if let Some((ip, path)) = self.macos_bypass.clone() {
+            let prefix = format!("{}/{}", ip, if ip.is_ipv4() { 32 } else { 128 });
+            self.macos_routes()?.add(vec![(&prefix, path)])?;
+        }
+        self.macos_routes()?.add(vec![
+            ("0.0.0.0/1", interface.clone()),
+            ("128.0.0.0/1", interface),
+        ])?;
         self.full_tunnel_routes_active = true;
-
-        // 2. Add bypass route for VPN server IP via original gateway
-        if let Some(server_ip) = self.server_ip.as_ref().filter(|ip| !ip.contains(':')) {
-            let _ = Command::new("route")
-                .args(["-n", "delete", "-host", server_ip])
-                .status();
-            let status = Command::new("route")
-                .args(["-n", "add", "-host", server_ip, &gw])
-                .status()
-                .map_err(|e| {
-                    Error::Io(io::Error::new(
-                        io::ErrorKind::Other,
-                        format!("Failed to add server bypass route: {}", e),
-                    ))
-                })?;
-            if status.success() {
-                info!("Added bypass route: {} via {}", server_ip, gw);
-            } else {
-                return Err(Error::Io(io::Error::other(format!(
-                    "Не удалось добавить обходной маршрут для {server_ip}"
-                ))));
-            }
-        }
-
-        // 3. Route all traffic through TUN using 0/1 + 128/1 trick
-        for net in ["0.0.0.0/1", "128.0.0.0/1"] {
-            let _ = Command::new("route")
-                .args(["-n", "delete", "-net", net])
-                .status();
-            let status = Command::new("route")
-                .args(["-n", "add", "-net", net, "-interface", tun_name])
-                .status()
-                .map_err(|e| {
-                    Error::Io(io::Error::new(
-                        io::ErrorKind::Other,
-                        format!("Failed to add full-tunnel route {}: {}", net, e),
-                    ))
-                })?;
-            if status.success() {
-                info!("Added full-tunnel route: {} via {}", net, tun_name);
-            } else {
-                return Err(Error::Io(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!(
-                        "route add -net {} -interface {} failed (exit {:?})",
-                        net,
-                        tun_name,
-                        status.code()
-                    ),
-                )));
-            }
-        }
-
         self.configure_ipv6()?;
-        info!("Full tunnel mode enabled — all traffic routed through VPN");
         Ok(())
     }
 
@@ -1628,7 +1444,6 @@ impl Tunnel {
             default_dev,
             if default_onlink { " onlink" } else { "" }
         );
-        self.saved_default_gw = (!gw.is_empty()).then(|| gw.clone());
         self.full_tunnel_routes_active = true;
 
         // Сохраняем фактический путь к серверу, включая напрямую подключенную сеть.
@@ -1734,83 +1549,32 @@ impl Tunnel {
         Ok(args)
     }
 
-    /// Enable full-tunnel mode on Windows
     #[cfg(target_os = "windows")]
     pub fn enable_full_tunnel(&mut self) -> Result<()> {
-        use std::process::Command;
-
-        // 1. Get current default gateway via powershell
-        let output = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "(Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Select-Object -First 1).NextHop",
-            ])
-            .output()
-            .map_err(|e| {
-                Error::Io(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("Failed to get default route: {}", e),
-                ))
-            })?;
-
-        let gw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if gw.is_empty() && !self.server_ip.as_ref().is_some_and(|ip| ip.contains(':')) {
-            error!("Could not determine default gateway");
-            return Err(Error::Io(io::Error::new(
-                io::ErrorKind::Other,
-                "Could not determine default gateway",
-            )));
+        if let Some(server_ip) = self.server_ip.as_ref() {
+            let peer = server_ip.parse().map_err(io::Error::other)?;
+            let index = self
+                .windows_interface_index()?
+                .parse::<u32>()
+                .map_err(io::Error::other)?;
+            self.owned_windows_server_bypass.apply_bypass(index, peer)?;
         }
-
-        info!("Current default gateway: {}", gw);
-        self.saved_default_gw = (!gw.is_empty()).then(|| gw.clone());
         self.full_tunnel_routes_active = true;
-
-        // 2. Add bypass route for VPN server IP via original gateway
-        if let Some(server_ip) = self.server_ip.as_ref().filter(|ip| !ip.contains(':')) {
-            let success_message = format!("Added bypass route: {} via {}", server_ip, gw);
-            let add_args = [
-                "add",
-                server_ip.as_str(),
-                "mask",
-                "255.255.255.255",
-                gw.as_str(),
-            ];
-            let delete_args = ["delete", server_ip.as_str(), "mask", "255.255.255.255"];
-            self.add_windows_route_with_retry(
-                &add_args,
-                &delete_args,
-                &success_message,
-                &format!("server bypass route {}", server_ip),
-            )?;
-        }
-
         self.configure_windows_full_routes()?;
-
         self.configure_ipv6()?;
         info!("Full tunnel mode enabled — all traffic routed through VPN");
         Ok(())
     }
 
-    /// Disable full-tunnel mode: restore original routing
-    #[cfg(target_os = "macos")]
-    fn disable_full_tunnel(&mut self) {
-        use std::process::Command;
-
-        for net in ["0.0.0.0/1", "128.0.0.0/1"] {
-            let _ = Command::new("route")
-                .args(["-n", "delete", "-net", net])
-                .status();
-        }
-        if let Some(server_ip) = self.server_ip.as_ref().filter(|ip| !ip.contains(':')) {
-            let _ = Command::new("route")
-                .args(["-n", "delete", "-host", server_ip])
-                .status();
-        }
-        info!("Full tunnel routes removed");
+    #[cfg(target_os = "windows")]
+    pub(crate) fn refresh_windows_bypasses(&self) -> Result<()> {
+        self.owned_windows_server_bypass.refresh_bypasses()?;
+        self.owned_windows_split_routes.refresh_bypasses()?;
+        Ok(())
     }
+
+    #[cfg(target_os = "macos")]
+    fn disable_full_tunnel(&mut self) {}
 
     /// Disable full-tunnel mode on Linux
     #[cfg(target_os = "linux")]
@@ -1861,12 +1625,8 @@ impl Tunnel {
         if let Err(error) = self.owned_windows_tunnel_routes.clear_full_ipv4() {
             warn!("Не удалось удалить собственные маршруты полного туннеля: {error}");
         }
-        if let Some(server_ip) = self.server_ip.as_ref().filter(|ip| !ip.contains(':')) {
-            if let Err(error) =
-                Self::run_windows_route(&["delete", server_ip], "remove server bypass route")
-            {
-                warn!("Could not run route cleanup: {error}");
-            }
+        if let Err(error) = self.owned_windows_server_bypass.clear() {
+            warn!("Не удалось удалить собственный обходной маршрут: {error}");
         }
         info!("Full tunnel routes removed");
     }
@@ -2027,70 +1787,38 @@ impl Tunnel {
 
     #[cfg(target_os = "macos")]
     pub fn apply_split_routes(&mut self) -> Result<()> {
-        use std::process::Command;
-        let tun = self.config.tun_name.clone();
-
-        for cidr in self.config.include_routes.clone() {
-            let ok = Command::new("/sbin/route")
-                .args(["-n", "add", "-net", &cidr, "-interface", &tun])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if ok {
-                info!("Split-tunnel include: {} via {}", cidr, tun);
-                self.split_routes_applied.push(cidr);
-            } else {
-                error!("Split-tunnel: failed to add include route {}", cidr);
+        use crate::macos_routes::{physical_path, PathInfo};
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let include = self.config.include_routes.clone();
+        let exclude = self.config.exclude_routes.clone();
+        let mut routes = Vec::with_capacity(include.len() + exclude.len());
+        let interface = PathInfo::tunnel(&self.config.tun_name)?;
+        for cidr in &include {
+            if !exclude.contains(cidr) {
+                routes.push((cidr.as_str(), interface.clone()));
             }
         }
-
-        let gw_opt = self.saved_default_gw.clone().or_else(|| {
-            Command::new("/sbin/route")
-                .args(["-n", "get", "default"])
-                .output()
-                .ok()
-                .and_then(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .find(|l| l.trim().starts_with("gateway:"))
-                        .and_then(|l| l.split(':').nth(1))
-                        .map(|s| s.trim().to_string())
-                })
-        });
-
-        if let Some(gw) = gw_opt {
-            for cidr in self.config.exclude_routes.clone() {
-                let ok = Command::new("/sbin/route")
-                    .args(["-n", "add", "-net", &cidr, &gw])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if ok {
-                    info!("Split-tunnel exclude: {} via {} (bypass VPN)", cidr, gw);
-                    self.split_routes_applied.push(cidr);
-                } else {
-                    error!("Split-tunnel: failed to exclude route {}", cidr);
+        for (ip, ipv4) in [
+            (Ipv4Addr::UNSPECIFIED.into(), true),
+            (Ipv6Addr::UNSPECIFIED.into(), false),
+        ] {
+            let family = |cidr: &&String| cidr.contains(':') != ipv4;
+            if exclude.iter().any(|cidr| family(&cidr)) {
+                let path = physical_path(ip, true)?;
+                for cidr in exclude.iter().filter(family) {
+                    routes.push((cidr.as_str(), path.clone()));
                 }
+                self.macos_default_paths
+                    .retain(|(old, _)| old.is_ipv4() != ipv4);
+                self.macos_default_paths.push((ip, path));
             }
-        } else if !self.config.exclude_routes.is_empty() {
-            error!("Split-tunnel: no default gateway found for exclude_routes");
         }
-
+        self.macos_routes()?.add(routes)?;
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
-    fn remove_split_routes(&mut self) {
-        use std::process::Command;
-        for cidr in self.split_routes_applied.drain(..) {
-            let _ = Command::new("/sbin/route")
-                .args(["-n", "delete", "-net", &cidr])
-                .status();
-        }
-        if !self.config.include_routes.is_empty() || !self.config.exclude_routes.is_empty() {
-            info!("Split-tunnel routes removed");
-        }
-    }
+    fn remove_split_routes(&mut self) {}
 
     #[cfg(target_os = "windows")]
     pub fn apply_split_routes(&mut self) -> Result<()> {
@@ -2176,7 +1904,6 @@ impl Tunnel {
             }
         }
         if self.config.full_tunnel && self.full_tunnel_routes_active && !self.ipv6_routes_added {
-            self.add_ipv6_server_bypass()?;
             // Без согласованного IPv6 сервер отклоняет пакеты этого семейства.
             // Маршруты через TUN все равно нужны, чтобы исключить обход VPN.
             self.ipv6_routes_added = true;
@@ -2388,6 +2115,7 @@ impl Tunnel {
         self.reconcile_ipv6_routes(desired, Self::run_owned_ipv6_command)
     }
 
+    #[cfg(target_os = "linux")]
     fn add_ipv6_server_bypass(&mut self) -> Result<()> {
         let Some(server) = self
             .server_ip
@@ -2429,68 +2157,6 @@ impl Tunnel {
             self.ipv6_ip_command(&args)?;
             self.owned_ipv6_bypass = Some(args.iter().map(|arg| (*arg).to_string()).collect());
             self.ipv6_server_bypass = Some((destination, interface.to_string()));
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let output = std::process::Command::new("/sbin/route")
-                .args(["-n", "get", "-inet6", &server])
-                .output()?;
-            if !output.status.success() {
-                return Err(Error::InvalidPacket("IPv6 server route lookup failed"));
-            }
-            let text = String::from_utf8_lossy(&output.stdout);
-            let field = |name: &str| {
-                text.lines()
-                    .find_map(|line| line.trim().strip_prefix(name).map(str::trim))
-            };
-            let interface = field("interface:")
-                .filter(|dev| *dev != self.config.tun_name)
-                .ok_or(Error::InvalidPacket("No physical IPv6 server interface"))?;
-            let gateway =
-                field("gateway:").ok_or(Error::InvalidPacket("No physical IPv6 server gateway"))?;
-            Self::checked_ipv6_command(
-                "/sbin/route",
-                &["-n", "add", "-inet6", "-host", &server, gateway],
-            )?;
-            self.ipv6_server_bypass = Some((destination, interface.to_string()));
-        }
-        #[cfg(target_os = "windows")]
-        {
-            // server уже разобран как IPv6, строка не может содержать код PowerShell.
-            let script = format!("$r=Find-NetRoute -RemoteIPAddress '{server}' | Where-Object {{ $_.DestinationPrefix }} | Select-Object -First 1; if (!$r) {{ exit 1 }}; Write-Output ($r.InterfaceIndex.ToString()+' '+$r.NextHop)");
-            let output = std::process::Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &script,
-                ])
-                .output()?;
-            let text = String::from_utf8_lossy(&output.stdout);
-            let fields: Vec<_> = text.split_whitespace().collect();
-            if !output.status.success()
-                || fields.len() != 2
-                || fields[0].parse::<u32>().is_err()
-                || fields[1].parse::<std::net::Ipv6Addr>().is_err()
-            {
-                return Err(Error::InvalidPacket("No physical IPv6 server route"));
-            }
-            Self::checked_ipv6_command(
-                "netsh",
-                &[
-                    "interface",
-                    "ipv6",
-                    "add",
-                    "route",
-                    &destination,
-                    fields[0],
-                    fields[1],
-                    "store=active",
-                ],
-            )?;
-            self.ipv6_server_bypass = Some((destination, fields[0].to_string()));
         }
         Ok(())
     }
@@ -2542,20 +2208,21 @@ impl Tunnel {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn ipv6_route_command(&self, prefix: &str, add: bool) -> Result<()> {
+    fn ipv6_route_command(&mut self, prefix: &str, add: bool) -> Result<()> {
         #[cfg(target_os = "macos")]
-        return Self::checked_ipv6_command(
-            "/sbin/route",
-            &[
-                "-n",
-                if add { "add" } else { "delete" },
-                "-inet6",
-                "-net",
-                prefix,
-                "-interface",
-                &self.config.tun_name,
-            ],
-        );
+        {
+            if add {
+                // Без IPv6-адреса на utun ядро не принимает маршрут через него,
+                // поэтому IPv6 блокируется, как blackhole-маршрутами на Linux.
+                let path = if self.config.ipv6.is_some() {
+                    crate::macos_routes::PathInfo::tunnel(&self.config.tun_name)?
+                } else {
+                    crate::macos_routes::PathInfo::ipv6_reject()?
+                };
+                self.macos_routes()?.add(vec![(prefix, path)])?;
+            }
+            return Ok(());
+        }
         #[cfg(target_os = "windows")]
         return Self::checked_ipv6_command(
             "netsh",
@@ -2617,6 +2284,7 @@ impl Tunnel {
             }
             self.ipv6_routes_added = false;
         }
+        #[cfg(target_os = "linux")]
         if let Some((destination, interface)) = self.ipv6_server_bypass.take() {
             #[cfg(target_os = "linux")]
             let result = if let Some(args) = self.owned_ipv6_bypass.take() {
@@ -2634,33 +2302,6 @@ impl Tunnel {
             };
             #[cfg(target_os = "linux")]
             let _ = (destination, interface);
-            #[cfg(target_os = "macos")]
-            let result = Self::checked_ipv6_command(
-                "/sbin/route",
-                &[
-                    "-n",
-                    "delete",
-                    "-inet6",
-                    "-host",
-                    destination.trim_end_matches("/128"),
-                    "-ifscope",
-                    &interface,
-                ],
-            );
-            #[cfg(target_os = "windows")]
-            let result = Self::checked_ipv6_command(
-                "netsh",
-                &[
-                    "interface",
-                    "ipv6",
-                    "delete",
-                    "route",
-                    &destination,
-                    &interface,
-                    "store=active",
-                ],
-            );
-            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             if let Err(error) = result {
                 warn!("IPv6 server route cleanup: {error}");
             }
@@ -2720,6 +2361,8 @@ impl Drop for Tunnel {
         #[cfg(target_os = "linux")]
         kill_orphaned_pkexec_child();
 
+        #[cfg(target_os = "macos")]
+        drop(self.macos_routes.take());
         self.remove_split_routes();
         #[cfg(target_os = "windows")]
         if let Err(error) = self.owned_windows_tunnel_routes.clear() {
@@ -2875,7 +2518,10 @@ mod tests {
                 );
                 String::from_utf8(output.stdout).unwrap()
             };
-            ip(&["link", "add", "wan0", "type", "dummy"]);
+            ip(&[
+                "link", "add", "wan0", "type", "veth", "peer", "name", "lan0",
+            ]);
+            ip(&["link", "set", "lan0", "up"]);
             ip(&["link", "set", "wan0", "up"]);
             ip(&["addr", "add", "192.0.2.2/24", "dev", "wan0"]);
             ip(&["route", "add", "default", "via", "192.0.2.1", "dev", "wan0"]);
@@ -3217,7 +2863,10 @@ mod tests {
                 );
                 String::from_utf8(output.stdout).unwrap()
             };
-            ip(&["link", "add", "wan0", "type", "dummy"]);
+            ip(&[
+                "link", "add", "wan0", "type", "veth", "peer", "name", "lan0",
+            ]);
+            ip(&["link", "set", "lan0", "up"]);
             ip(&["link", "set", "wan0", "up"]);
             ip(&["addr", "add", "192.0.2.2/24", "dev", "wan0"]);
             ip(&[

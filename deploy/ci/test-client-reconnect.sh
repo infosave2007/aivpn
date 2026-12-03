@@ -8,4 +8,4 @@ bwrap --die-with-parent --unshare-user --uid 0 --gid 0 --cap-add ALL \
     --dev-bind /dev/net/tun /dev/net/tun --tmpfs /run --tmpfs /tmp --tmpfs /etc \
     --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
     --dir /etc/aivpn --tmpfs /root --setenv HOME /root --chdir /etc/aivpn \
-    python3 "$root/deploy/ci/client-reconnect-lab.py" "$bin" "$root/assets/masks"
+    python3 "$root/deploy/ci/client-reconnect-lab.py" "$bin" "$root/assets/masks" "${@:2}"

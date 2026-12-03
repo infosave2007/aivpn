@@ -925,6 +925,8 @@ impl super::AivpnClient {
             server_ep.and_then(crate::net_change::source_address),
             connect_instant,
         );
+        #[cfg(target_os = "macos")]
+        let mut macos_path_check = Instant::now();
         // Set when the `join_res` select branch consumes upload_task's output,
         // so the teardown below knows it must not poll the handle again.
         let mut upload_joined = false;
@@ -938,6 +940,14 @@ impl super::AivpnClient {
                         info!("Shutdown requested");
                         stats_task.abort();
                         break Ok(());
+                    }
+                    #[cfg(target_os = "macos")]
+                    if last_rx != connect_instant && macos_path_check.elapsed() >= Duration::from_secs(5) {
+                        macos_path_check = Instant::now();
+                        if self.tunnel.legacy_mut().is_some_and(|tunnel| tunnel.macos_path_changed()) {
+                            warn!("Физический маршрут macOS изменился, переподключение");
+                            break Err(Error::Session("Изменился физический маршрут macOS".into()));
+                        }
                     }
                     if last_rx != connect_instant {
                         if let Some((from, to)) = route.check(Instant::now(), || {
@@ -965,6 +975,12 @@ impl super::AivpnClient {
                 }
 
                 _ = rx_watchdog.tick() => {
+                    #[cfg(target_os = "windows")]
+                    if let Some(tunnel) = self.tunnel.legacy_mut() {
+                        if let Err(error) = tunnel.refresh_windows_bypasses() {
+                            break Err(error);
+                        }
+                    }
                     #[cfg(target_os = "linux")]
                     if self.kernel_harvest() { last_rx = Instant::now(); }
                     // Post-freeze/suspend liveness probe (see WAKE_GAP_THRESHOLD):

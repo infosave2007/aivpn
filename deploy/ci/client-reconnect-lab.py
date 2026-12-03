@@ -29,7 +29,58 @@ def upload():
             time.sleep(0.8)
 
 
-def check(bin_dir, masks):
+def check_route_cleanup(bin_dir, inside, env, handshakes, output, processes, ping=None):
+    # Оба маршрута получают тот же физический интерфейс. Только один из них
+    # должен исчезнуть вместе с маршрутом к VPN-серверу после SIGKILL.
+    command(*inside, 'ip', 'route', 'add', 'default', 'via', '192.0.2.1', 'dev', 'client0')
+    command(*inside, 'ip', 'route', 'add', '198.51.100.0/25', 'via', '192.0.2.1',
+            'dev', 'client0', 'proto', '99')
+    command(*inside, 'ip', 'route', 'add', '203.0.113.0/24', 'via', '192.0.2.1',
+            'dev', 'client0', 'proto', '99')
+    baseline = handshakes()
+    client = subprocess.Popen([*inside, str(bin_dir / 'aivpn-client'),
+                               '--tun-name', 'clivpn', '--full-tunnel',
+                               '--exclude-routes', '198.51.100.0/24,203.0.113.0/24'],
+                              env=env, stdout=output, stderr=subprocess.STDOUT)
+    processes.append(client)
+
+    def route(prefix):
+        return json.loads(command(*inside, 'ip', '-j', 'route', 'show', 'exact', prefix,
+                                  capture_output=True).stdout)
+
+    bypass = '192.0.2.1/32'
+    excluded = '198.51.100.0/24'
+    foreign = {prefix: route(prefix) for prefix in ('198.51.100.0/25', '203.0.113.0/24', 'default')}
+    assert all(foreign.values()), 'Контрольный маршрут отсутствует'
+    wait_until(lambda: route(bypass) and route(excluded) and handshakes() > baseline
+               and (ping is None or ping()), 30, 'Нет активного VPN с маршрутами через LAN')
+    baseline = handshakes()
+    command(*inside, 'ip', 'addr', 'del', '192.0.2.2/24', 'dev', 'client0')
+    command(*inside, 'ip', 'addr', 'add', '192.0.2.3/24', 'dev', 'client0')
+    for prefix in ('default', '198.51.100.0/25', '203.0.113.0/24'):
+        command(*inside, 'ip', 'route', 'replace', prefix, 'via', '192.0.2.1', 'dev', 'client0',
+                *([] if prefix == 'default' else ['proto', '99']))
+    wait_until(lambda: handshakes() > baseline and route(bypass) and route(excluded)
+               and (ping is None or ping()), 30, 'Не восстановилась сессия со сменившимся адресом LAN')
+    print('Смена адреса LAN: новый handshake и обходы восстановлены', flush=True)
+    client.kill()
+    assert client.wait(timeout=5) < 0
+    def clean():
+        ipv6 = command(*inside, 'ip', '-6', 'route', 'show', 'proto', '244',
+                       capture_output=True).stdout
+        return not any((route(bypass), route(excluded), route('0.0.0.0/1'), ipv6))
+    try:
+        wait_until(clean, 10, 'Маршруты пережили аварийное завершение клиента')
+    except AssertionError:
+        for family in ('-4', '-6'):
+            print(command(*inside, 'ip', family, 'route', 'show', capture_output=True,
+                          text=True).stdout, end='', flush=True)
+        raise
+    assert all(route(prefix) == snapshot for prefix, snapshot in foreign.items())
+    print('SIGKILL: обход сервера и split сняты, чужой маршрут и default сохранены', flush=True)
+
+
+def check(bin_dir, masks, routes_only=False):
     links = json.loads(command('ip', '-j', 'link', capture_output=True).stdout)
     if [link['ifname'] for link in links] != ['lo'] or not Path('/etc/aivpn').is_dir():
         raise RuntimeError('Требуется одноразовый стенд test-client-reconnect.sh')
@@ -52,6 +103,9 @@ def check(bin_dir, masks):
     key = Path('test.key')
     key.write_bytes(os.urandom(32))
     common = ['--key-file', str(key), '--clients-db', './clients.json']
+    if routes_only:
+        Path('server.json').write_text('{"enable_nat": false}')
+        common += ['--config', 'server.json']
     enroll = command(server, '--add-client', 'stand', '--server-ip', '192.0.2.1:19443',
                      *common, capture_output=True)
     profile = re.search(rb'aivpn://[^\s\x1b]+', enroll.stdout + enroll.stderr)
@@ -66,12 +120,16 @@ def check(bin_dir, masks):
             processes.append(subprocess.Popen([server, '--listen', '192.0.2.1:19443',
                              '--tun-name', 'srvvpn', '--mask-dir', str(masks), *common],
                              stdout=server_log, stderr=subprocess.STDOUT))
+            def handshakes():
+                return Path('server.log').read_text().count('PFS ratchet complete for')
+
+            if routes_only:
+                check_route_cleanup(bin_dir, inside, env, handshakes, client_log, processes)
+                return
+
             processes.append(subprocess.Popen([*inside, str(bin_dir / 'aivpn-client'),
                              '--tun-name', 'clivpn', '--preferred-mask', 'webrtc_yandex_telemost_v1'],
                              env=env, stdout=client_log, stderr=subprocess.STDOUT))
-
-            def handshakes():
-                return Path('server.log').read_text().count('PFS ratchet complete for')
 
             def ping():
                 return subprocess.run([*inside, 'ping', '-I', 'clivpn', '-c1', '-W1', '10.0.0.1'],
@@ -90,7 +148,7 @@ def check(bin_dir, masks):
                 assert sender.wait(timeout=5) == 0
             assert handshakes() == baseline and ping(), 'Односторонний поток вызвал переподключение'
             print('60/60 датаграмм без ответов, сессия сохранена', flush=True)
-            command(*inside, 'ip', 'link', 'add', 'unused0', 'type', 'dummy')
+            command(*inside, 'ip', 'link', 'add', 'unused0', 'type', 'veth', 'peer', 'name', 'unused1')
             command(*inside, 'ip', 'link', 'set', 'unused0', 'up')
             for _ in range(10):
                 assert ping() and handshakes() == baseline, 'Посторонний интерфейс прервал VPN'
@@ -106,6 +164,9 @@ def check(bin_dir, masks):
             command(*inside, 'tc', 'qdisc', 'del', 'dev', 'client0', 'root')
             wait_until(lambda: handshakes() > baseline and ping(), 75, 'После обрыва не восстановился трафик')
             print('После полного обрыва новый PFS и двусторонний трафик без перезапуска процесса')
+            processes[1].terminate()
+            assert processes[1].wait(timeout=10) == 0
+            check_route_cleanup(bin_dir, inside, env, handshakes, client_log, processes, ping)
         finally:
             for process in reversed(processes):
                 if process.poll() is None:
@@ -118,7 +179,8 @@ def check(bin_dir, masks):
             for name in ['server.log', 'client.log']:
                 for line in Path(name).read_text().splitlines():
                     if any(mark in line for mark in ['TX without data RX', 'Native network-change',
-                                                     'PFS ratchet complete for', 'Client run failed']):
+                                                     'PFS ratchet complete for', 'Client run failed',
+                                                     'ERROR', 'Недопустимый адрес', 'Сетевой помощник']):
                         print(line)
 
 
@@ -126,4 +188,4 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['upload']:
         upload()
     else:
-        check(Path(sys.argv[1]), Path(sys.argv[2]))
+        check(Path(sys.argv[1]), Path(sys.argv[2]), routes_only=sys.argv[3:] == ['--routes-only'])
