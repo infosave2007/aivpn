@@ -213,6 +213,17 @@ fn route_preference(row: &MIB_IPFORWARD_ROW2, family: u16) -> Option<(Reverse<u8
     ))
 }
 
+const BYPASS_LIFETIME: u32 = 60;
+
+// Маршрут остается на физическом адаптере после завершения процесса.
+// Срок жизни ограничивает время до снятия записи, даже если процесс убит.
+fn leased_bypass(prefix: Prefix, luid: NET_LUID_LH, next_hop: SOCKADDR_INET) -> MIB_IPFORWARD_ROW2 {
+    let mut route = row(prefix, luid, next_hop);
+    route.ValidLifetime = BYPASS_LIFETIME;
+    route.PreferredLifetime = BYPASS_LIFETIME;
+    route
+}
+
 fn bypass_row(
     prefix: Prefix,
     tunnel: NET_LUID_LH,
@@ -238,7 +249,11 @@ fn bypass_row(
         // Этот маршрут уже обеспечивает исключение, но служба не владеет им.
         return Ok(None);
     }
-    Ok(Some(row(prefix, best.InterfaceLuid, best.NextHop)))
+    Ok(Some(leased_bypass(
+        prefix,
+        best.InterfaceLuid,
+        best.NextHop,
+    )))
 }
 
 fn same_route(expected: &MIB_IPFORWARD_ROW2, current: &MIB_IPFORWARD_ROW2) -> bool {
@@ -246,6 +261,13 @@ fn same_route(expected: &MIB_IPFORWARD_ROW2, current: &MIB_IPFORWARD_ROW2) -> bo
     key.is_some()
         && key == route_key(current)
         && route_attributes(expected) == route_attributes(current)
+        && if expected.ValidLifetime == BYPASS_LIFETIME {
+            (1..=BYPASS_LIFETIME).contains(&current.ValidLifetime)
+                && current.PreferredLifetime <= current.ValidLifetime
+        } else {
+            expected.ValidLifetime == current.ValidLifetime
+                && expected.PreferredLifetime == current.PreferredLifetime
+        }
 }
 
 fn route_key(row: &MIB_IPFORWARD_ROW2) -> Option<(u64, Prefix, (IpAddr, u32))> {
@@ -256,7 +278,7 @@ fn route_key(row: &MIB_IPFORWARD_ROW2) -> Option<(u64, Prefix, (IpAddr, u32))> {
     ))
 }
 
-fn route_attributes(row: &MIB_IPFORWARD_ROW2) -> (u32, i32, u8, [bool; 4], u32, u32) {
+fn route_attributes(row: &MIB_IPFORWARD_ROW2) -> (u32, i32, u8, [bool; 4]) {
     (
         row.Metric,
         row.Protocol,
@@ -267,8 +289,6 @@ fn route_attributes(row: &MIB_IPFORWARD_ROW2) -> (u32, i32, u8, [bool; 4], u32, 
             row.Publish,
             row.Immortal,
         ],
-        row.ValidLifetime,
-        row.PreferredLifetime,
     )
 }
 
@@ -643,6 +663,32 @@ impl OwnedSplitRoutes {
         Ok(())
     }
 
+    pub(super) fn apply_bypass(&mut self, index: u32, peer: IpAddr) -> io::Result<()> {
+        let prefix = Prefix::new(peer, if peer.is_ipv4() { 32 } else { 128 })?;
+        let route = bypass_row(prefix, interface_luid(index)?, &self.rows)?;
+        self.install(route.into_iter().collect())
+    }
+
+    pub(super) fn refresh_bypasses(&self) -> io::Result<()> {
+        for route in &self.rows {
+            if route.ValidLifetime != BYPASS_LIFETIME {
+                continue;
+            }
+            let mut current = current_owned(route)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NetworkUnreachable,
+                    "Истек обходной маршрут Windows",
+                )
+            })?;
+            if current.ValidLifetime <= BYPASS_LIFETIME / 2 {
+                current.ValidLifetime = BYPASS_LIFETIME;
+                current.PreferredLifetime = BYPASS_LIFETIME;
+                status(unsafe { SetIpForwardEntry2(&current) })?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn clear_full_ipv4(&mut self) -> io::Result<()> {
         self.clear_matching(|row| {
             Prefix::from_row(row).is_ok_and(|prefix| prefix.family() == AF_INET && prefix.bits == 1)
@@ -770,4 +816,19 @@ mod tests {
             assert!(expanded.windows(2).all(|pair| pair[0] != pair[1]));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn bypass_lease_countdown_preserves_ownership_but_an_infinite_route_does_not() {
+    let prefix = Prefix::parse("192.0.2.1/32").unwrap();
+    let next_hop = socket(Ipv4Addr::new(192, 0, 2, 254).into(), 0);
+    let ours = leased_bypass(prefix, NET_LUID_LH::default(), next_hop);
+    let mut snapshot = ours;
+    snapshot.ValidLifetime = 15;
+    snapshot.PreferredLifetime = 15;
+    assert!(same_route(&ours, &snapshot));
+    snapshot.ValidLifetime = u32::MAX;
+    snapshot.PreferredLifetime = u32::MAX;
+    assert!(!same_route(&ours, &snapshot));
 }

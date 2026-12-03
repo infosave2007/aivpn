@@ -5,17 +5,21 @@ mod session;
 
 pub fn run(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> std::process::ExitCode {
     let arguments: Vec<_> = arguments.into_iter().collect();
-    if arguments == [std::ffi::OsString::from("--tun-session")] {
-        return match session::serve() {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("Сетевой помощник: {error}");
-                std::process::ExitCode::FAILURE
-            }
-        };
+    let result = match arguments.as_slice() {
+        [mode] if mode == "--tun-session" => session::serve(),
+        [mode] if mode == "--privileged-tun-session" => session::serve_privileged(),
+        _ => {
+            eprintln!("Неизвестный режим сетевого помощника");
+            return std::process::ExitCode::from(64);
+        }
+    };
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Сетевой помощник: {error}");
+            std::process::ExitCode::FAILURE
+        }
     }
-    eprintln!("Сетевой помощник принимает только --tun-session");
-    std::process::ExitCode::from(64)
 }
 
 pub(crate) fn clear_owned_routes() -> std::io::Result<()> {

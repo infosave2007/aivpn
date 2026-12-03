@@ -764,7 +764,10 @@ mod tests {
                     .status
                     .success()
             };
-            ip(&["link", "add", "wan0", "type", "dummy"]);
+            ip(&[
+                "link", "add", "wan0", "type", "veth", "peer", "name", "lan0",
+            ]);
+            ip(&["link", "set", "lan0", "up"]);
             ip(&["link", "set", "wan0", "up"]);
             ip(&["addr", "add", "192.0.2.2/24", "dev", "wan0"]);
             ip(&["route", "add", "default", "via", "192.0.2.1", "dev", "wan0"]);

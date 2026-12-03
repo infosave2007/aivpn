@@ -52,6 +52,7 @@ struct Resources {
     routes: Option<crate::transport_routes::TransportRoutes>,
     ip: super::owned::OwnedIp,
     owner_uid: u32,
+    privileged_owner: bool,
     firewall_lease: Option<std::fs::File>,
 }
 
@@ -66,6 +67,7 @@ fn run_request(
         routes,
         ip,
         owner_uid,
+        privileged_owner,
         firewall_lease,
     } = state;
     let assigned_mark = crate::network_session::assigned_transport_mark(*owner_uid)?;
@@ -113,7 +115,7 @@ fn run_request(
             Ok((Vec::new(), None))
         }
         Request::Transport { mark } => {
-            if mark.is_some_and(|m| m != assigned_mark) {
+            if !*privileged_owner && mark.is_some_and(|m| m != assigned_mark) {
                 return Err(invalid("Метка не принадлежит владельцу"));
             }
             *routes = None;
@@ -130,6 +132,7 @@ fn run_request(
                     "TUN сеанса уже открыт",
                 ));
             }
+            ip.clear()?;
             let c_name = std::ffi::CString::new(name.as_str()).map_err(io::Error::other)?;
             if unsafe { libc::if_nametoindex(c_name.as_ptr()) } != 0 {
                 return Err(io::Error::new(
@@ -176,9 +179,10 @@ fn run_request(
             Ok((Vec::new(), None))
         }
         Request::Release {} => {
-            ip.clear()?;
+            let removed = ip.clear();
             *routes = None;
             *device = None;
+            removed?;
             Ok((Vec::new(), None))
         }
         Request::Ip { batch } => {
@@ -195,7 +199,7 @@ fn run_request(
 
         Request::Firewall { name, peer, mark } => {
             if !device.as_ref().is_some_and(|value| value.name == name)
-                || mark.is_some_and(|m| m != assigned_mark)
+                || (!*privileged_owner && mark.is_some_and(|m| m != assigned_mark))
             {
                 return Err(invalid("Firewall не принадлежит открытому TUN"));
             }
@@ -344,6 +348,35 @@ pub(super) fn serve() -> io::Result<()> {
             Err(error) => return Err(error),
         }
     };
+    drop(path);
+    serve_stream(socket, parent, owner_uid, false)
+}
+
+pub(super) fn serve_privileged() -> io::Result<()> {
+    let parent = unsafe { libc::getppid() };
+    if crate::network_session::needed() || parent <= 0 {
+        return Err(invalid(
+            "Сеанс требует родительского процесса с сетевыми правами",
+        ));
+    }
+    let raw = unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(raw) };
+    let sink = std::fs::OpenOptions::new().read(true).open("/dev/null")?;
+    if unsafe { libc::dup2(sink.as_raw_fd(), libc::STDIN_FILENO) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    serve_stream(socket, parent, unsafe { libc::geteuid() }, true)
+}
+
+fn serve_stream(
+    socket: std::os::unix::net::UnixStream,
+    parent: libc::pid_t,
+    owner_uid: u32,
+    privileged_owner: bool,
+) -> io::Result<()> {
     let watch = socket.try_clone()?;
     let mut stream = LocalStream::new(socket);
     let credentials = stream.peer_credentials()?;
@@ -354,13 +387,13 @@ pub(super) fn serve() -> io::Result<()> {
         ));
     }
     let owner_process = stream.peer_process().ok();
-    drop(path);
     let mut state = Resources {
         device: None,
         firewall: None,
         routes: None,
         ip: super::owned::OwnedIp::new(),
         owner_uid,
+        privileged_owner,
         firewall_lease: None,
     };
     loop {
