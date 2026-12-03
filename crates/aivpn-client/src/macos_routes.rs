@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
@@ -117,6 +117,8 @@ pub(crate) struct PathInfo {
     source: Vec<u8>,
     index: u16,
     routed: bool,
+    #[serde(default)]
+    reject: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,8 +190,12 @@ impl RoutingSocket {
             if path.routed {
                 flags |= libc::RTF_GATEWAY;
             }
+            if path.reject {
+                flags |= libc::RTF_REJECT;
+            }
             req[GATEWAY] = path.gateway.clone();
-            if kind == libc::RTM_ADD {
+            // Отказ задается как route add ::/1 ::1 -reject: только шлюзом.
+            if kind == libc::RTM_ADD && !path.reject {
                 req[IFACE] = interface_address(path.index);
                 req[SOURCE] = path.source.clone();
             }
@@ -323,6 +329,7 @@ fn matches_prefix(answer: &Answer, prefix: &Prefix) -> bool {
 
 fn matches_owned(answer: &Answer, route: &Route) -> bool {
     answer.header.rtm_flags & OWNER_FLAGS == OWNER_FLAGS
+        && (answer.header.rtm_flags & libc::RTF_REJECT != 0) == route.path.reject
         && matches_prefix(answer, &route.prefix)
         && answer.header.rtm_index == route.path.index
         && answer.addresses[GATEWAY].get(1) == route.path.gateway.get(1)
@@ -369,6 +376,7 @@ pub(crate) fn physical_path(ip: IpAddr, default: bool) -> io::Result<PathInfo> {
         source,
         index,
         routed,
+        reject: false,
     })
 }
 
@@ -425,6 +433,26 @@ impl PathInfo {
             source: Vec::new(),
             index,
             routed: false,
+            reject: false,
+        })
+    }
+
+    /// Блокирует IPv6, когда сервер не выдал адрес этого семейства.
+    /// Ядро macOS отклоняет IPv6-маршрут через utun без IPv6-адреса
+    /// (ENETUNREACH), поэтому маршрут ведет на ::1 с флагом RTF_REJECT:
+    /// соединения сразу получают ошибку, а не уходят мимо туннеля.
+    pub(crate) fn ipv6_reject() -> io::Result<Self> {
+        let index = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
+        let index = u16::try_from(index)
+            .ok()
+            .filter(|index| *index != 0)
+            .ok_or_else(|| io::Error::other("Не найден интерфейс lo0"))?;
+        Ok(Self {
+            gateway: socket_address(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            source: Vec::new(),
+            index,
+            routed: true,
+            reject: true,
         })
     }
 }
@@ -597,6 +625,7 @@ fn update(
 
 fn same_path(answer: &Answer, route: &Route) -> bool {
     matches_prefix(answer, &route.prefix)
+        && (answer.header.rtm_flags & libc::RTF_REJECT != 0) == route.path.reject
         && answer.header.rtm_index == route.path.index
         && (answer.header.rtm_flags & libc::RTF_GATEWAY != 0) == route.path.routed
         && (!route.path.routed
@@ -677,6 +706,7 @@ mod tests {
             source: socket_address("192.0.2.55".parse().unwrap()),
             index: 4,
             routed: true,
+            reject: false,
         };
         let mut addresses: Addresses = Default::default();
         addresses[DEST] = socket_address(prefix.address);
@@ -698,6 +728,33 @@ mod tests {
         answer.addresses[SOURCE].clear();
         assert!(matches_owned(&answer, &route));
         assert!(!same_path(&answer, &route));
+    }
+
+    #[test]
+    fn ipv6_reject_route_is_claimed_only_with_its_reject_flag() {
+        let path = PathInfo::ipv6_reject().unwrap();
+        let route = Route {
+            prefix: Prefix::parse("8000::/1").unwrap(),
+            path,
+        };
+        let mut addresses: Addresses = Default::default();
+        addresses[DEST] = socket_address(route.prefix.address);
+        addresses[MASK] = route.prefix.mask();
+        addresses[GATEWAY] = socket_address(IpAddr::V6(Ipv6Addr::LOCALHOST));
+        let mut header: libc::rt_msghdr = unsafe { std::mem::zeroed() };
+        header.rtm_flags = OWNER_FLAGS | libc::RTF_GATEWAY | libc::RTF_REJECT;
+        header.rtm_index = route.path.index;
+        let mut answer = Answer { header, addresses };
+        assert!(matches_owned(&answer, &route) && same_path(&answer, &route));
+
+        // Обычный маршрут через ::1 с теми же адресами чужой.
+        answer.header.rtm_flags &= !libc::RTF_REJECT;
+        assert!(!matches_owned(&answer, &route) && !same_path(&answer, &route));
+
+        // Журнал без поля reject описывает обычный маршрут.
+        let old: PathInfo =
+            serde_json::from_str(r#"{"gateway":[],"source":[],"index":1,"routed":false}"#).unwrap();
+        assert!(!old.reject);
     }
 
     #[test]
