@@ -816,6 +816,43 @@ mod tests {
             assert!(expanded.windows(2).all(|pair| pair[0] != pair[1]));
         }
     }
+
+    // Проверяет поведение стека Windows, а не только расчеты: создает
+    // временный маршрут в системной таблице и требует прав администратора.
+    #[test]
+    #[ignore = "меняет таблицу маршрутов; запускается в CI Windows"]
+    fn leased_bypass_counts_down_in_the_system_table_and_is_refreshed() {
+        let prefix = Prefix::parse("192.0.2.77/32").unwrap();
+        let mut routes = OwnedSplitRoutes::default();
+        let row = bypass_row(prefix, NET_LUID_LH::default(), &[])
+            .unwrap()
+            .expect("нужен физический маршрут по умолчанию");
+        routes.install(vec![row]).unwrap();
+        let lifetime = || {
+            current_owned(&row)
+                .unwrap()
+                .expect("арендованный маршрут исчез")
+                .ValidLifetime
+        };
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let early = lifetime();
+        assert!(
+            (BYPASS_LIFETIME - 10..BYPASS_LIFETIME).contains(&early),
+            "срок не уменьшается: {early}"
+        );
+        // Продление начинается, когда осталась половина срока.
+        std::thread::sleep(std::time::Duration::from_secs(
+            u64::from(BYPASS_LIFETIME / 2) - 1,
+        ));
+        routes.refresh_bypasses().unwrap();
+        let refreshed = lifetime();
+        assert!(
+            refreshed >= BYPASS_LIFETIME - 2,
+            "срок не продлен: {refreshed}"
+        );
+        routes.clear().unwrap();
+        assert!(current_owned(&row).unwrap().is_none());
+    }
 }
 
 #[cfg(test)]
