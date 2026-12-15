@@ -23,7 +23,15 @@ if (keystorePropertiesFile.exists()) {
 
 // The NDK that built the Rust library also strips it and extracts its
 // symbols; without an NDK, Gradle would package the library unstripped.
+// Gradle refuses an ndkPath whose version differs from ndkVersion, so the
+// version is read from the NDK itself.
 def androidNdkHome = System.getenv('ANDROID_NDK_HOME') ?: System.getenv('ANDROID_NDK_ROOT')
+def androidNdkVersion = null
+if (androidNdkHome) {
+    def ndkProperties = new Properties()
+    new File(androidNdkHome, 'source.properties').withInputStream { ndkProperties.load(it) }
+    androidNdkVersion = ndkProperties.getProperty('Pkg.Revision')
+}
 
 def releaseStoreFile = keystoreProperties.getProperty('storeFile') ?: System.getenv('AIVPN_UPLOAD_STORE_FILE')
 def releaseStorePassword = keystoreProperties.getProperty('storePassword') ?: System.getenv('AIVPN_UPLOAD_STORE_PASSWORD')
@@ -41,6 +49,7 @@ android {
     compileSdk = 36
     if (androidNdkHome) {
         ndkPath = androidNdkHome
+        ndkVersion = androidNdkVersion
     }
 
     defaultConfig {
