@@ -312,5 +312,9 @@ else
     fi
 fi
 
+if [[ "${BUILD_TYPE}" == "release" && "${RELEASE_SIGNED}" == "1" ]]; then
+    python3 "${REPO_ROOT}/deploy/ci/check-android-native-symbols.py" --aab "${AAB_DST}" --apk "${APK_DST}"
+fi
+
 echo "==> Final artifact: ${APK_DST}"
 ls -lh "${APK_DST}"
