@@ -21,6 +21,10 @@ if (keystorePropertiesFile.exists()) {
     keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
 }
 
+// The NDK that built the Rust library also strips it and extracts its
+// symbols; without an NDK, Gradle would package the library unstripped.
+def androidNdkHome = System.getenv('ANDROID_NDK_HOME') ?: System.getenv('ANDROID_NDK_ROOT')
+
 def releaseStoreFile = keystoreProperties.getProperty('storeFile') ?: System.getenv('AIVPN_UPLOAD_STORE_FILE')
 def releaseStorePassword = keystoreProperties.getProperty('storePassword') ?: System.getenv('AIVPN_UPLOAD_STORE_PASSWORD')
 def releaseKeyAlias = keystoreProperties.getProperty('keyAlias') ?: System.getenv('AIVPN_UPLOAD_KEY_ALIAS')
@@ -35,6 +39,9 @@ def hasReleaseSigning = [
 android {
     namespace = 'com.aivpn.client'
     compileSdk = 36
+    if (androidNdkHome) {
+        ndkPath = androidNdkHome
+    }
 
     defaultConfig {
         applicationId = "com.aivpn.client"
@@ -62,6 +69,10 @@ android {
         release {
             minifyEnabled = false
             shrinkResources = false
+            // Google Play symbolicates native crashes from this table.
+            ndk {
+                debugSymbolLevel = 'SYMBOL_TABLE'
+            }
             if (hasReleaseSigning) {
                 signingConfig signingConfigs.release
             }

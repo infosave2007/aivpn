@@ -66,7 +66,9 @@ chrono = { version = "0.4", features = ["serde"] }
 
 [profile.release.package.aivpn-android-core]
 opt-level = "s"
-strip = true
+# Keep the symbol table: the Android Gradle build copies it into the app
+# bundle for Google Play crash reports and strips the packaged library.
+strip = "debuginfo"
 
 [patch.crates-io]
 # Исправленная lru для текстового рендера Iced; код cryoglyph не изменен.
