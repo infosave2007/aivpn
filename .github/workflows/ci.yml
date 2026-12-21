@@ -215,6 +215,9 @@ jobs:
     - name: Windows DHCP address helpers
       run: cargo test --locked -p aivpn-client --features app-routing --lib
 
+    - name: Windows leased bypass routes in the system table
+      run: cargo test --locked -p aivpn-client --features app-routing --lib tunnel::windows_routes::tests::leased_bypass_counts_down_in_the_system_table_and_is_refreshed -- --ignored --exact
+
   ios-swift:
     runs-on: macos-15
     steps:

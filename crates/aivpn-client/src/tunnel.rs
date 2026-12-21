@@ -2212,8 +2212,14 @@ impl Tunnel {
         #[cfg(target_os = "macos")]
         {
             if add {
-                let interface = crate::macos_routes::PathInfo::tunnel(&self.config.tun_name)?;
-                self.macos_routes()?.add(vec![(prefix, interface)])?;
+                // Без IPv6-адреса на utun ядро не принимает маршрут через него,
+                // поэтому IPv6 блокируется, как blackhole-маршрутами на Linux.
+                let path = if self.config.ipv6.is_some() {
+                    crate::macos_routes::PathInfo::tunnel(&self.config.tun_name)?
+                } else {
+                    crate::macos_routes::PathInfo::ipv6_reject()?
+                };
+                self.macos_routes()?.add(vec![(prefix, path)])?;
             }
             return Ok(());
         }

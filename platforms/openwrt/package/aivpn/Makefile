@@ -1,15 +1,15 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=aivpn
-PKG_VERSION:=1.3.2
+PKG_VERSION:=1.3.3
 PKG_RELEASE:=1
 
 # Архив тега содержит этот рецепт и не может хранить собственный хеш.
 # Источник закреплен на коммите выпуска, сделанном до изменения рецепта.
 PKG_SOURCE_URL:=https://codeload.github.com/infosave2007/aivpn/tar.gz
-PKG_SOURCE_URL_FILE:=b0b31c6735cdce38be4e7d4a4cbc4cd7fa06fdba
+PKG_SOURCE_URL_FILE:=bcab033d6d2317bf63907797185b7547080d4eb3
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_SOURCE_URL_FILE).tar.gz
-PKG_HASH:=e6f37ee7e2b9743e8199c7dea814e7e5943848d97b6f048037ccc0b3effb53ec
+PKG_HASH:=11221950c85666f4b803788897ac1c6d73aba23c68093c4e8bd749ca6de7c900
 # Архив коммита распаковывается в каталог aivpn-<коммит>.
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_SOURCE_URL_FILE)
 
