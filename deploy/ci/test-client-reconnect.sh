@@ -7,5 +7,5 @@ bwrap --die-with-parent --unshare-user --uid 0 --gid 0 --cap-add ALL \
     --clearenv --setenv PATH /usr/sbin:/usr/bin:/sbin:/bin --unshare-net --unshare-pid --ro-bind / / --proc /proc --dev /dev \
     --dev-bind /dev/net/tun /dev/net/tun --tmpfs /run --tmpfs /tmp --tmpfs /etc \
     --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
-    --dir /etc/aivpn --tmpfs /root --setenv HOME /root --chdir /etc/aivpn \
-    python3 "$root/deploy/ci/client-reconnect-lab.py" "$bin" "$root/assets/masks" "${@:2}"
+    --ro-bind "$bin" /run/aivpn-bin --dir /etc/aivpn --tmpfs /root --setenv HOME /root --chdir /etc/aivpn \
+    python3 "$root/deploy/ci/client-reconnect-lab.py" /run/aivpn-bin "$root/assets/masks" "${@:2}"

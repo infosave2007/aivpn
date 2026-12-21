@@ -284,10 +284,14 @@ async fn main() {
                 std::process::exit(1);
             }
         }
-        aivpn_server::pending_config::recover_mask_trials(&mask_dir).unwrap_or_else(|error| {
-            eprintln!("Не удалось вернуть настройки клиентов: {error}");
-            std::process::exit(1);
-        });
+        // CLI с отдельной базой может не иметь доступа к системным маскам.
+        // Восстанавливаем только каталог, для которого взяли блокировку.
+        if let Some(dir) = readable_masks {
+            aivpn_server::pending_config::recover_mask_trials(dir).unwrap_or_else(|error| {
+                eprintln!("Не удалось вернуть настройки клиентов: {error}");
+                std::process::exit(1);
+            });
+        }
         break (
             refreshed.0,
             refreshed.1,
