@@ -185,6 +185,11 @@ impl super::Gateway {
             .as_ref()
             .is_some_and(|r| r.is_recording(&sess.session_id));
         input.userspace_rx |= self.config.enable_neural || recording;
+        // При конкуренции все классы проходят через одни и те же очереди.
+        if sess.client_id.is_some() && self.qos_enforcer.priorities_enabled() {
+            input.userspace_rx = true;
+            input.userspace_tx = true;
+        }
         let diagnostic = sess
             .diagnostic_state
             .as_ref()

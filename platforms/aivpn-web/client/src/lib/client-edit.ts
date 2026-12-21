@@ -13,6 +13,7 @@ export function editLimits(
   latest: ClientQos | null | undefined,
   up: number | undefined,
   down: number | undefined,
+  priority = original?.priority ?? 0,
 ): ClientQos | null | undefined {
   const result = { ...latest };
   let changed = false;
@@ -23,6 +24,11 @@ export function editLimits(
     changed = true;
     if (value) result[field] = Math.round(value * BYTES_PER_KBIT);
     else delete result[field];
+  }
+  if (priority !== (original?.priority ?? 0)) {
+    changed = true;
+    if (priority === 0) delete result.priority;
+    else result.priority = priority;
   }
   if (!changed) return undefined;
   return Object.keys(result).length ? result : null;

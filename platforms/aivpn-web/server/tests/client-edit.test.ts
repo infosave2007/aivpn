@@ -16,3 +16,12 @@ test('редактирование одного направления сохр�
   expect(editLimits(before, now, 0, undefined)).toEqual({ priority: 2, dscp_class: 14 })
   expect(editLimits(before, before, undefined, 0)).toBeNull()
 })
+
+test('приоритет и лимиты меняются независимо', () => {
+  const limits = { bandwidth_limit_up: 1000, dscp_class: 14 }
+  expect(editLimits(null, limits, undefined, undefined, 1)).toEqual({ ...limits, priority: 1 })
+  expect(editLimits({ priority: 1 }, limits, undefined, undefined, 0)).toEqual(limits)
+  expect(editLimits({ priority: 1 }, { priority: 1 }, undefined, undefined, 0)).toBeNull()
+  expect(editLimits({ priority: 2 }, { priority: 1 }, 1000, undefined, 2))
+    .toEqual({ priority: 1, bandwidth_limit_up: 125000 })
+})

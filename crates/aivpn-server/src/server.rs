@@ -158,8 +158,8 @@ pub struct ServerArgs {
     #[arg(long, value_name = "CLASS")]
     pub dscp: Option<String>,
 
-    /// Priority hint for --set-client-qos: 0 = default, 1 = high, 2 = low.
-    #[arg(long, value_name = "0-N")]
+    /// Приоритет TUN для --set-client-qos. Обычный (0), высокий (1), низкий (2).
+    #[arg(long, value_name = "0-2", value_parser = clap::value_parser!(u8).range(0..=2))]
     pub priority: Option<u8>,
 
     // ── Per-client management (enable/disable/rename/expiry) ───────────────────

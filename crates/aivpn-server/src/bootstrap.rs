@@ -350,11 +350,7 @@ pub async fn run_server(
     // Build per-client QoS enforcer, pre-loaded from the client DB
     let qos_enforcer = {
         let enforcer = Arc::new(QosEnforcer::new());
-        for client in client_db.list_clients() {
-            if let Some(qos) = client.qos {
-                enforcer.set_client(&client.id, &qos);
-            }
-        }
+        enforcer.sync_from_db(&client_db);
         enforcer
     };
 

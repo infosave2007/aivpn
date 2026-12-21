@@ -39,6 +39,7 @@
   let initial = $state.raw<Client | null>(null);
   let upload = $state<number | undefined>();
   let download = $state<number | undefined>();
+  let priority = $state(0);
   let exitNodeInput = $state('');
   let toast = $state('');
   let toastError = $state(false);
@@ -46,6 +47,7 @@
   function seed(data: Client) {
     initial = data;
     form = { ...data };
+    priority = data.qos?.priority ?? 0;
     upload = limitKbps(data.qos?.bandwidth_limit_up);
     download = limitKbps(data.qos?.bandwidth_limit_down);
     exitNodeInput = data.exit_node ?? '';
@@ -71,7 +73,7 @@
       if (nextExitNode !== (orig.exit_node ?? null)) patch.exit_node = nextExitNode;
     }
 
-    const qos = editLimits(orig.qos, latest.qos, upload, download);
+    const qos = editLimits(orig.qos, latest.qos, upload, download, priority);
     if (qos !== undefined) patch.qos = qos;
     return patch;
   }
@@ -280,6 +282,16 @@
             </p>
           </div>
         {/if}
+
+        <div>
+          <label for="qos-priority" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Traffic priority</label>
+          <select id="qos-priority" bind:value={priority} class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm">
+            <option value={1}>High (4 shares)</option>
+            <option value={0}>Normal (2 shares)</option>
+            <option value={2}>Low (1 share)</option>
+          </select>
+          <p class="mt-1 text-xs text-gray-500">Applies when clients compete for the same server tunnel queue. Bandwidth limits still apply.</p>
+        </div>
 
         <div class="grid grid-cols-2 gap-4">
           <div>

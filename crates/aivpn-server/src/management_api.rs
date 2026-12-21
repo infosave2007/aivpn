@@ -1801,6 +1801,26 @@ mod control_regression_tests {
     }
 
     #[tokio::test]
+    async fn invalid_priority_cannot_modify_a_client() {
+        let root = tempfile::tempdir().unwrap();
+        let state = state(root.path());
+        let client = state.db.add_client("keep").unwrap();
+        let app = router(state.clone());
+        let body = br#"{"name":"new","qos":{"priority":3}}"#;
+        assert_eq!(
+            request(app.clone(), "POST", "/api/v1/clients", body.to_vec()).await,
+            StatusCode::BAD_REQUEST
+        );
+        let path = format!("/api/v1/clients/{}", client.id);
+        assert_eq!(
+            request(app, "PATCH", &path, body.to_vec()).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(state.db.find_by_name("new").is_none());
+        assert_eq!(state.db.find_by_id(&client.id).unwrap().name, "keep");
+    }
+
+    #[tokio::test]
     async fn invalid_dscp_rejects_the_whole_client_write() {
         let root = tempfile::tempdir().unwrap();
         let state = state(root.path());

@@ -444,8 +444,10 @@ impl super::Gateway {
 
                 // Spawn dedicated TUN writer task — owns the DeviceWriter, no Mutex needed
                 if let Some(tun_writer) = nat.take_writer().await {
+                    let network = self.config.network_config.clone();
+                    let upload_qos = self.qos_enforcer.clone();
                     background.spawn(async move {
-                        Self::tun_write_loop(tun_writer, tun_rx).await;
+                        Self::tun_write_loop(tun_writer, tun_rx, network, upload_qos).await;
                     });
                     info!("TUN write loop spawned (channel-based, no Mutex)");
                 } else {
@@ -516,6 +518,7 @@ impl super::Gateway {
             let mgmt_request_throttle_cleanup = self.mgmt_request_throttle.clone();
             let mask_catalog_cleanup = self.mask_catalog.clone();
             let pending_config_cleanup = self.pending_config.clone();
+            let qos_cleanup = self.qos_enforcer.clone();
             // P1.5 rollback fix: handles for re-applying LIVE state after an
             // auto-rollback restored `server.json` on disk. Without this the
             // sweep only reverted the FILE — the tunnel path's live-swap
@@ -662,6 +665,10 @@ impl super::Gateway {
                             );
                             let recording = recorder.as_ref().is_some_and(|r| r.is_recording(&sid));
                             input.userspace_rx |= neural_enabled_cleanup || recording;
+                            if sess.client_id.is_some() && qos_cleanup.priorities_enabled() {
+                                input.userspace_rx = true;
+                                input.userspace_tx = true;
+                            }
                             input.userspace_tx |= recording || shaping_cleanup != ShapingLevel::Off;
                             let diagnostic = sess.diagnostic_state.as_ref().is_some_and(|state| {
                                 state.active(&state.request.id, Instant::now())

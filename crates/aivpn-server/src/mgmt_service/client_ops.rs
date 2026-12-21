@@ -48,6 +48,11 @@ fn client_name_valid(name: &str) -> Result<(), MgmtError> {
 }
 
 fn validate_qos(qos: Option<&crate::qos::ClientQos>) -> Result<(), MgmtError> {
+    if qos.and_then(|q| q.priority).is_some_and(|p| p > 2) {
+        return Err(MgmtError::BadRequest(
+            "priority must be in range 0-2".into(),
+        ));
+    }
     if qos
         .and_then(|q| q.dscp_class)
         .is_some_and(|value| value > 63)

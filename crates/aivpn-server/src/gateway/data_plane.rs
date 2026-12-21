@@ -101,12 +101,14 @@ impl super::Gateway {
             });
         }
 
+        let mut scheduler = crate::qos::Scheduler::default();
         loop {
-            match tun_reader.read(&mut buf).await {
-                Ok(0) => continue,
-                Ok(n) => {
-                    let packet = &buf[..n];
-
+            match scheduler
+                .download(&mut tun_reader, &mut buf, &network, &qos_enforcer)
+                .await
+            {
+                Ok(mut data) => {
+                    let packet = data.as_slice();
                     let Some(header) = aivpn_common::ip_packet::IpPacket::parse(packet) else {
                         continue;
                     };
@@ -170,7 +172,8 @@ impl super::Gateway {
                     }
 
                     let worker_idx = header.destination_shard(worker_count);
-                    if worker_txs[worker_idx].send(packet.to_vec()).await.is_err() {
+                    data.truncate(header.length);
+                    if worker_txs[worker_idx].send(data).await.is_err() {
                         warn!(
                             "Downlink worker {} channel closed — dropping packet for {}",
                             worker_idx, dst_ip
@@ -779,8 +782,11 @@ impl super::Gateway {
     pub(crate) async fn tun_write_loop(
         mut writer: tun::DeviceWriter,
         mut rx: mpsc::Receiver<Vec<u8>>,
+        network: aivpn_common::network_config::VpnNetworkConfig,
+        qos: Arc<crate::qos::QosEnforcer>,
     ) {
-        while let Some(packet) = rx.recv().await {
+        let mut scheduler = crate::qos::Scheduler::default();
+        while let Some(packet) = scheduler.upload(&mut rx, &network, &qos).await {
             if let Err(e) = writer.write_all(&packet).await {
                 error!("TUN write error: {}", e);
             }
