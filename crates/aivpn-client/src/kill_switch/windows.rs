@@ -457,7 +457,7 @@ pub(super) fn clear() -> io::Result<()> {
 /// Старые выпуски меняли currentprofile через netsh. Восстанавливаем только
 /// сохраненную ими политику; при повреждении файла ничего не угадываем.
 fn restore_previous_backend() -> io::Result<()> {
-    use std::process::Command;
+    use crate::windows_command::without_console;
     let path = std::path::PathBuf::from(
         std::env::var_os("SYSTEMROOT").ok_or_else(|| io::Error::other("SYSTEMROOT is missing"))?,
     )
@@ -488,7 +488,7 @@ fn restore_previous_backend() -> io::Result<()> {
         })
         .next()
         .ok_or_else(|| io::Error::other("Invalid saved firewall policy"))?;
-    let status = Command::new("netsh")
+    let status = without_console("netsh")
         .args([
             "advfirewall",
             "set",
@@ -500,7 +500,7 @@ fn restore_previous_backend() -> io::Result<()> {
     if !status.success() {
         return Err(io::Error::other("Cannot restore previous firewall policy"));
     }
-    let status = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command",
+    let status = without_console("powershell").args(["-NoProfile", "-NonInteractive", "-Command",
         "$ErrorActionPreference='Stop'; Get-NetFirewallRule -Name AIVPN_KS_ALLOW_VPN,AIVPN_KS_ALLOW_SERVER,AIVPN_KS_ALLOW_LOCAL -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction Stop"
     ]).status()?;
     if !status.success() {

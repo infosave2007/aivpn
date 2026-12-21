@@ -1258,7 +1258,9 @@ impl Tunnel {
 
     #[cfg(target_os = "windows")]
     fn run_windows_netsh(args: &[&str]) -> Result<()> {
-        let output = std::process::Command::new("netsh").args(args).output()?;
+        let output = crate::windows_command::without_console("netsh")
+            .args(args)
+            .output()?;
         if !output.status.success() {
             return Err(Error::Io(io::Error::other(format!(
                 "Не удалось настроить Wintun: {}",
@@ -2301,10 +2303,11 @@ impl Tunnel {
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn checked_ipv6_command(program: &str, args: &[&str]) -> Result<()> {
-        let output = std::process::Command::new(program)
-            .args(args)
-            .output()
-            .map_err(Error::Io)?;
+        #[cfg(target_os = "macos")]
+        let mut command = std::process::Command::new(program);
+        #[cfg(windows)]
+        let mut command = crate::windows_command::without_console(program);
+        let output = command.args(args).output().map_err(Error::Io)?;
         if output.status.success() {
             Ok(())
         } else {

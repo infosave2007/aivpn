@@ -156,4 +156,6 @@ pub mod classic_windows;
 pub mod installer;
 
 #[cfg(windows)]
+mod windows_command;
+#[cfg(windows)]
 mod windows_log;
