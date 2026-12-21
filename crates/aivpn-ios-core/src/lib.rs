@@ -461,6 +461,15 @@ pub extern "C" fn aivpn_handshake_was_rejected() -> libc::c_int {
     crate::ios_tunnel::HANDSHAKE_REJECTED.load(Ordering::Relaxed) as libc::c_int
 }
 
+#[no_mangle]
+pub extern "C" fn aivpn_access_retry_seconds() -> libc::c_int {
+    if crate::ios_tunnel::ACCESS_PAUSED.load(Ordering::Relaxed) {
+        aivpn_common::protocol::ACCESS_RETRY_SECONDS as libc::c_int
+    } else {
+        0
+    }
+}
+
 /// Reason code for the most recent `HandshakeReject` (only meaningful when
 /// `aivpn_handshake_was_rejected` returns non-zero). `0` = unspecified,
 /// `1` = one-time key already used, `2` = client expired, `3` = client

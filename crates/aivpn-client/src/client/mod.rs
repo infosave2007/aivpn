@@ -445,6 +445,7 @@ pub struct AivpnClient {
     /// backing off and reconnecting, since retrying against a definitive
     /// refusal would only hammer the server forever.
     terminal_rejected: bool,
+    access_paused: bool,
     /// Reason code from the `HandshakeReject` that set `terminal_rejected`
     /// (see `handshake_reject_message` for the mapping). Meaningless while
     /// `terminal_rejected` is false.
@@ -724,6 +725,7 @@ impl AivpnClient {
             direct_task: None,
             polymorphic_confirmed: Arc::new(AtomicBool::new(false)),
             terminal_rejected: false,
+            access_paused: false,
             reject_reason: 0,
             mgmt: MgmtClient::new(),
         })
@@ -1093,6 +1095,7 @@ impl AivpnClient {
         self.ratcheted_rekey_eph_pub = None;
         self.rekey_response_eph = None;
         self.terminal_rejected = false;
+        self.access_paused = false;
         self.reject_reason = 0;
         self.recv_mdh_len = packet_mdh_len_for_mask(&self.config.initial_mask);
         self.recv_mdh_candidates = vec![self.recv_mdh_len];
@@ -1296,6 +1299,10 @@ impl AivpnClient {
     /// human-readable reason (via `reject_reason()`).
     pub fn terminal_rejected(&self) -> bool {
         self.terminal_rejected
+    }
+
+    pub fn access_paused(&self) -> bool {
+        self.access_paused
     }
 
     /// Reason code the server sent with the terminal `HandshakeReject` (only
@@ -1959,6 +1966,26 @@ mod tests {
                 Some(expected)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn access_policy_distinguishes_revocation_disabled_and_legacy_shutdown() {
+        for (msg, terminal, paused) in [
+            (ControlPayload::HandshakeReject { reason: 5 }, true, false),
+            (ControlPayload::HandshakeReject { reason: 2 }, true, false),
+            (ControlPayload::HandshakeReject { reason: 3 }, false, true),
+            (ControlPayload::Shutdown { reason: 4 }, false, true),
+            (ControlPayload::Shutdown { reason: 5 }, false, false),
+            (ControlPayload::Shutdown { reason: 0 }, false, false),
+        ] {
+            let mut client = AivpnClient::new(make_test_config()).unwrap();
+            client.state = ClientState::Connected;
+            assert!(client.handle_server_control(msg).await.is_err());
+            assert_eq!(client.terminal_rejected(), terminal);
+            assert_eq!(client.access_paused(), paused);
+            assert_eq!(client.state, ClientState::Disconnected);
+        }
+        assert_eq!(handshake_reject_token(5), "revoked");
     }
 
     #[tokio::test]

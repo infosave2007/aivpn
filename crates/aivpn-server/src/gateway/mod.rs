@@ -693,10 +693,7 @@ impl Gateway {
         self.trigger_priority_pool_beacon();
     }
 
-    /// Reason code 4 = revoked, alongside the pre-existing
-    /// 1=one-time-used/2=expired/3=disabled `Shutdown` reasons already sent
-    /// elsewhere in this file.
-    ///
+    /// Отзыв окончательный. Не используем общий код 4 старых серверов.
     /// A client should hold at most one live session per node in normal
     /// operation (`SessionManager::cleanup_old_sessions_for_client_id`
     /// already evicts stale duplicates on every fresh handshake), but this
@@ -717,7 +714,9 @@ impl Gateway {
             let _ = ka.client_revoke(&kernel_client_key(client_id));
         }
         for (session_id, session) in targets {
-            let shutdown = ControlPayload::Shutdown { reason: 4 };
+            let shutdown = ControlPayload::HandshakeReject {
+                reason: aivpn_common::protocol::REVOKED_REJECT_REASON,
+            };
             // `send_control_message` (not `_via` with the CATALOG mdh):
             // a session running a generated/custom mask has a different
             // MDH length, and a catalog-mdh packet lands at the wrong

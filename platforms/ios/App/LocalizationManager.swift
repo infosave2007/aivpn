@@ -59,6 +59,8 @@ class LocalizationManager: ObservableObject {
                                       "ru": "Срок действия этого клиента истёк. Запросите новый ключ подключения у оператора сервера."],
         "handshake_reject_reason_3": ["en": "This client has been disabled by the server operator.",
                                       "ru": "Этот клиент отключён оператором сервера."],
+        "handshake_reject_reason_5": ["en": "Access revoked. Request a new connection key from the administrator.",
+                                      "ru": "Доступ отозван. Запросите новый ключ подключения у администратора."],
         "handshake_reject_reason_0": ["en": "The server refused this connection.",
                                       "ru": "Сервер отклонил это подключение."],
         "recording_self_test_failed": ["en": "Mask did not pass verification",

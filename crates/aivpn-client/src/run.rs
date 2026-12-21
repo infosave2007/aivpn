@@ -1971,6 +1971,7 @@ async fn run_inner(
                 // Остановка, смена сети и сбой локального TUN ничего не говорят о маске и сервере.
                 let failed_attempt = run_result.is_err()
                     && !client.terminal_rejected()
+                    && !client.access_paused()
                     && !client.local_setup_failed
                     && path_failure
                         != Some(aivpn_common::transport::AttemptFailure::NetworkChanged);
@@ -2063,13 +2064,18 @@ async fn run_inner(
                         // after hours of healthy uptime would inherit the grown backoff
                         // from earlier failures (up to max_backoff) and stall the first
                         // reconnect attempt for up to a full minute.
-                        if let (Some(policy), Some(failure)) =
-                            (transport_policy.as_mut(), path_failure)
-                        {
+                        if let (Some(policy), Some(failure)) = (
+                            transport_policy.as_mut(),
+                            path_failure.filter(|_| !client.access_paused()),
+                        ) {
                             policy.on_failure(failure);
                         }
                         let uptime = connect_started.elapsed();
-                        if client.ever_connected() && should_reset_backoff(uptime) {
+                        if client.access_paused() {
+                            backoff = backoff.max(std::time::Duration::from_secs(
+                                aivpn_common::protocol::ACCESS_RETRY_SECONDS,
+                            ));
+                        } else if client.ever_connected() && should_reset_backoff(uptime) {
                             backoff = INITIAL_BACKOFF;
                         }
                         warn!(

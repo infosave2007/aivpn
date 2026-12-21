@@ -651,8 +651,20 @@ pub extern "system" fn Java_com_aivpn_client_AivpnJni_certRejected(
     CERT_REJECTED.swap(false, Ordering::Relaxed) as jni::sys::jboolean
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_aivpn_client_AivpnJni_accessRetrySeconds(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    if android_tunnel::ACCESS_PAUSED.load(Ordering::Relaxed) {
+        aivpn_common::protocol::ACCESS_RETRY_SECONDS as jint
+    } else {
+        0
+    }
+}
+
 /// Терминальная причина: 0 - общий отказ, 1 - использованный разовый ключ,
-/// 2 - истекший клиент, 3 - отключенный клиент, 4 - отклоненный сертификат.
+/// 2 - истекший клиент, 4 - отклоненный сертификат, 5 - отзыв доступа.
 /// Чтение сбрасывает флаг; -1 означает отсутствие нового отказа.
 #[no_mangle]
 pub extern "system" fn Java_com_aivpn_client_AivpnJni_handshakeRejectReason(

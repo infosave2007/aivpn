@@ -1129,6 +1129,7 @@ impl VpnManager {
                 self.terminal_status_error = true;
                 self.last_error = Some(
                     match parts.next() {
+                        Some("revoked") => "Server: access revoked",
                         Some("one_time_used") => "Server: one-time key already used",
                         Some("expired") => "Server: client expired",
                         Some("disabled") => "Server: client disabled",

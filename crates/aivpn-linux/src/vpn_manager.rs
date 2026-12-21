@@ -384,6 +384,7 @@ pub fn parse_status_line(l: &str) -> Option<VpnStatus> {
                 "one_time_used" => "server: one-time key already used",
                 "expired" => "server: client expired",
                 "disabled" => "server: client disabled",
+                "revoked" => "server: access revoked",
                 "certificate" => "server: mTLS certificate rejected",
                 _ => "server: connection refused",
             };

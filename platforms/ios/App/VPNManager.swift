@@ -528,7 +528,7 @@ class VPNManager: ObservableObject {
         let alreadyShown = handshakeRejected && handshakeRejectReason == reason
         handshakeRejected = true
         handshakeRejectReason = reason
-        let key = reason == 4 ? "cert_rejected_body" : ((1...3).contains(reason) ? "handshake_reject_reason_\(reason)" : "handshake_reject_reason_0")
+        let key = reason == 4 ? "cert_rejected_body" : ((reason == 5 || (1...3).contains(reason)) ? "handshake_reject_reason_\(reason)" : "handshake_reject_reason_0")
         lastError = LocalizationManager.shared.t(key)
         if !alreadyShown {
             postNotification(title: LocalizationManager.shared.t("handshake_rejected_title"), body: lastError ?? "")

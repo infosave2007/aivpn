@@ -498,6 +498,8 @@ pub static CERT_REJECTED: AtomicBool = AtomicBool::new(false);
 /// mirrors the `FatalConfigException` terminal-stop path already used there
 /// for permanently-invalid config.
 pub static HANDSHAKE_REJECTED: AtomicBool = AtomicBool::new(false);
+/// Временная блокировка не расходует попытки смены профиля.
+pub static ACCESS_PAUSED: AtomicBool = AtomicBool::new(false);
 /// Reason code accompanying `HANDSHAKE_REJECTED` (only meaningful once that
 /// flag is observed true). 1=one-time key already used, 2=client expired,
 /// 3=client disabled, 0=unspecified — see `ControlPayload::HandshakeReject`.

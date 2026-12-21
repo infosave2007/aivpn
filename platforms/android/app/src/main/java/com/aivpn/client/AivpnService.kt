@@ -662,7 +662,8 @@ class AivpnService : VpnService() {
                             lastStatusText = handshakeRejectMessage(rejectReason)
                             break
                         }
-                        if (!networkTrigger && e is TransportPathException) {
+                        val pauseMs = AivpnJni.accessRetrySeconds() * 1000L
+                        if (pauseMs == 0L && !networkTrigger && e is TransportPathException) {
                             transportSession?.pathFailed(sessionEstablished)
                         }
                         // При повторном подключении перевыставляем VPN-адрес.
@@ -681,12 +682,13 @@ class AivpnService : VpnService() {
                         val tunnelLifeMs = System.currentTimeMillis() - tunnelStartMs
                         val healthySession = sessionEstablished && tunnelLifeMs >= HEALTHY_SESSION_MS
                         val delayMs = when {
+                            pauseMs > 0L -> pauseMs
                             networkTrigger -> 0L
                             healthySession -> 0L
                             else           -> retryDelayMs
                         }
 
-                        lastStatusText = getString(R.string.status_reconnecting)
+                        lastStatusText = getString(if (pauseMs > 0L) R.string.status_access_paused else R.string.status_reconnecting)
                         uiState = UiState.CONNECTING
                         postStatusCallback(false, lastStatusText)
                         fireTileCallback()
@@ -780,6 +782,7 @@ class AivpnService : VpnService() {
         2 -> getString(R.string.status_handshake_reject_expired)
         3 -> getString(R.string.status_handshake_reject_disabled)
         4 -> getString(R.string.status_cert_rejected)
+        5 -> getString(R.string.status_access_revoked)
         else -> getString(R.string.status_handshake_reject_unspecified)
     }
 

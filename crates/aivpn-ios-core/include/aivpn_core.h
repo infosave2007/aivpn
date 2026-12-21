@@ -248,6 +248,7 @@ int aivpn_handshake_was_rejected(void);
 /// aivpn_handshake_was_rejected() returns non-zero). 0 = unspecified,
 /// 1 = one-time key already used, 2 = client expired, 3 = client disabled.
 int aivpn_get_handshake_reject_reason(void);
+int aivpn_access_retry_seconds(void);
 
 /// §2 crowdsourced blocking feedback — whether a MaskFeedback control message
 /// was actually sent during the most recently completed aivpn_run_tunnel call

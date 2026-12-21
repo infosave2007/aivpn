@@ -955,6 +955,7 @@ impl super::AivpnClient {
             }
             ControlPayload::Shutdown { reason } => {
                 info!("Server requested shutdown (reason: {})", reason);
+                self.access_paused = reason == aivpn_common::protocol::LEGACY_ACCESS_SHUTDOWN;
                 self.disconnect().await;
                 return Err(Error::Session(format!("server shutdown: {}", reason)));
             }
@@ -1112,6 +1113,11 @@ impl super::AivpnClient {
                     ControlPayload::HandshakeReject { reason } => reason,
                     _ => aivpn_common::protocol::CERTIFICATE_REJECT_REASON,
                 };
+                if reason == aivpn_common::protocol::DISABLED_REJECT_REASON {
+                    self.access_paused = true;
+                    self.disconnect().await;
+                    return Err(Error::Session("client temporarily disabled".into()));
+                }
                 // Authenticated (PSK-proven) terminal refusal — see the
                 // doc comment on `ControlPayload::HandshakeReject` in
                 // aivpn-common. Log the reason, surface it on stdout as a

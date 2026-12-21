@@ -11,6 +11,8 @@
     <string name="status_cert_rejected">Server rejected the certificate — re-provisioning required</string>
     <string name="status_handshake_reject_one_time_used">This connection key is bound to another device</string>
     <string name="status_handshake_reject_expired">This client key has expired</string>
+    <string name="status_access_revoked">Access revoked. Ask the administrator for a new connection key.</string>
+    <string name="status_access_paused">Access suspended. Retrying shortly.</string>
     <string name="status_split_apps_unavailable">None of the selected VPN apps are available. Update the split tunnel list before connecting.</string>
     <string name="status_handshake_reject_disabled">This client has been disabled by the server</string>
     <string name="status_handshake_reject_unspecified">Server refused the connection</string>

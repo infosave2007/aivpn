@@ -607,11 +607,13 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                    Date().timeIntervalSince(attemptStart) > 60 {
                     attempt = 0
                 }
+                let accessDelay = TimeInterval(aivpn_access_retry_seconds())
+                if accessDelay > 0 { attempt = 0 }
                 guard attempt < backoffSeconds.count else {
                     os_log(.error, "aivpn: tunnel session failed after %d attempts — giving up", Int32(attempt + 1))
                     break
                 }
-                let backoff = backoffSeconds[attempt]
+                let backoff = max(accessDelay, backoffSeconds[attempt])
                 attempt += 1
                 os_log(.info, "aivpn: tunnel session ended — reconnect attempt %d in %.0f s", Int32(attempt), backoff)
                 // Sleep in short slices so a user stop aborts the wait fast.

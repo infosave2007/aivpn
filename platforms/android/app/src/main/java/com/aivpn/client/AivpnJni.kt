@@ -211,6 +211,7 @@ object AivpnJni {
      * credential.
      */
     external fun handshakeRejectReason(): Int
+    external fun accessRetrySeconds(): Int
 
     // ──────────── §2 crowdsourced blocking feedback getters ────────────
     //

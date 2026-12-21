@@ -158,6 +158,7 @@ impl Drop for HandshakeAttempt<'_> {
         if !self.completed
             && !self.session.stop_requested.load(Ordering::SeqCst)
             && !HANDSHAKE_REJECTED.load(Ordering::Relaxed)
+            && !ACCESS_PAUSED.load(Ordering::Relaxed)
         {
             let _ = HANDSHAKE_FAIL_STREAK.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 Some(n.saturating_add(1))
@@ -324,6 +325,7 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
     MASK_FEEDBACK_SENT.store(false, Ordering::Relaxed);
     CERT_REJECTED.store(false, Ordering::Relaxed);
     HANDSHAKE_REJECTED.store(false, Ordering::Relaxed);
+    ACCESS_PAUSED.store(false, Ordering::Relaxed);
     HANDSHAKE_REJECT_REASON.store(0, Ordering::Relaxed);
     *ATTEMPTED_MASK_FAMILY
         .lock()
@@ -624,6 +626,10 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                                 if let Ok(ControlPayload::HandshakeReject { reason }) =
                                     ControlPayload::decode(&peeked.payload)
                                 {
+                                    if reason == crate::protocol::DISABLED_REJECT_REASON {
+                                        ACCESS_PAUSED.store(true, Ordering::Relaxed);
+                                        return Err(Error::Session("client temporarily disabled".into()));
+                                    }
                                     log::warn!(
                                         "aivpn: HandshakeReject from server during handshake: reason={} — session terminal, not retrying this credential",
                                         reason
@@ -1978,6 +1984,9 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                                     // Shutdown handler: log it and end the session with an error so
                                     // the platform reconnect loop kicks in, the same
                                     // way any other unrecoverable server event does.
+                                    if reason == crate::protocol::LEGACY_ACCESS_SHUTDOWN {
+                                        ACCESS_PAUSED.store(true, Ordering::Relaxed);
+                                    }
                                     log::info!("aivpn: server requested shutdown (reason: {})", reason);
                                     stop_data_plane(&tun, &mut tun_reader_task, &mut upload_sender_task).await;
                                     return Err(Error::Session(format!("server shutdown: {reason}")));
@@ -1990,6 +1999,11 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                                             crate::protocol::CERTIFICATE_REJECT_REASON
                                         }
                                     };
+                                    if reason == crate::protocol::DISABLED_REJECT_REASON {
+                                        ACCESS_PAUSED.store(true, Ordering::Relaxed);
+                                        stop_data_plane(&tun, &mut tun_reader_task, &mut upload_sender_task).await;
+                                        return Err(Error::Session("client temporarily disabled".into()));
+                                    }
                                     // 3f — authenticated, TERMINAL refusal. The server only ever
                                     // sends this to a peer that already proved PSK knowledge
                                     // during the handshake (see the doc comment on

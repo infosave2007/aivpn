@@ -593,8 +593,7 @@ impl super::Gateway {
                     // keepalives, so it never idles out). Drop any session whose
                     // client is now missing, disabled, or expired.
                     let mut revoked: Vec<[u8; 16]> = Vec::new();
-                    let mut revoked_sessions: Vec<([u8; 16], Arc<parking_lot::Mutex<Session>>)> =
-                        Vec::new();
+                    let mut revoked_sessions = Vec::new();
                     if let Some(ref db) = client_db_cleanup {
                         // Резервный проход также обрабатывает отключение,
                         // истечение срока и изменения базы вне процесса.
@@ -604,23 +603,22 @@ impl super::Gateway {
                                 (s.session_id, s.client_id.clone())
                             };
                             if let Some(cid) = cid {
-                                let live = db
-                                    .find_by_id(&cid)
-                                    .map(|c| {
-                                        c.enabled
-                                            && c.expires_at.is_none_or(|t| t > chrono::Utc::now())
-                                    })
-                                    .unwrap_or(false);
-                                if !live {
+                                let refusal = match db.find_by_id(&cid) {
+                                    None => Some(aivpn_common::protocol::REVOKED_REJECT_REASON),
+                                    Some(c) if !c.enabled => Some(aivpn_common::protocol::DISABLED_REJECT_REASON),
+                                    Some(c) if c.expires_at.is_some_and(|t| t <= chrono::Utc::now()) => Some(2),
+                                    _ => None,
+                                };
+                                if let Some(reason) = refusal {
                                     revoked.push(sid);
-                                    revoked_sessions.push((sid, entry.value().clone()));
+                                    revoked_sessions.push((sid, entry.value().clone(), reason));
                                 }
                             }
                         }
                     }
                     if let Some(ref ka) = ka_cleanup {
                         let revoked_ids: std::collections::HashSet<[u8; 16]> =
-                            revoked_sessions.iter().map(|(sid, _)| *sid).collect();
+                            revoked_sessions.iter().map(|(sid, _, _)| *sid).collect();
                         let (catalog_mdh_len, _, _, _) = mask_catalog_cleanup.packet_layout();
                         let catalog_tag_offset = mask_catalog_cleanup
                             .primary_mask()
@@ -700,19 +698,19 @@ impl super::Gateway {
                             }
                         }
                     }
-                    for (sid, session) in &revoked_sessions {
+                    for (sid, session, reason) in &revoked_sessions {
                         warn!(
                                 "Dropping active session {:02x}{:02x}{:02x}{:02x} — client revoked/disabled/expired",
                                 sid[0], sid[1], sid[2], sid[3]
                             );
-                        let shutdown = ControlPayload::Shutdown { reason: 4 };
+                        let shutdown = ControlPayload::HandshakeReject { reason: *reason };
                         // Per-SESSION mask MDH (same pattern as the inline
                         // rekey task below and `force_disconnect_client`'s
                         // doc comment): a session on a generated/custom mask
                         // has a different MDH length, and a catalog-mdh
                         // packet lands at the wrong ciphertext offset
                         // client-side - the client would never decode
-                        // reason=4 (it still gets disconnected server-side,
+                        // the reason (it still gets disconnected server-side,
                         // but silently).
                         let session_mdh = session
                             .lock()
