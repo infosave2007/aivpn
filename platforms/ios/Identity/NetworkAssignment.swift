@@ -40,18 +40,31 @@ struct NetworkAssignment: Codable, Equatable {
     }
 
     var isValid: Bool {
-        let ipv4Valid: (String) -> Bool = { address in
-            let parts = address.split(separator: ".", omittingEmptySubsequences: false)
-            return parts.count == 4 && parts.allSatisfy { UInt8($0) != nil }
+        func ipv4(_ text: String) -> UInt32? {
+            var binary = in_addr()
+            guard text.withCString({ inet_pton(AF_INET, $0, &binary) }) == 1 else { return nil }
+            let value = UInt32(bigEndian: binary.s_addr)
+            return Self.address(value) == text ? value : nil
         }
-        guard ipv4Valid(clientIp), ipv4Valid(serverVpnIp), (1...30).contains(prefixLen),
+        guard let client = ipv4(clientIp), let server = ipv4(serverVpnIp),
+              client != server, (1...30).contains(prefixLen),
               (576...1500).contains(mtu) else { return false }
+        let mask = UInt32.max << (32 - prefixLen)
+        let first = server & mask
+        let last = first | ~mask
+        // Как и в VpnNetworkConfig, проверяем всю подсеть, включая зарезервированные диапазоны.
+        guard first < client, client < last, first < server, server < last,
+              first > 0x00ff_ffff, last < 0xe000_0000,
+              last < 0x7f00_0000 || first > 0x7fff_ffff,
+              last < 0xa9fe_0000 || first > 0xa9fe_ffff else { return false }
         if let address = ipv6Address, let prefix = ipv6PrefixLen {
             guard !address.contains("%"), !address.utf8.contains(0) else { return false }
             var binary = in6_addr()
             let parsed = address.withCString { inet_pton(AF_INET6, $0, &binary) }
-            return parsed == 1 && address != "::" && address != "::1" &&
-                !address.lowercased().hasPrefix("ff") && (1...96).contains(prefix) && mtu >= 1280
+            guard parsed == 1, (1...96).contains(prefix), mtu >= 1280 else { return false }
+            return withUnsafeBytes(of: binary) { bytes in
+                bytes[0] != 0xff && (bytes.dropLast().contains { $0 != 0 } || bytes[15] > 1)
+            }
         }
         return ipv6Address == nil && ipv6PrefixLen == nil
     }

@@ -319,7 +319,7 @@ Output includes the connection key (`aivpn://…`) — distribute it to the clie
 Add `--role viewer|admin` to grant that client [in-app management access](#in-app-client-administration--roles) (requires the client to already be device-bound — combine with `--device-pubkey <BASE64>` to create a device-bound admin in one shot, no separate enrollment step):
 
 ```bash
-aivpn-server --add-client "Admin Phone" --role admin --device-pubkey <BASE64_DEVICE_PUBKEY> \
+aivpn-server --add-client "Admin Phone" --role admin --device-pubkey "$DEVICE_PUBKEY" \
     --key-file /etc/aivpn/server.key --clients-db /etc/aivpn/clients.json --server-ip YOUR_PUBLIC_IP:443
 ```
 
@@ -720,27 +720,24 @@ Device key storage per platform:
 
 ### In-App Client Administration & Roles
 
-Any client can be granted a management **role** that gates what it may do — both against the Unix-socket REST API and via an in-tunnel management channel carried inside ordinary VPN traffic, so administration works even when no other path to the server is reachable:
+A client’s **role** determines which management operations are available through the VPN tunnel. Access to the local REST API is controlled separately by Unix socket permissions.
 
 | Role (`ClientRole`) | Rank | Grants (curated tunnel/API surface: clients, pool topology, audit log, status, heavy-config apply/confirm) |
 |---|---|---|
 | `user` (default) | 0 | connect only — no management access |
-| `viewer` | 1 | read-only: GET on every curated route (list/inspect clients, connection key, pool nodes/health/links, status, audit log) |
-| `admin` | 2 | the full curated allowlist, reads and mutations: add/edit/remove/revoke clients, role assignment, per-client `exit_node`, reset-device, apply/confirm heavy config (active mask, global exit node) |
+| `viewer` | 1 | read-only access to clients, pool nodes, health, links, status and the audit log |
+| `admin` | 2 | the full curated allowlist, reads and mutations: add/edit/remove/revoke clients, issue connection keys, per-client `exit_node`, reset-device, apply/confirm heavy config (active mask, global exit node) |
 
 Elevating a client above `user` requires it to already be **device-bound** (see [Device Binding](#device-binding-jit-enrollment)) — a role is a privilege grant, so it is always tied to a proven device key, never a bare PSK:
 
 ```bash
 # Fresh client, device-bound and elevated to admin in one step
-aivpn-server --add-client "Admin Phone" --role admin --device-pubkey <BASE64_DEVICE_PUBKEY> \
+aivpn-server --add-client "Admin Phone" --role admin --device-pubkey "$DEVICE_PUBKEY" \
     --key-file /etc/aivpn/server.key --clients-db /etc/aivpn/clients.json --server-ip IP:PORT
 
-# Elevate an already device-bound client afterwards (role-only re-add)
-aivpn-server --add-client "Alice" --role viewer --key-file /etc/aivpn/server.key \
-    --clients-db /etc/aivpn/clients.json --server-ip IP:PORT
+aivpn-server --add-client-one-time "Alice" --role viewer --device-pubkey "$DEVICE_PUBKEY" \
+    --key-file /etc/aivpn/server.key --clients-db /etc/aivpn/clients.json --server-ip IP:PORT
 ```
-
-`--role` and `--device-pubkey` also apply to `--add-client-one-time`, so a fresh one-time-enrollment slot can be pre-granted a role that takes effect once the device actually binds.
 
 **Managing the server from inside the tunnel** — an admin/viewer-role client can issue `MgmtRequest`/`MgmtResponse` control messages against a curated subset of the REST surface (`/api/v1/status`, `/api/v1/clients*`, `/api/v1/audit-log`, `/api/v1/config/apply`+`/confirm`, `/api/v1/pool/*`), rate-limited per session. Full config `PUT`, `/api/v1/backup/import`, and mask-signing-key management are deliberately **never** reachable this way, even for `admin` — those stay Unix-socket-only (local CLI, or the web panel's own separately-gated `admin` login). Desktop clients bridge the curated surface to a local admin socket via the CLI:
 

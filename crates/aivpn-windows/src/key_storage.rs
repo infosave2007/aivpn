@@ -195,8 +195,10 @@ impl ConnectionKey {
             .as_str()
             .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))?
             .to_string();
-        let vpn_ip = json["i"].as_str().unwrap_or("").to_string();
-
+        let vpn_ip = aivpn_common::network_config::ClientNetworkConfig::from_profile(&json)
+            .ok()?
+            .map(|config| config.client_ip.to_string())
+            .unwrap_or_default();
         Some(Self {
             name: name.to_string(),
             key: key.trim().to_string(),
@@ -507,6 +509,18 @@ mod bootstrap_token_tests {
 #[cfg(test)]
 mod import_validation_tests {
     use super::*;
+    #[test]
+    fn imports_explicit_profile_address_instead_of_legacy_ip() {
+        let json = r#"{"s":"vpn.test:443","i":"10.0.0.2","n":{"client_ip":"10.7.3.9","server_vpn_ip":"10.7.0.1","prefix_len":20}}"#;
+        let encoded = base64::engine::general_purpose::URL_SAFE.encode(json);
+        assert_eq!(
+            ConnectionKey::from_key_string("profile", &encoded)
+                .unwrap()
+                .vpn_ip,
+            "10.7.3.9"
+        );
+    }
+
     #[test]
     fn rejects_empty_profiles() {
         for value in ["null", "[]", "{}", r#"{"s":""}"#, r#"{"s":"   "}"#] {

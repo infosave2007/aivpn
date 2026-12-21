@@ -9,7 +9,10 @@
   import ConnectionKeyModal from '$lib/components/ConnectionKeyModal.svelte';
   import { Plus, Search, ChevronLeft, ChevronRight } from 'lucide-svelte';
 
+  import { authStore } from '$lib/stores/auth.svelte';
+
   const qc = useQueryClient();
+  const isAdmin = $derived(authStore.user?.role === 'admin');
 
   let search = $state('');
   let searchDebounced = $state('');
@@ -17,11 +20,10 @@
   let page = $state(0);
   const PAGE_SIZE = 25;
 
-  let debounceTimer: ReturnType<typeof setTimeout>;
   $effect(() => {
-    clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => { searchDebounced = search; page = 0; }, 300);
-    return () => clearTimeout(debounceTimer);
+    const value = search;
+    const timer = setTimeout(() => { searchDebounced = value; page = 0; }, 300);
+    return () => clearTimeout(timer);
   });
 
   // Changing the status filter re-queries a different result set, so the
@@ -53,19 +55,28 @@
 
   const deleteMut = createMutation({
     mutationFn: (id: string) => clientsApi.delete(id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['clients'] }),
+    onSuccess: (_, id) => {
+      qc.removeQueries({ queryKey: ['client', id] });
+      return qc.invalidateQueries({ queryKey: ['clients'] });
+    },
     onError: (err: Error) => { alert(`Delete failed: ${err.message}`); },
   });
 
   const revokeMut = createMutation({
     mutationFn: (id: string) => clientsApi.revoke(id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['clients'] }),
+    onSuccess: (_, id) => {
+      qc.removeQueries({ queryKey: ['client', id] });
+      return qc.invalidateQueries({ queryKey: ['clients'] });
+    },
     onError: (err: Error) => { alert(`Revoke failed: ${err.message}`); },
   });
 
   const roleMut = createMutation({
     mutationFn: (vars: { id: string; role: ClientRole }) => clientsApi.update(vars.id, { role: vars.role }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['clients'] }),
+    onSuccess: (client) => {
+      qc.setQueryData(['client', client.id], client);
+      return qc.invalidateQueries({ queryKey: ['clients'] });
+    },
     onError: (err: Error) => { alert(`Role change failed: ${err.message}`); qc.invalidateQueries({ queryKey: ['clients'] }); },
   });
 
@@ -133,18 +144,23 @@
   const clientList = $derived($query.data?.items ?? []);
   const total = $derived($query.data?.total ?? 0);
   const totalPages = $derived(Math.ceil(total / PAGE_SIZE));
+  $effect(() => {
+    if ($query.data && page >= totalPages && page > 0) page = Math.max(0, totalPages - 1);
+  });
 </script>
 
 <div class="space-y-4">
   <div class="flex items-center justify-between">
     <h1 class="text-2xl font-bold text-gray-900 dark:text-white">Clients</h1>
-    <button
-      onclick={() => { showAddModal = true; }}
-      class="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-medium transition-colors"
-    >
-      <Plus size={16} />
-      Add Client
-    </button>
+    {#if isAdmin}
+      <button
+        onclick={() => { showAddModal = true; }}
+        class="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-medium transition-colors"
+      >
+        <Plus size={16} />
+        Add Client
+      </button>
+      {/if}
   </div>
 
   <div class="flex items-center gap-3">

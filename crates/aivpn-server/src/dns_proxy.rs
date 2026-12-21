@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
-const DNS_PORT: u16 = 53;
+pub(crate) const DNS_PORT: u16 = 53;
 const MAX_DNS_PACKET: usize = 4096;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
 /// Max DNS queries per second per VPN client IP before the request is dropped.
@@ -53,43 +53,28 @@ pub struct DnsProxyConfig {
     pub block_plain_dns: bool,
 }
 
-/// Spawn the DNS proxy.  Runs until the socket bind fails.
+/// Для автономного запуска прокси на уже настроенном интерфейсе.
 pub async fn run(config: DnsProxyConfig, bind_ip: IpAddr, _tun_iface: String) {
-    let bind_addr = SocketAddr::new(bind_ip, DNS_PORT);
+    let address = SocketAddr::new(bind_ip, DNS_PORT);
+    match prepare(config, address).await {
+        Ok(proxy) => proxy.await,
+        Err(error) => warn!("DNS proxy: {address}: {error}"),
+    }
+}
 
-    let socket = match UdpSocket::bind(bind_addr).await {
-        Ok(s) => {
-            info!(
-                "DNS proxy listening on {} → DoH {}",
-                bind_addr, config.upstream_doh
-            );
-            Arc::new(s)
-        }
-        Err(e) => {
-            warn!(
-                "DNS proxy: bind {} failed: {} — proxy disabled",
-                bind_addr, e
-            );
-            return;
-        }
-    };
-
-    let http = match reqwest::Client::builder()
+/// Сокет должен быть готов до установки правил блокировки обычного DNS.
+pub(crate) async fn prepare(
+    config: DnsProxyConfig,
+    address: SocketAddr,
+) -> std::io::Result<impl std::future::Future<Output = ()> + Send + 'static> {
+    let socket = UdpSocket::bind(address).await?;
+    let http = reqwest::Client::builder()
         .timeout(UPSTREAM_TIMEOUT)
         .https_only(true)
         .build()
-    {
-        Ok(c) => Arc::new(c),
-        Err(e) => {
-            warn!(
-                "DNS proxy: HTTP client build failed: {} — proxy disabled",
-                e
-            );
-            return;
-        }
-    };
-
-    run_on(config, socket, http).await;
+        .map_err(std::io::Error::other)?;
+    info!("DNS proxy listening on {}", socket.local_addr()?);
+    Ok(run_on(config, Arc::new(socket), Arc::new(http)))
 }
 
 async fn run_on(config: DnsProxyConfig, socket: Arc<UdpSocket>, http: Arc<reqwest::Client>) {
@@ -195,17 +180,88 @@ fn block_rule_script(tun_iface: &str) -> aivpn_common::error::Result<String> {
     Ok(format!(
         "add table inet aivpn_dns\n\
          add chain inet aivpn_dns forward {{ type filter hook forward priority -10; policy accept; }}\n\
-         flush chain inet aivpn_dns forward\n\
          add rule inet aivpn_dns forward iifname \"{tun_iface}\" udp dport 53 drop\n\
          add rule inet aivpn_dns forward iifname \"{tun_iface}\" tcp dport 53 drop\n"
     ))
 }
 
-/// Отдельная таблица блокирует только пересылаемые DNS-запросы VPN-клиентов.
+/// Выбираем только два правила AIVPN для своего туннеля. В той же цепочке
+/// могут работать другие экземпляры сервера и правила администратора.
+fn removal_script(listing: &serde_json::Value, tun: &str) -> String {
+    use serde_json::json;
+    let mut script = String::new();
+    let matches_interface =
+        json!({"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":tun}});
+    for entry in listing["nftables"].as_array().into_iter().flatten() {
+        let rule = &entry["rule"];
+        let Some(handle) = rule["handle"].as_u64() else {
+            continue;
+        };
+        if rule["family"] != "inet" || rule["table"] != "aivpn_dns" || rule["chain"] != "forward" {
+            continue;
+        }
+        for protocol in ["udp", "tcp"] {
+            let expected = json!([matches_interface,
+                {"match":{"op":"==","left":{"payload":{"protocol":protocol,"field":"dport"}},"right":53}},
+                {"drop":null}]);
+            if rule["expr"] == expected {
+                script.push_str(&format!(
+                    "delete rule inet aivpn_dns forward handle {handle}\n"
+                ));
+                break;
+            }
+        }
+    }
+    script
+}
+
+fn existing_rules(tun: &str) -> std::io::Result<String> {
+    let output = std::process::Command::new("nft")
+        .args(["-j", "-a", "list", "chain", "inet", "aivpn_dns", "forward"])
+        .output()?;
+    // До первого запуска цепочки нет. Ошибку установки вернет nft -f.
+    if !output.status.success() {
+        return Ok(String::new());
+    }
+    let listing = serde_json::from_slice(&output.stdout)?;
+    Ok(removal_script(&listing, tun))
+}
+
+pub(crate) struct DnsRules(String);
+
+impl DnsRules {
+    pub(crate) fn install(tun: &str) -> aivpn_common::error::Result<Self> {
+        install_block_rule(tun)?;
+        Ok(Self(tun.to_owned()))
+    }
+
+    pub(crate) fn clear(tun: &str) {
+        if let Err(error) = existing_rules(tun).and_then(|script| apply_rules(&script)) {
+            warn!("Не удалось снять правила DNS для {tun}: {error}");
+        }
+    }
+}
+
+impl Drop for DnsRules {
+    fn drop(&mut self) {
+        Self::clear(&self.0);
+    }
+}
+
 pub fn install_block_rule(tun_iface: &str) -> aivpn_common::error::Result<()> {
+    let add = block_rule_script(tun_iface)?;
+    let mut script = existing_rules(tun_iface)?;
+    script.push_str(&add);
+    apply_rules(&script)?;
+    Ok(())
+}
+
+fn apply_rules(script: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    let script = block_rule_script(tun_iface)?;
+    if script.is_empty() {
+        return Ok(());
+    }
     let mut child = Command::new("nft")
         .args(["-f", "-"])
         .stdin(Stdio::piped())
@@ -219,8 +275,7 @@ pub fn install_block_rule(tun_iface: &str) -> aivpn_common::error::Result<()> {
         return Err(std::io::Error::other(format!(
             "DNS firewall setup failed: {}",
             String::from_utf8_lossy(&result.stderr)
-        ))
-        .into());
+        )));
     }
     Ok(())
 }
@@ -229,6 +284,24 @@ pub fn install_block_rule(tun_iface: &str) -> aivpn_common::error::Result<()> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn prepare_reserves_dns_port_before_spawning_and_releases_it_on_drop() {
+        let cfg = DnsProxyConfig {
+            upstream_doh: "https://127.0.0.1/dns-query".into(),
+            fallback_doh: None,
+            block_plain_dns: true,
+        };
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = other.local_addr().unwrap();
+        assert!(matches!(prepare(cfg.clone(), address).await,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse));
+        drop(other);
+        let proxy = prepare(cfg, address).await.unwrap();
+        assert!(UdpSocket::bind(address).await.is_err());
+        drop(proxy);
+        assert!(UdpSocket::bind(address).await.is_ok());
+    }
 
     #[tokio::test]
     async fn slow_upstream_cannot_create_unbounded_queries() {
@@ -276,9 +349,28 @@ mod tests {
     }
 
     #[test]
+    fn dns_cleanup_keeps_other_interfaces_and_custom_rules() {
+        use serde_json::json;
+        let rule = |handle: u64, tun: &str, port: u16| {
+            json!({"rule":{
+                "family":"inet","table":"aivpn_dns","chain":"forward","handle":handle,
+                "expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":tun}},
+                    {"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"dport"}},"right":port}},
+                    {"drop":null}]
+            }})
+        };
+        let listing = json!({"nftables":[rule(1,"tun0",53),rule(2,"tun1",53),rule(3,"tun0",5353)]});
+        assert_eq!(
+            removal_script(&listing, "tun0"),
+            "delete rule inet aivpn_dns forward handle 1\n"
+        );
+    }
+
+    #[test]
     fn dns_rules_are_scoped_and_cover_udp_and_tcp() {
         let script = block_rule_script("tun0").unwrap();
         assert!(script.contains("add table inet aivpn_dns"));
+        assert!(!script.contains("flush"));
         assert!(script.contains("iifname \"tun0\" udp dport 53 drop"));
         assert!(script.contains("iifname \"tun0\" tcp dport 53 drop"));
         assert!(block_rule_script("tun0;add").is_err());

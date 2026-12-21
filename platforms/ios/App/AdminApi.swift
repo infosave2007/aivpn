@@ -52,7 +52,7 @@ struct AdminClient: Identifiable, Codable, Equatable {
     let name: String
     let vpn_ip: String
     let enabled: Bool
-    let one_time: Bool
+    var one_time: Bool
     var device_bound: Bool
     let created_at: String
     let stats: AdminClientStats
@@ -60,7 +60,7 @@ struct AdminClient: Identifiable, Codable, Equatable {
     let expires_at: String?
     /// `ClientRole` is `#[serde(rename_all = "lowercase")]` server-side:
     /// "user" | "viewer" | "admin".
-    let role: String
+    var role: String
     /// Wave B2a: this client's per-client exit-node override (`host:port`),
     /// or `nil` to fall back to the server's global default
     /// (`pool.exit_node`). Mirrors `ClientView::exit_node`.

@@ -1377,6 +1377,7 @@ pub struct SessionManager {
     handshake_replays: Mutex<HashMap<[u8; 32], Instant>>,
     /// Слабая ссылка не удерживает устройство после остановки gateway.
     kernel: std::sync::OnceLock<std::sync::Weak<aivpn_common::kernel_accel::KernelAccel>>,
+    accounting: std::sync::OnceLock<std::sync::Weak<crate::client_db::ClientDatabase>>,
     /// Sessions by ID
     sessions: DashMap<[u8; 16], Arc<Mutex<Session>>>,
     /// Tag -> Session ID mapping for O(1) lookup
@@ -1401,6 +1402,10 @@ impl SessionManager {
     /// Выбор владельца адреса сериализован с созданием и заменой сессий.
     pub(crate) fn admission_guard(&self) -> parking_lot::MutexGuard<'_, ()> {
         self.allocation_lock.lock()
+    }
+
+    pub(crate) fn attach_accounting(&self, db: &Arc<crate::client_db::ClientDatabase>) {
+        let _ = self.accounting.set(Arc::downgrade(db));
     }
 
     pub(crate) fn attach_kernel(&self, kernel: &Arc<aivpn_common::kernel_accel::KernelAccel>) {
@@ -1432,6 +1437,7 @@ impl SessionManager {
             allocation_lock: Mutex::new(()),
             handshake_replays: Mutex::new(HashMap::new()),
             kernel: std::sync::OnceLock::new(),
+            accounting: std::sync::OnceLock::new(),
             sessions: DashMap::new(),
             tag_map: DashMap::new(),
             indexed_tags: DashMap::new(),
@@ -2328,9 +2334,27 @@ impl SessionManager {
                 self.vpn_ip_map
                     .remove_if(&vpn_ip, |_, sid| sid == session_id);
             }
+            // Только тот, кто извлек сессию из таблицы, списывает остаток.
+            // Это включает вытеснение, таймаут и явное отключение.
+            let kernel = self.kernel.get().and_then(std::sync::Weak::upgrade);
+            let (rx, tx) = kernel
+                .as_ref()
+                .map(|ka| crate::gateway::harvest_kernel_counters(ka, &mut sess))
+                .unwrap_or_default();
+            let received = std::mem::take(&mut sess.pending_bytes_in).saturating_add(rx);
+            let sent = std::mem::take(&mut sess.pending_bytes_out).saturating_add(tx);
+            let client = sess.client_id.clone();
             drop(sess);
-            if let Some(kernel) = self.kernel.get().and_then(std::sync::Weak::upgrade) {
+            if let Some(kernel) = kernel {
                 let _ = kernel.session_remove(session_id);
+            }
+            if received != 0 || sent != 0 {
+                if let (Some(db), Some(id)) = (
+                    self.accounting.get().and_then(std::sync::Weak::upgrade),
+                    client,
+                ) {
+                    db.record_traffic(&id, received, sent);
+                }
             }
             Some(*session_id)
         } else {

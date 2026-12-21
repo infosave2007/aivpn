@@ -7,7 +7,6 @@
 //! дополнительным транспортом не нужны ни фича, ни опциональная зависимость в
 //! этом крейте: она поставляет собственный бинарь, вызывающий [`run`].
 
-use aivpn_client::adaptive::{AdaptiveConfig, AdaptiveMonitor};
 use aivpn_client::bench::run_bench_with_token;
 use aivpn_client::bootstrap_cache;
 use aivpn_client::bootstrap_loader::{self, BootstrapConfig};
@@ -1062,18 +1061,8 @@ async fn run_inner(
         tun_name_fixed,
         mut full_tunnel,
     ) = if let Some(ref conn_key) = args.connection_key {
-        let payload = conn_key
-            .trim()
-            .strip_prefix("aivpn://")
-            .unwrap_or(conn_key.trim());
-        let json_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(payload)
-            .unwrap_or_else(|e| {
-                error!("Invalid connection key: {}", e);
-                std::process::exit(1);
-            });
-        let json: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap_or_else(|e| {
-            error!("Malformed connection key JSON: {}", e);
+        let json = parse_connection_key(conn_key).unwrap_or_else(|error| {
+            error!("{error}");
             std::process::exit(1);
         });
         let s = json["s"]
@@ -1100,16 +1089,10 @@ async fn run_inner(
                 std::process::exit(1);
             }
         };
-        let network_config = json
-            .get("n")
-            .cloned()
-            .and_then(|value| serde_json::from_value::<ClientNetworkConfig>(value).ok())
-            .or_else(|| {
-                json["i"].as_str().and_then(|ip| {
-                    ip.parse::<Ipv4Addr>()
-                        .ok()
-                        .map(ClientNetworkConfig::from_legacy_address)
-                })
+        let network_config = ClientNetworkConfig::from_profile(&json)
+            .unwrap_or_else(|error| {
+                error!("Некорректные параметры сети профиля: {error}");
+                std::process::exit(1);
             })
             .unwrap_or_else(|| fallback_network_config(&args.tun_addr));
         let inline_descriptors = json
@@ -1215,11 +1198,7 @@ async fn run_inner(
     // the sync ServerPool::new would silently drop every non-"IP:port" entry,
     // leaving a hostname pool with zero nodes and failover quietly dead.
     let pool_peers = args.connection_key.as_deref().and_then(|ck| {
-        let payload = ck.trim().strip_prefix("aivpn://").unwrap_or(ck.trim());
-        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(payload)
-            .ok()?;
-        let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let json = parse_connection_key(ck).ok()?;
         let peers: Vec<ServerEntry> = serde_json::from_value(json.get("pool")?.clone()).ok()?;
         if peers.is_empty() {
             return None;
@@ -1250,11 +1229,6 @@ async fn run_inner(
     );
     let adaptive_on = initial_adaptive_level != AdaptiveLevel::Off;
 
-    // Adaptive mode monitor
-    let adaptive_monitor = AdaptiveMonitor::new(AdaptiveConfig {
-        enabled: adaptive_on,
-        ..AdaptiveConfig::default()
-    });
     if adaptive_on {
         info!(
             "Adaptive mode enabled at level {:?} (keepalive {}s, FEC 1/{})",
@@ -1278,12 +1252,6 @@ async fn run_inner(
     } else {
         network_config
     };
-    // NOTE: the loss-triggered live MTU step-down was removed as a never-wired
-    // dead path — the TUN device's MTU is fixed at creation (tunnel.rs) and nothing
-    // fed real packet loss into it. Loss resilience today comes from AdaptiveLevel's
-    // score-driven keepalive + FEC redundancy instead (see quality.rs / client.rs).
-    let _ = adaptive_monitor;
-
     info!("AIVPN Client v{}", env!("CARGO_PKG_VERSION"));
     info!("Connecting to server: {}", server_addr);
 
@@ -2156,8 +2124,12 @@ fn parse_connection_key(conn_key: &str) -> Result<serde_json::Value, String> {
         .trim()
         .strip_prefix("aivpn://")
         .unwrap_or(conn_key.trim());
-    let json_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+    use base64::engine::general_purpose;
+    let json_bytes = general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
+        .or_else(|_| general_purpose::URL_SAFE.decode(payload))
+        .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(payload))
+        .or_else(|_| general_purpose::STANDARD.decode(payload))
         .map_err(|e| format!("Invalid connection key base64: {}", e))?;
     serde_json::from_slice(&json_bytes).map_err(|e| format!("Malformed connection key JSON: {}", e))
 }
@@ -2453,6 +2425,19 @@ mod tests {
         let bare = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.as_bytes());
         let val = parse_connection_key(&bare).expect("must parse bare payload");
         assert_eq!(val["s"].as_str().unwrap(), "10.0.0.1:1194");
+    }
+
+    #[test]
+    fn accepts_the_same_profile_encodings_as_both_desktop_guis() {
+        use base64::engine::general_purpose::*;
+        let json = serde_json::json!({"s":"vpn.test:443", "name":"🔵 test"});
+        for engine in [URL_SAFE, URL_SAFE_NO_PAD, STANDARD, STANDARD_NO_PAD] {
+            let payload = engine.encode(json.to_string());
+            assert_eq!(
+                parse_connection_key(&format!(" aivpn://{payload} ")).unwrap(),
+                json
+            );
+        }
     }
 
     #[test]

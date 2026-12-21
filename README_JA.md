@@ -319,7 +319,7 @@ aivpn-server \
 `--role viewer|admin` を追加すると、そのクライアントに [アプリ内の管理アクセス](#アプリ内のクライアント管理とロール) を付与できます (クライアントがすでにデバイスバインド済みである必要があります。`--device-pubkey <BASE64>` と組み合わせると、別途の登録手順なしに、デバイスバインド済みの管理者を一度に作成できます):
 
 ```bash
-aivpn-server --add-client "Admin Phone" --role admin --device-pubkey <BASE64_DEVICE_PUBKEY> \
+aivpn-server --add-client "Admin Phone" --role admin --device-pubkey "$DEVICE_PUBKEY" \
     --key-file /etc/aivpn/server.key --clients-db /etc/aivpn/clients.json --server-ip YOUR_PUBLIC_IP:443
 ```
 
@@ -723,27 +723,24 @@ aivpn-server --reset-device "Alice-Phone" \
 
 ### アプリ内のクライアント管理とロール
 
-どのクライアントにも、実行できる操作を制限する管理**ロール**を付与できます。このロールは Unix ソケットの REST API に対しても、通常の VPN トラフィック内で運ばれるトンネル内管理チャネル経由でも適用されるため、サーバーへの他の経路が到達不能な場合でも管理操作が可能です:
+クライアントの**ロール**によって、VPN トンネル経由で実行できる管理操作が決まります。ローカル REST API へのアクセスは Unix ソケットの権限で別途制御されます。
 
 | ロール (`ClientRole`) | ランク | 付与される権限 (厳選されたトンネル/API サーフェス: クライアント、プールトポロジー、監査ログ、ステータス、重い設定の適用/確定) |
 |---|---|---|
 | `user` (デフォルト) | 0 | 接続のみ — 管理アクセスなし |
-| `viewer` | 1 | 読み取り専用: 厳選されたすべてのルートへの GET (クライアントの一覧/詳細表示、接続キー、プールのノード/ヘルス/リンク、ステータス、監査ログ) |
-| `admin` | 2 | 厳選された許可リスト全体 (読み取りと変更): クライアントの追加/編集/削除/失効、ロール割り当て、クライアントごとの `exit_node`、reset-device、重い設定 (アクティブなマスク、グローバル出口ノード) の適用/確定 |
+| `viewer` | 1 | 読み取り専用 (クライアントの一覧/詳細表示、プールのノード/ヘルス/リンク、ステータス、監査ログ) |
+| `admin` | 2 | 厳選された許可リスト全体 (読み取りと変更): クライアントの追加/編集/削除/失効、接続キーの発行、クライアントごとの `exit_node`、reset-device、重い設定 (アクティブなマスク、グローバル出口ノード) の適用/確定 |
 
 クライアントを `user` より上に昇格させるには、そのクライアントがすでに**デバイスバインド**されている必要があります ([デバイスバインディング](#デバイスバインディング-jit-登録) を参照)。ロールは権限の付与であるため、常に証明済みのデバイス鍵に紐付けられ、単なる PSK に紐付けられることはありません:
 
 ```bash
 # Fresh client, device-bound and elevated to admin in one step
-aivpn-server --add-client "Admin Phone" --role admin --device-pubkey <BASE64_DEVICE_PUBKEY> \
+aivpn-server --add-client "Admin Phone" --role admin --device-pubkey "$DEVICE_PUBKEY" \
     --key-file /etc/aivpn/server.key --clients-db /etc/aivpn/clients.json --server-ip IP:PORT
 
-# Elevate an already device-bound client afterwards (role-only re-add)
-aivpn-server --add-client "Alice" --role viewer --key-file /etc/aivpn/server.key \
-    --clients-db /etc/aivpn/clients.json --server-ip IP:PORT
+aivpn-server --add-client-one-time "Alice" --role viewer --device-pubkey "$DEVICE_PUBKEY" \
+    --key-file /etc/aivpn/server.key --clients-db /etc/aivpn/clients.json --server-ip IP:PORT
 ```
-
-`--role` と `--device-pubkey` は `--add-client-one-time` にも適用されるため、新しいワンタイム登録スロットに事前にロールを付与しておき、デバイスが実際にバインドした時点でそのロールを有効にすることができます。
 
 **トンネル内からのサーバー管理** — admin/viewer ロールのクライアントは、REST サーフェスの厳選されたサブセット (`/api/v1/status`、`/api/v1/clients*`、`/api/v1/audit-log`、`/api/v1/config/apply`+`/confirm`、`/api/v1/pool/*`) に対して `MgmtRequest`/`MgmtResponse` 制御メッセージを発行でき、セッションごとにレート制限されます。設定全体の `PUT`、`/api/v1/backup/import`、マスク署名鍵の管理は、`admin` であっても意図的に**決して**この経路からは到達できません。これらは Unix ソケット専用 (ローカル CLI、または Web パネル自身の別途制御された `admin` ログイン) のままです。デスクトップクライアントは、CLI を介して厳選されたサーフェスをローカルの管理ソケットに橋渡しします:
 

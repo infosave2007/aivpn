@@ -6,7 +6,7 @@
 
 use aivpn_common::crypto;
 use aivpn_server::client_db::{ClientRole, UpdateClientParams};
-use aivpn_server::qos::{dscp_by_name, parse_bandwidth, ClientQos};
+use aivpn_server::qos::{dscp_by_name, parse_bandwidth};
 use aivpn_server::{ClientDatabase, ServerArgs};
 
 pub(crate) fn load_server_public_key(args: &ServerArgs) -> Option<[u8; 32]> {
@@ -95,7 +95,6 @@ pub(crate) fn build_connection_server_addr(args: &ServerArgs, server_ip: &str) -
 }
 
 /// Parses the `--role` CLI value (`user`/`viewer`/`admin`, case-insensitive).
-/// Returns `None` for anything else so the caller can warn and skip.
 pub(crate) fn parse_client_role(s: &str) -> Option<ClientRole> {
     match s.to_ascii_lowercase().as_str() {
         "user" => Some(ClientRole::User),
@@ -124,20 +123,28 @@ pub(crate) fn decode_device_pubkey_arg(b64: &str) -> std::result::Result<[u8; 32
     Ok(out)
 }
 
+fn create_client(
+    db: &ClientDatabase,
+    name: &str,
+    args: &ServerArgs,
+    one_time: bool,
+) -> aivpn_common::error::Result<aivpn_server::client_db::ClientConfig> {
+    let device_pubkey = args
+        .device_pubkey
+        .as_deref()
+        .map(decode_device_pubkey_arg)
+        .transpose()
+        .map_err(aivpn_common::error::Error::Session)?;
+    let role = parse_client_role(args.role.as_deref().unwrap_or("user")).ok_or_else(|| {
+        aivpn_common::error::Error::Session(
+            "Допустимые значения --role: user, viewer, admin".into(),
+        )
+    })?;
+    db.add_client_with_role(name, one_time, device_pubkey, role)
+}
+
 pub(crate) fn handle_add_client(db: &ClientDatabase, name: &str, args: &ServerArgs) {
-    let device_pubkey = match args.device_pubkey.as_deref().map(decode_device_pubkey_arg) {
-        Some(Ok(pk)) => Some(pk),
-        Some(Err(e)) => {
-            eprintln!("❌ {}", e);
-            std::process::exit(1);
-        }
-        None => None,
-    };
-    let add_result = match device_pubkey {
-        Some(pk) => db.add_client_bound(name, pk),
-        None => db.add_client(name),
-    };
-    match add_result {
+    match create_client(db, name, args, false) {
         Ok(client) => {
             let server_pub = load_server_public_key(args);
 
@@ -146,29 +153,8 @@ pub(crate) fn handle_add_client(db: &ClientDatabase, name: &str, args: &ServerAr
             println!("   VPN IP: {}", client.vpn_ip);
             println!();
 
-            if let Some(ref role_str) = args.role {
-                match parse_client_role(role_str) {
-                    Some(role) if role != ClientRole::User => {
-                        match db.update_client(
-                            &client.id,
-                            UpdateClientParams {
-                                role: Some(role),
-                                ..Default::default()
-                            },
-                        ) {
-                            Ok(_) => println!("   Role:   {:?}", role),
-                            Err(e) => eprintln!(
-                                "⚠  Could not set role to {:?} (client has no bound device yet): {}",
-                                role, e
-                            ),
-                        }
-                    }
-                    Some(_) => {}
-                    None => eprintln!(
-                        "⚠  Invalid --role '{}' (expected user|viewer|admin), leaving role as 'user'",
-                        role_str
-                    ),
-                }
+            if args.role.is_some() {
+                println!("   Role:   {:?}", client.role);
             }
 
             if let (Some(pub_key), Some(ref server_ip)) = (server_pub, &args.server_ip) {
@@ -199,30 +185,21 @@ pub(crate) fn handle_add_client(db: &ClientDatabase, name: &str, args: &ServerAr
 }
 
 pub(crate) fn handle_add_client_one_time(db: &ClientDatabase, name: &str, args: &ServerArgs) {
-    let device_pubkey = match args.device_pubkey.as_deref().map(decode_device_pubkey_arg) {
-        Some(Ok(pk)) => Some(pk),
-        Some(Err(e)) => {
-            eprintln!("❌ {}", e);
-            std::process::exit(1);
-        }
-        None => None,
-    };
-    // With --device-pubkey, bind at creation instead of waiting for the
-    // first connect. one_time enforcement still applies afterward: a
-    // different device presenting the PSK will be rejected by
-    // enroll_device's mismatch check, same as a post-hoc bind would be.
-    let add_result = match device_pubkey {
-        Some(pk) => db.add_client_one_time_bound(name, pk),
-        None => db.add_client_one_time(name),
-    };
-    match add_result {
+    match create_client(db, name, args, true) {
         Ok(client) => {
             let server_pub = load_server_public_key(args);
 
             println!("✅ One-time enrollment client '{}' created!", name);
             println!("   ID:     {}", client.id);
             println!("   VPN IP: {}", client.vpn_ip);
-            println!("   Mode:   One-time (first device to connect will be bound)");
+            if client.device_pubkey.is_some() {
+                println!("   Mode:   One-time (device already bound)");
+            } else {
+                println!("   Mode:   One-time (first device to connect will be bound)");
+            }
+            if args.role.is_some() {
+                println!("   Role:   {:?}", client.role);
+            }
             println!();
 
             if let (Some(pub_key), Some(ref server_ip)) = (server_pub, &args.server_ip) {
@@ -317,8 +294,8 @@ pub(crate) fn handle_list_clients(db: &ClientDatabase) {
 
     for client in &clients {
         let status = if client.enabled { "active" } else { "disabled" };
-        let upload = format_bytes(client.stats.bytes_out);
-        let download = format_bytes(client.stats.bytes_in);
+        let upload = format_bytes(client.stats.bytes_in);
+        let download = format_bytes(client.stats.bytes_out);
         let last_seen = client
             .stats
             .last_connected
@@ -355,8 +332,8 @@ pub(crate) fn handle_show_client(db: &ClientDatabase, id: &str, args: &ServerArg
                 client.created_at.format("%Y-%m-%d %H:%M")
             );
             println!("  Connections: {}", client.stats.total_connections);
-            println!("  Upload:      {}", format_bytes(client.stats.bytes_out));
-            println!("  Download:    {}", format_bytes(client.stats.bytes_in));
+            println!("  Upload:      {}", format_bytes(client.stats.bytes_in));
+            println!("  Download:    {}", format_bytes(client.stats.bytes_out));
             println!(
                 "  Last seen:   {}",
                 client
@@ -421,10 +398,6 @@ pub(crate) fn handle_set_client_qos(db: &ClientDatabase, name_or_id: &str, args:
         }
     };
 
-    // Validate every provided value BEFORE applying anything: an unparseable
-    // --dscp/--bw-up must be a hard error, not a silent None in the
-    // full-replacement ClientQos write (which would wipe the existing
-    // setting while the output reported success).
     let bw_up = match args.bw_up.as_deref() {
         Some(s) => match parse_bandwidth(s) {
             Some(v) => Some(v),
@@ -452,8 +425,9 @@ pub(crate) fn handle_set_client_qos(db: &ClientDatabase, name_or_id: &str, args:
         None => None,
     };
     let dscp = match args.dscp.as_deref() {
+        Some(s) if s.eq_ignore_ascii_case("off") => Some(None),
         Some(s) => match dscp_by_name(s) {
-            Some(v) if v <= 63 => Some(v),
+            Some(v) => Some(Some(v)),
             _ => {
                 eprintln!(
                     "❌ Invalid --dscp value: '{}' (expected a class name like EF/AF11/CS5 or a number 0-63)",
@@ -465,35 +439,23 @@ pub(crate) fn handle_set_client_qos(db: &ClientDatabase, name_or_id: &str, args:
         None => None,
     };
 
-    if bw_up.is_none()
-        && bw_down.is_none()
-        && dscp.is_none()
-        && args.dscp.is_none()
-        && args.priority.is_none()
-    {
+    if bw_up.is_none() && bw_down.is_none() && dscp.is_none() && args.priority.is_none() {
         eprintln!(
             "⚠  No QoS parameters specified. Use --bw-up, --bw-down, --dscp, and/or --priority."
         );
         std::process::exit(1);
     }
 
-    let qos = ClientQos {
-        bandwidth_limit_up: bw_up,
-        bandwidth_limit_down: bw_down,
-        dscp_class: dscp,
-        priority: args.priority,
-    };
-
-    match db.set_client_qos(&client.id, qos.clone()) {
-        Ok(()) => {
+    match db.patch_client_qos(&client.id, bw_up, bw_down, dscp, args.priority) {
+        Ok(qos) => {
             // Report what was ACTUALLY applied (parsed values), not the raw
             // CLI strings.
             println!("✅ QoS updated for '{}' ({})", client.name, client.id);
-            match qos.bandwidth_limit_up {
+            match qos.bandwidth_limit_up.filter(|&value| value != 0) {
                 Some(bw) => println!("   Upload limit:   {}/s", format_bytes(bw)),
                 None => println!("   Upload limit:   unlimited"),
             }
-            match qos.bandwidth_limit_down {
+            match qos.bandwidth_limit_down.filter(|&value| value != 0) {
                 Some(bw) => println!("   Download limit: {}/s", format_bytes(bw)),
                 None => println!("   Download limit: unlimited"),
             }

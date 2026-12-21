@@ -226,6 +226,10 @@ pub fn parse_bandwidth(s: &str) -> Option<u64> {
     if !rate.is_finite() || rate < 0.0 || rate >= u64::MAX as f64 {
         return None;
     }
+    // Ноль отключает ограничение. Не превращаем малый ненулевой лимит в безлимит.
+    if rate > 0.0 && rate < 1.0 {
+        return None;
+    }
     Some(rate as u64)
 }
 
@@ -377,6 +381,9 @@ mod tests {
 
     #[test]
     fn parse_bandwidth_units() {
+        assert_eq!(parse_bandwidth("0.5"), None);
+        assert_eq!(parse_bandwidth("0"), Some(0));
+        assert_eq!(parse_bandwidth("0.5K"), Some(500));
         assert_eq!(parse_bandwidth("10M"), Some(10_000_000));
         assert_eq!(parse_bandwidth("500K"), Some(500_000));
         assert_eq!(parse_bandwidth("1G"), Some(1_000_000_000));

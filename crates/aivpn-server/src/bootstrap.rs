@@ -2,14 +2,6 @@
 //! logging, the `Gateway`, the management API, pool-sync/site-to-site, and
 //! runs the server until exit.
 //!
-//! Pure extract-function move from `main()` (ÉTAPE 1 decomposition) — the
-//! body below is byte-for-byte the tail of the old `main()`, after all
-//! early-return CLI branches. Behavior is unchanged; only the resolver
-//! helper calls (`resolve_mask_dir`, `resolve_shaping_level`, etc.) and
-//! `load_or_generate_node_identity_seed`, which still live in `main.rs`,
-//! are now referenced via `crate::` since they're called from this sibling
-//! module instead of from `main()` itself.
-
 use aivpn_common::crypto;
 use aivpn_common::event_log::{EventBus, EventSinkConfig};
 use aivpn_common::mask::MaskProfile;
@@ -121,6 +113,31 @@ fn install_webhook_forwarder(event_bus: &EventBus) {
              feature — webhook delivery is DISABLED (events go to stdout only)"
         );
     }
+}
+
+async fn interrupt() {
+    if let Err(error) = tokio::signal::ctrl_c().await {
+        error!("Не удалось подписаться на SIGINT: {error}");
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = term.recv() => (),
+                    _ = interrupt() => (),
+                }
+                return;
+            }
+            Err(error) => error!("Не удалось подписаться на SIGTERM: {error}"),
+        }
+    }
+    interrupt().await;
 }
 
 /// Runs the server: logging init, `Gateway`/`AivpnServer` construction,
@@ -281,17 +298,8 @@ pub async fn run_server(
     #[cfg(all(feature = "management-api", unix))]
     let mgmt_audit_log = audit_logger.clone();
 
-    // Wave B1 (pool topology read endpoints): deferred-fill handles for the
-    // REST management API's `ServeConfig`. The REST API is spawned (below,
-    // right after `AivpnServer::new()`) BEFORE the pool-sync setup block
-    // further down actually constructs `NodeRegistry`/`PoolDialer` (only
-    // once `pool.transport == "masked"` is confirmed) — reordering that
-    // spawn was judged too invasive for this change. These `Arc<Mutex<
-    // Option<..>>>` cells are handed to `ServeConfig` now (read at REST
-    // request time) and filled in once, later, right where `main.rs`
-    // already calls `server.set_node_registry`/`server.set_pool_dialer` —
-    // see `management_api::ServeConfig::pool_registry_slot`'s doc comment
-    // for why this sidesteps the ordering problem instead of requiring it.
+    // Готовим общие ссылки до настройки пула. API начинает принимать
+    // запросы вместе со шлюзом, после заполнения этих полей.
     #[cfg(all(feature = "management-api", unix))]
     let mgmt_pool_registry_slot: std::sync::Arc<
         parking_lot::Mutex<Option<std::sync::Arc<NodeRegistry>>>,
@@ -369,12 +377,15 @@ pub async fn run_server(
     }
 
     // Extract values needed after GatewayConfig consumes its inputs
-    #[cfg(feature = "dns")]
-    let vpn_gateway_ip = std::net::IpAddr::V4(network_config.server_vpn_ip);
-    #[cfg(feature = "dns")]
-    let tun_iface_for_dns = tun_name.clone();
     let s2s_config: Option<SiteToSiteConfig> =
         file_config.as_ref().and_then(|c| c.site_to_site.clone());
+    #[cfg(not(feature = "dns"))]
+    if file_config
+        .as_ref()
+        .is_some_and(|config| config.dns.is_some())
+    {
+        tracing::warn!("Настройки dns не применены. Для DNS-прокси нужна сборка с функцией dns");
+    }
     #[cfg(feature = "dns")]
     let dns_config: Option<DnsProxyConfig> = file_config.as_ref().and_then(|c| c.dns.clone());
 
@@ -491,7 +502,7 @@ pub async fn run_server(
                             std::process::exit(1);
                         })
                 });
-            // Spawn management API (Unix socket, optional). Placed after
+            // Configure management API (Unix socket, optional). Placed after
             // AivpnServer::new() so ServeConfig can share the SAME live
             // bootstrap_descriptors Arc as the gateway's rotation task —
             // building a separate copy here would silently go stale after
@@ -534,40 +545,29 @@ pub async fn run_server(
                     // that `Option<PoolSyncConfig>` is still needed by
                     // reference later, in the pool-sync setup block.
                     let pool_configured_for_api = pool_sync_config.is_some();
-                    let handle = tokio::spawn(async move {
-                        aivpn_server::management_api::serve(
-                            aivpn_server::management_api::ServeConfig {
-                                db: Some(db),
-                                socket_path: socket,
-                                server_pub_key: mgmt_pub_key,
-                                server_addr: mgmt_server_addr,
-                                server_signing_pubkey: mgmt_signing_pubkey,
-                                config_path: mgmt_config_path,
-                                clients_db_path: mgmt_clients_db_path,
-                                mask_dir: mgmt_mask_dir,
-                                audit_log_path: mgmt_audit_log_path,
-                                audit_log: Some(mgmt_audit_log),
-                                bootstrap_descriptors,
-                                mask_operator_pubkey: mgmt_mask_operator_pubkey,
-                                mask_verify_mode: mgmt_mask_verify_mode,
-                                #[cfg(feature = "metrics")]
-                                metrics: mgmt_metrics,
-                                socket_group: mgmt_socket_group,
-                                pending_config: mgmt_pending_config,
-                                pool_configured: pool_configured_for_api,
-                                pool_registry_slot: Some(pool_registry_slot_for_api),
-                                pool_dialer_slot: Some(pool_dialer_slot_for_api),
-                                exit_route_cache: mgmt_exit_route_cache,
-                                masked_exit_addr: mgmt_masked_exit_addr,
-                            },
-                        )
-                        .await;
-                    });
-                    // Keep handle alive; log if the task exits unexpectedly
-                    tokio::spawn(async move {
-                        if handle.await.is_err() {
-                            error!("Management API task exited unexpectedly");
-                        }
+                    server.set_management_api(aivpn_server::management_api::ServeConfig {
+                        db: Some(db),
+                        socket_path: socket,
+                        server_pub_key: mgmt_pub_key,
+                        server_addr: mgmt_server_addr,
+                        server_signing_pubkey: mgmt_signing_pubkey,
+                        config_path: mgmt_config_path,
+                        clients_db_path: mgmt_clients_db_path,
+                        mask_dir: mgmt_mask_dir,
+                        audit_log_path: mgmt_audit_log_path,
+                        audit_log: Some(mgmt_audit_log),
+                        bootstrap_descriptors,
+                        mask_operator_pubkey: mgmt_mask_operator_pubkey,
+                        mask_verify_mode: mgmt_mask_verify_mode,
+                        #[cfg(feature = "metrics")]
+                        metrics: mgmt_metrics,
+                        socket_group: mgmt_socket_group,
+                        pending_config: mgmt_pending_config,
+                        pool_configured: pool_configured_for_api,
+                        pool_registry_slot: Some(pool_registry_slot_for_api),
+                        pool_dialer_slot: Some(pool_dialer_slot_for_api),
+                        exit_route_cache: mgmt_exit_route_cache,
+                        masked_exit_addr: mgmt_masked_exit_addr,
                     });
                 }
 
@@ -728,24 +728,13 @@ pub async fn run_server(
                 info!("Masked peer transport started");
             }
 
-            // Start DNS-over-HTTPS proxy
             #[cfg(feature = "dns")]
-            if let Some(dns_cfg) = dns_config {
-                let gw_ip = vpn_gateway_ip;
-                let iface = tun_iface_for_dns;
-                if dns_cfg.block_plain_dns {
-                    if let Err(e) = aivpn_server::dns_proxy::install_block_rule(&iface) {
-                        error!("Cannot enforce block_plain_dns: {e}");
-                        std::process::exit(1);
-                    }
-                }
-                tokio::spawn(async move {
-                    aivpn_server::dns_proxy::run(dns_cfg, gw_ip, iface).await;
-                });
+            if let Some(config) = dns_config {
+                server.set_dns_proxy(config);
             }
 
             info!("Server initialized successfully");
-            if let Err(e) = server.run().await {
+            if let Err(e) = server.run_until(shutdown_signal()).await {
                 error!("Server error: {}", e);
                 std::process::exit(1);
             }

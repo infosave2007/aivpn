@@ -33,10 +33,8 @@ mod lifecycle_tests {
         assert!(!neural.can_rotate(&first.mask_id));
     }
 
-    #[tokio::test]
-    async fn cancelled_gateway_releases_socket_and_session_state() {
-        let directory = tempfile::tempdir().unwrap();
-        let mask_dir = directory.path().join("masks");
+    fn fixture(root: &std::path::Path) -> (std::path::PathBuf, Arc<ClientDatabase>) {
+        let mask_dir = root.join("masks");
         std::fs::create_dir(&mask_dir).unwrap();
         let mut mask = aivpn_common::mask::preset_masks::webrtc_zoom_v3();
         crate::test_masks::sign(&mut mask, &ed25519_dalek::SigningKey::from_bytes(&[71; 32]));
@@ -47,11 +45,103 @@ mod lifecycle_tests {
         .unwrap();
         let database = Arc::new(
             ClientDatabase::load(
-                &directory.path().join("clients.json"),
+                &root.join("clients.json"),
                 aivpn_common::network_config::VpnNetworkConfig::default(),
             )
             .unwrap(),
         );
+        (mask_dir, database)
+    }
+
+    #[tokio::test]
+    async fn session_removal_keeps_traffic_below_the_flush_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mask_dir, db) = fixture(dir.path());
+        let client = db.add_client("small").unwrap();
+        let gateway = Gateway::new(GatewayConfig {
+            client_db: Some(db.clone()),
+            mask_dir,
+            mask_signing_key: Some([71; 32]),
+            enable_nat: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let manager = gateway.session_manager();
+        let session = manager
+            .create_session(
+                "127.0.0.1:23456".parse().unwrap(),
+                aivpn_common::crypto::KeyPair::generate().public_key_bytes(),
+                None,
+                Some(client.vpn_ip),
+            )
+            .unwrap();
+        let id = {
+            let mut session = session.lock();
+            session.client_id = Some(client.id.clone());
+            session.pending_bytes_in = 101;
+            session.pending_bytes_out = 203;
+            session.session_id
+        };
+        assert_eq!(manager.remove_session(&id), Some(id));
+        assert_eq!(manager.remove_session(&id), None);
+        let stats = db.find_by_id(&client.id).unwrap().stats;
+        assert_eq!((stats.bytes_in, stats.bytes_out), (101, 203));
+    }
+
+    #[tokio::test]
+    async fn shutdown_persists_stats_and_restores_only_unconfirmed_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mask_dir, db) = fixture(dir.path());
+        let client = db.add_client("shutdown").unwrap();
+        db.record_handshake(&client.id);
+        let gateway = Gateway::new(GatewayConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            client_db: Some(db),
+            mask_dir,
+            mask_signing_key: Some([71; 32]),
+            enable_nat: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let pending = gateway.pending_config();
+        for token in ["confirmed", "unconfirmed"] {
+            let path = dir.path().join(token);
+            std::fs::write(&path, "new").unwrap();
+            pending.begin(crate::pending_config::PendingConfig::begin(
+                token.into(),
+                path,
+                Some(b"old".to_vec()),
+                "test".into(),
+                std::time::Instant::now(),
+                Duration::from_secs(60),
+            ));
+        }
+        assert!(pending.confirm("confirmed"));
+        tokio::time::timeout(Duration::from_secs(5), gateway.run_until(async {}))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("unconfirmed")).unwrap(),
+            b"old"
+        );
+        assert_eq!(std::fs::read(dir.path().join("confirmed")).unwrap(), b"new");
+        let saved =
+            ClientDatabase::load(&dir.path().join("clients.json"), Default::default()).unwrap();
+        assert_eq!(
+            saved
+                .find_by_id(&client.id)
+                .unwrap()
+                .stats
+                .total_connections,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_gateway_releases_socket_and_session_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mask_dir, database) = fixture(directory.path());
         let reserved = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = reserved.local_addr().unwrap();
         drop(reserved);
@@ -113,7 +203,14 @@ const BOOTSTRAP_EPOCH_CHECK_INTERVAL: Duration = Duration::from_secs(3600);
 
 impl super::Gateway {
     /// Start the gateway
-    pub async fn run(mut self) -> Result<()> {
+    pub async fn run(self) -> Result<()> {
+        self.run_until(std::future::pending()).await
+    }
+
+    pub(crate) async fn run_until(
+        mut self,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Result<()> {
         let mut background = tokio::task::JoinSet::new();
         info!("Starting AIVPN Gateway on {}", self.config.listen_addr);
         info!(
@@ -184,6 +281,37 @@ impl super::Gateway {
         let std_sock: std::net::UdpSocket = socket2_sock.into();
         let socket = UdpSocket::from_std(std_sock).map_err(Error::Io)?;
         crate::udp_source::enable(&socket).map_err(Error::Io)?;
+
+        #[cfg(feature = "dns")]
+        if let Some(config) = self.dns_config.take() {
+            use crate::dns_proxy;
+            let address = std::net::SocketAddr::new(
+                self.config.network_config.server_vpn_ip.into(),
+                dns_proxy::DNS_PORT,
+            );
+            let block = config.block_plain_dns;
+            if !block {
+                dns_proxy::DnsRules::clear(&self.config.tun_name);
+            }
+            match dns_proxy::prepare(config, address).await {
+                Ok(proxy) => {
+                    let rules = block
+                        .then(|| dns_proxy::DnsRules::install(&self.config.tun_name))
+                        .transpose()?;
+                    background.spawn(async move {
+                        let _rules = rules;
+                        proxy.await;
+                    });
+                }
+                Err(error) if block => {
+                    return Err(Error::Io(std::io::Error::new(
+                        error.kind(),
+                        format!("DNS proxy: {address}: {error}"),
+                    )))
+                }
+                Err(error) => warn!("DNS proxy: {address}: {error}, прокси отключен"),
+            }
+        }
 
         info!(
             "UDP listener bound to {} (4MB buffers via socket2)",
@@ -468,19 +596,8 @@ impl super::Gateway {
                     let mut revoked_sessions: Vec<([u8; 16], Arc<parking_lot::Mutex<Session>>)> =
                         Vec::new();
                     if let Some(ref db) = client_db_cleanup {
-                        // P1.3: keep the session handle alongside its id so
-                        // the loop below can send `Shutdown{reason:4}`
-                        // before dropping it — this is the REST-revoke /
-                        // disable / expiry fallback path (the in-tunnel
-                        // admin revoke instead calls
-                        // `Gateway::force_disconnect_client` synchronously,
-                        // see that method's doc comment for the split).
-                        // Previously this sweep just called
-                        // `sessions.remove_session` silently, so a client
-                        // revoked/disabled via the REST API (which has no
-                        // `Gateway` handle to force-disconnect immediately)
-                        // saw its connection die with no explanation until
-                        // this fix.
+                        // Резервный проход также обрабатывает отключение,
+                        // истечение срока и изменения базы вне процесса.
                         for entry in sessions.iter_sessions() {
                             let (sid, cid) = {
                                 let s = entry.value().lock();
@@ -910,12 +1027,52 @@ impl super::Gateway {
 
         // Use session-aware receive sharding: preserve ordering within one
         // session, but allow different sessions to make progress in parallel.
+        #[cfg(all(feature = "management-api", unix))]
+        let api = self.management_api.take();
         let gateway = Arc::new(self);
+        #[cfg(all(feature = "management-api", unix))]
+        if let Some(api) = api {
+            background.spawn(crate::management_api::serve_with_gateway(
+                api,
+                Arc::downgrade(&gateway),
+            ));
+        }
         background.spawn(gateway.clone().watch_mask_overrides());
         background.spawn(gateway.clone().retry_mask_updates());
-        Self::process_packets_concurrent(gateway).await?;
+        let result = Self::process_packets_concurrent(gateway.clone(), stop).await;
+        background.shutdown().await;
+        tokio::task::spawn_blocking(move || gateway.finish_shutdown())
+            .await
+            .map_err(|err| Error::Io(std::io::Error::other(err)))??;
+        result
+    }
 
-        Ok(())
+    fn finish_shutdown(&self) -> Result<()> {
+        let mut rollback_error = None;
+        for (entry, restored) in self.pending_config.rollback_on_shutdown() {
+            if let Err(error) = restored {
+                error!(
+                    "Не удалось вернуть {} при остановке: {}",
+                    entry.target_path().display(),
+                    error
+                );
+                rollback_error = Some(error);
+            }
+        }
+        // Итератор удерживает блокировку сегмента DashMap. Освобождаем
+        // ее до удаления, а базу сохраняем после сбора всех счетчиков.
+        let ids: Vec<_> = self
+            .session_manager
+            .iter_sessions()
+            .map(|item| *item.key())
+            .collect();
+        for id in ids {
+            self.session_manager.remove_session(&id);
+        }
+        if let Some(db) = &self.client_db {
+            db.save()?;
+        }
+        rollback_error.map_or(Ok(()), |err| Err(Error::Io(err)))
     }
 
     pub(super) async fn retry_mask_updates(self: Arc<Self>) {

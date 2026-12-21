@@ -62,12 +62,8 @@ pub struct ServerArgs {
     #[arg(long, value_name = "NAME_OR_ID")]
     pub reset_device: Option<String>,
 
-    /// Management role to assign a client created with `--add-client`
-    /// (one of: user, viewer, admin; default: user). Elevating to
-    /// `viewer`/`admin` requires the client to already be device-bound,
-    /// so this only applies to already-bound clients re-added by name —
-    /// for a fresh client, add it first and elevate the role afterwards
-    /// once its device has enrolled.
+    /// Роль нового клиента при --add-client или --add-client-one-time.
+    /// По умолчанию user. Для viewer и admin нужен --device-pubkey.
     #[arg(long, value_name = "ROLE")]
     pub role: Option<String>,
 
@@ -145,7 +141,8 @@ pub struct ServerArgs {
     pub dry_run: bool,
 
     // ── Per-client QoS ─────────────────────────────────────────────────────────
-    /// Set QoS for a client (by name or ID). Use with --bw-up, --bw-down, --dscp.
+    /// Изменить указанные параметры QoS клиента. Ноль снимает лимит скорости,
+    /// --dscp off отключает маркировку. Остальные настройки сохраняются.
     #[arg(long, value_name = "NAME_OR_ID")]
     pub set_client_qos: Option<String>,
 
@@ -157,7 +154,7 @@ pub struct ServerArgs {
     #[arg(long, value_name = "BANDWIDTH")]
     pub bw_down: Option<String>,
 
-    /// DSCP traffic class name. Examples: EF, AF41, CS1, BE.
+    /// Класс DSCP (EF, AF41, CS1, BE, 0-63) или off.
     #[arg(long, value_name = "CLASS")]
     pub dscp: Option<String>,
 
@@ -358,6 +355,18 @@ impl AivpnServer {
         self.gateway.masked_exit_addr()
     }
 
+    /// API и шлюз работают с одной таблицей сессий.
+    #[cfg(all(feature = "management-api", unix))]
+    pub fn set_management_api(&mut self, config: crate::management_api::ServeConfig) {
+        self.gateway.management_api = Some(config);
+    }
+
+    /// Шлюз запустит прокси после назначения адреса туннелю.
+    #[cfg(feature = "dns")]
+    pub fn set_dns_proxy(&mut self, config: crate::dns_proxy::DnsProxyConfig) {
+        self.gateway.dns_config = Some(config);
+    }
+
     /// PHASE 3 (exit / chain-forward over masked transport): wire the
     /// masked pool-client exit route in place of the legacy chain forwarder.
     /// Must be called before `run()`. See `Gateway::set_masked_exit`.
@@ -426,6 +435,11 @@ impl AivpnServer {
     /// Run the server
     pub async fn run(self) -> Result<()> {
         self.gateway.run().await
+    }
+
+    /// При остановке дожидается снятия правил и записи статистики.
+    pub async fn run_until(self, stop: impl std::future::Future<Output = ()>) -> Result<()> {
+        self.gateway.run_until(stop).await
     }
 }
 

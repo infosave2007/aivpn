@@ -1,4 +1,5 @@
 """Внутренняя часть test-client-reconnect.sh. Запускается в отдельной сети."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -80,7 +81,7 @@ def check_route_cleanup(bin_dir, inside, env, handshakes, output, processes, pin
     print('SIGKILL: обход сервера и split сняты, чужой маршрут и default сохранены', flush=True)
 
 
-def check(bin_dir, masks, routes_only=False):
+def check(bin_dir, masks, routes_only=False, dns=False):
     links = json.loads(command('ip', '-j', 'link', capture_output=True).stdout)
     if [link['ifname'] for link in links] != ['lo'] or not Path('/etc/aivpn').is_dir():
         raise RuntimeError('Требуется одноразовый стенд test-client-reconnect.sh')
@@ -105,6 +106,11 @@ def check(bin_dir, masks, routes_only=False):
     common = ['--key-file', str(key), '--clients-db', './clients.json']
     if routes_only:
         Path('server.json').write_text('{"enable_nat": false}')
+        common += ['--config', 'server.json']
+    elif dns:
+        Path('server.json').write_text(json.dumps({
+            'dns': {'upstream_doh': 'https://127.0.0.1:9999/dns-query'}
+        }))
         common += ['--config', 'server.json']
     enroll = command(server, '--add-client', 'stand', '--server-ip', '192.0.2.1:19443',
                      *common, capture_output=True)
@@ -136,6 +142,17 @@ def check(bin_dir, masks, routes_only=False):
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
             wait_until(lambda: handshakes() >= 1 and ping(), 35, 'Нет начальной связи через VPN')
+            if dns:
+                # В этом пространстве имен нет других DNS-служб.
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                    try:
+                        probe.bind(('10.0.0.1', 53))
+                    except OSError as error:
+                        if error.errno != errno.EADDRINUSE:
+                            raise
+                    else:
+                        raise AssertionError('После запуска туннеля DNS-прокси не слушает порт 53')
+                print('DNS-прокси слушает VPN-адрес', flush=True)
             baseline = handshakes()
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
                 receiver.bind(('10.0.0.1', 9001))
@@ -167,6 +184,13 @@ def check(bin_dir, masks, routes_only=False):
             processes[1].terminate()
             assert processes[1].wait(timeout=10) == 0
             check_route_cleanup(bin_dir, inside, env, handshakes, client_log, processes, ping)
+            processes[0].terminate()
+            assert processes[0].wait(timeout=10) == 0, 'Сервер не завершился штатно'
+            stats = json.loads(Path('clients.json').read_text())['clients'][0]['stats']
+            assert stats['total_connections'] > 0 and stats['bytes_in'] > 0 and stats['bytes_out'] > 0, (
+                'После SIGTERM не сохранены счетчики короткой сессии'
+            )
+            print('При остановке сервера сохранены счетчики подключений и трафика')
         finally:
             for process in reversed(processes):
                 if process.poll() is None:
@@ -188,4 +212,5 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['upload']:
         upload()
     else:
-        check(Path(sys.argv[1]), Path(sys.argv[2]), routes_only=sys.argv[3:] == ['--routes-only'])
+        check(Path(sys.argv[1]), Path(sys.argv[2]), routes_only=sys.argv[3:] == ['--routes-only'],
+              dns=sys.argv[3:] == ['--dns'])

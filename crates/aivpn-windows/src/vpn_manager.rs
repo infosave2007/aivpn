@@ -15,7 +15,7 @@ use std::process::Child;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 const FIREWALL_CLEAR_TIMEOUT: Duration = Duration::from_secs(15);
 
 // Системные утилиты Windows могут писать в тот же канал в локальной кодировке.
@@ -814,11 +814,12 @@ impl VpnManager {
     /// до успешного завершения команды для повторной попытки после сбоя.
     #[cfg(windows)]
     fn run_kill_switch_clear(binary: &std::path::Path) -> bool {
-        match aivpn_client::classic_windows::clear(binary) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(Self::kill_switch_marker_path());
-                true
-            }
+        let marker = Self::kill_switch_marker_path();
+        let owner = std::fs::read(&marker).ok();
+        match aivpn_client::classic_windows::clear(binary)
+            .and_then(|()| remove_matching_marker(&marker, owner.as_deref()))
+        {
+            Ok(()) => true,
             Err(error) => {
                 gui_log(&format!("kill-switch clear failed: {error}"));
                 false
@@ -831,12 +832,6 @@ impl VpnManager {
         let mut cmd = std::process::Command::new(binary);
         cmd.env_remove("AIVPN_ADMIN_LISTEN");
         cmd.args(["cli", "kill-switch", "clear"]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
         let marker = Self::kill_switch_marker_path();
         if let Err(error) = clear_firewall_and_marker(&mut cmd, &marker, FIREWALL_CLEAR_TIMEOUT) {
             gui_log(&format!("kill-switch clear failed: {error}"));
@@ -947,7 +942,12 @@ impl VpnManager {
             match child.wait() {
                 Ok(status) if status.success() => {
                     self.kill_switch_active = false;
-                    let _ = std::fs::remove_file(Self::kill_switch_marker_path());
+                    if let Err(error) = remove_matching_marker(
+                        &Self::kill_switch_marker_path(),
+                        Some(child.id().to_string().as_bytes()),
+                    ) {
+                        gui_log(&format!("kill-switch marker cleanup failed: {error}"));
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -1647,8 +1647,19 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// За время ожидания завершения процесса маркер мог перейти новому клиенту.
+fn remove_matching_marker(marker: &std::path::Path, owner: Option<&[u8]>) -> std::io::Result<()> {
+    let Some(owner) = owner else { return Ok(()) };
+    match std::fs::read(marker) {
+        Ok(current) if current == owner => std::fs::remove_file(marker),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Удаляем маркер только после подтвержденной очистки. Таймаут сохраняет его для восстановления.
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 fn clear_firewall_and_marker(
     command: &mut Command,
     marker: &std::path::Path,
@@ -1660,26 +1671,13 @@ fn clear_firewall_and_marker(
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
-                if std::fs::read(marker).ok() == previous_marker && previous_marker.is_some() {
-                    std::fs::remove_file(marker)?;
-                }
-                return Ok(());
+                return remove_matching_marker(marker, previous_marker.as_deref());
             }
             Ok(Some(status)) => return Err(std::io::Error::other(format!("exit {status}"))),
             Ok(None) if started.elapsed() < timeout => {
                 std::thread::sleep(Duration::from_millis(20))
             }
             result => {
-                #[cfg(windows)]
-                {
-                    let mut terminate = Command::new("taskkill");
-                    terminate.args(["/PID", &child.id().to_string(), "/T", "/F"]);
-                    {
-                        use std::os::windows::process::CommandExt;
-                        terminate.creation_flags(0x08000000);
-                    }
-                    let _ = terminate.status();
-                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(result.err().unwrap_or_else(|| {
@@ -1688,6 +1686,19 @@ fn clear_firewall_and_marker(
             }
         }
     }
+}
+
+#[test]
+fn successful_exit_keeps_the_marker_of_another_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("active");
+    std::fs::write(&marker, b"102").unwrap();
+    remove_matching_marker(&marker, Some(b"101")).unwrap();
+    remove_matching_marker(&marker, None).unwrap();
+    assert_eq!(std::fs::read(&marker).unwrap(), b"102");
+    remove_matching_marker(&marker, Some(b"102")).unwrap();
+    assert!(!marker.exists());
+    remove_matching_marker(&marker, Some(b"102")).unwrap();
 }
 
 #[cfg(all(test, unix))]

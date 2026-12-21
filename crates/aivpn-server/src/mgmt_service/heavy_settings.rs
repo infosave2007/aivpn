@@ -204,6 +204,9 @@ pub fn apply_heavy(
     // associate a token with another request's file contents, and the timeout
     // sweeper can restore a superseded value between rename and begin().
     let mutation_guard = manager.lock_mutation();
+    if mutation_guard.stopping {
+        return Err(MgmtError::Unavailable("Server is stopping".into()));
+    }
 
     let resolved = match resolve_heavy_setting(ctx, &setting) {
         Ok(r) => r,
@@ -313,6 +316,23 @@ pub fn confirm_config(ctx: &MgmtCtx, token: &str) -> Result<PendingConfig, MgmtE
 mod tests {
     use super::*;
     use crate::mgmt_service::test_support::*;
+
+    #[test]
+    fn stopping_gateway_refuses_new_unconfirmed_changes() {
+        let (dir, db) = test_db();
+        let pending = PendingConfigManager::new();
+        let ctx = ctx_with_pending(&db, dir.path(), &pending);
+        assert!(pending.rollback_on_shutdown().is_empty());
+        let result = apply_heavy(
+            &ctx,
+            HeavySetting::ActiveMask {
+                client: "test".into(),
+                mask: "test".into(),
+            },
+            Instant::now(),
+        );
+        assert!(matches!(result, Err(MgmtError::Unavailable(_))));
+    }
 
     #[test]
     fn apply_heavy_returns_token_and_confirm_succeeds() {

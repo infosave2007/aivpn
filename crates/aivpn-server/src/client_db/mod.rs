@@ -26,6 +26,7 @@ pub use merge::*;
 /// Все параметры новой записи сохраняются одной транзакцией.
 #[derive(Debug, Default)]
 pub(crate) struct CreateClientOptions {
+    pub device_pubkey: Option<[u8; 32]>,
     pub one_time: bool,
     pub expires_at: Option<DateTime<Utc>>,
     pub role: ClientRole,
@@ -278,18 +279,37 @@ impl ClientDatabase {
         self.add_client_inner(name, None)
     }
 
+    /// Роль и привязка устройства вступают в силу вместе с созданием клиента.
+    pub fn add_client_with_role(
+        &self,
+        name: &str,
+        one_time: bool,
+        device_pubkey: Option<[u8; 32]>,
+        role: ClientRole,
+    ) -> Result<ClientConfig> {
+        self.add_client_with_options(
+            name,
+            CreateClientOptions {
+                one_time,
+                device_pubkey,
+                role,
+                ..Default::default()
+            },
+        )
+    }
+
     pub(crate) fn add_client_with_options(
         &self,
         name: &str,
         options: CreateClientOptions,
     ) -> Result<ClientConfig> {
         self.with_mutation(|data| {
-            if options.role != ClientRole::User {
+            if options.role != ClientRole::User && options.device_pubkey.is_none() {
                 return Err(Error::Session(
                     "elevated role requires device binding".into(),
                 ));
             }
-            self.insert_client(data, name, None, options.one_time)?;
+            self.insert_client(data, name, options.device_pubkey, options.one_time)?;
             let client = data.clients.last_mut().expect("client just inserted");
             client.expires_at = options.expires_at;
             client.qos = options.qos;
@@ -325,6 +345,9 @@ impl ClientDatabase {
         device_pubkey: Option<[u8; 32]>,
         one_time: bool,
     ) -> Result<ClientConfig> {
+        if name.trim().is_empty() {
+            return Err(Error::Session("Client name must not be empty".into()));
+        }
         if data.clients.iter().any(|c| c.name == name && !c.deleted) {
             return Err(Error::Session(format!("Client '{}' already exists", name)));
         }
@@ -403,7 +426,7 @@ impl ClientDatabase {
             let client = data
                 .clients
                 .iter_mut()
-                .find(|c| c.id == client_id)
+                .find(|c| c.id == client_id && !c.deleted)
                 .ok_or_else(|| Error::Session(format!("Client '{}' not found", client_id)))?;
 
             let enforce = client.one_time || client.role != ClientRole::User;
@@ -445,7 +468,7 @@ impl ClientDatabase {
             let client = data
                 .clients
                 .iter_mut()
-                .find(|c| c.id == client_id)
+                .find(|c| c.id == client_id && !c.deleted)
                 .ok_or_else(|| Error::Session(format!("Client '{}' not found", client_id)))?;
             client.device_pubkey = None;
             client.one_time = true;
@@ -548,7 +571,7 @@ impl ClientDatabase {
     pub fn record_handshake(&self, client_id: &str) {
         let mut data = self.data.write();
         if let Some(client) = data.clients.iter_mut().find(|c| c.id == client_id) {
-            client.stats.total_connections += 1;
+            client.stats.total_connections = client.stats.total_connections.saturating_add(1);
             client.stats.last_handshake = Some(Utc::now());
             client.stats.last_connected = Some(Utc::now());
         }
@@ -558,8 +581,8 @@ impl ClientDatabase {
     pub fn record_traffic(&self, client_id: &str, bytes_in: u64, bytes_out: u64) {
         let mut data = self.data.write();
         if let Some(client) = data.clients.iter_mut().find(|c| c.id == client_id) {
-            client.stats.bytes_in += bytes_in;
-            client.stats.bytes_out += bytes_out;
+            client.stats.bytes_in = client.stats.bytes_in.saturating_add(bytes_in);
+            client.stats.bytes_out = client.stats.bytes_out.saturating_add(bytes_out);
             client.stats.last_connected = Some(Utc::now());
         }
     }
@@ -702,22 +725,49 @@ impl ClientDatabase {
         })
     }
 
-    /// Update QoS settings for a specific client.
+    /// Полная замена настроек QoS.
     pub fn set_client_qos(&self, client_id: &str, qos: crate::qos::ClientQos) -> Result<()> {
-        let client_id = client_id.to_string();
+        self.update_client(
+            client_id,
+            UpdateClientParams {
+                qos: Some(Some(qos)),
+                ..Default::default()
+            },
+        )
+        .map(|_| ())
+    }
+
+    /// CLI меняет только переданные поля. Читаем текущие лимиты под той же
+    /// блокировкой, что и запись, чтобы не потерять параллельную правку.
+    pub fn patch_client_qos(
+        &self,
+        client_id: &str,
+        up: Option<u64>,
+        down: Option<u64>,
+        dscp: Option<Option<u8>>,
+        priority: Option<u8>,
+    ) -> Result<crate::qos::ClientQos> {
         self.with_mutation(|data| {
-            match data
+            let client = data
                 .clients
                 .iter_mut()
                 .find(|c| c.id == client_id && !c.deleted)
-            {
-                Some(client) => {
-                    client.qos = Some(qos);
-                    client.updated_at = Some(Utc::now());
-                    Ok(())
-                }
-                None => Err(Error::Session(format!("Client '{}' not found", client_id))),
+                .ok_or_else(|| Error::Session(format!("Client '{}' not found", client_id)))?;
+            let qos = client.qos.get_or_insert_with(Default::default);
+            if let Some(value) = up {
+                qos.bandwidth_limit_up = (value != 0).then_some(value);
             }
+            if let Some(value) = down {
+                qos.bandwidth_limit_down = (value != 0).then_some(value);
+            }
+            if let Some(value) = dscp {
+                qos.dscp_class = value;
+            }
+            if let Some(value) = priority {
+                qos.priority = Some(value);
+            }
+            client.updated_at = Some(Utc::now());
+            Ok(qos.clone())
         })
     }
 }
@@ -1877,6 +1927,7 @@ mod tests {
                 "complete",
                 CreateClientOptions {
                     one_time: true,
+                    device_pubkey: None,
                     expires_at: Some(expires_at),
                     role: ClientRole::User,
                     qos: Some(crate::qos::ClientQos {
@@ -1919,6 +1970,19 @@ mod tests {
             );
             assert!(!db.enroll_device(&client.id, &[1; 32]).unwrap());
         }
+    }
+
+    #[test]
+    fn device_operations_do_not_modify_deleted_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clients.json");
+        let db = ClientDatabase::load(&path, test_network_config()).unwrap();
+        let client = db.add_client("removed").unwrap();
+        db.remove_client(&client.id).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(db.reset_device_binding(&client.id).is_err());
+        assert!(db.enroll_device(&client.id, &[7; 32]).is_err());
+        assert!(std::fs::read(&path).unwrap() == before);
     }
 
     #[test]

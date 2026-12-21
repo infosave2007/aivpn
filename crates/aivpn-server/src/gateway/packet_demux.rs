@@ -150,7 +150,11 @@ impl super::Gateway {
     /// Concurrent packet processing loop with shard workers.
     /// Packets for the same session stay on the same worker and preserve order,
     /// while different sessions can be processed in parallel.
-    pub(crate) async fn process_packets_concurrent(gateway: Arc<Self>) -> Result<()> {
+    pub(crate) async fn process_packets_concurrent(
+        gateway: Arc<Self>,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Result<()> {
+        tokio::pin!(stop);
         let socket = gateway.udp_socket.as_ref().unwrap().clone();
         let worker_count = Self::receive_worker_count();
         let queue_depth = 4096;
@@ -205,6 +209,10 @@ impl super::Gateway {
         let mut rates = crate::source_rates::UdpIngressRates::default();
         loop {
             let received = tokio::select! {
+                _ = &mut stop => {
+                    workers.shutdown().await;
+                    return Ok(());
+                }
                 payload = socket.decoded() => {
                     if let Some(packet) = payload {
                         let index = gateway.worker_index_for_packet(&packet.payload, packet.peer, worker_count);
