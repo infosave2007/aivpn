@@ -646,16 +646,7 @@ class AivpnService : VpnService() {
                         isEstablished = false
                         connectedAtMillis = 0L
                         if (manualDisconnect) break
-                        // 3f: an authenticated HandshakeReject is TERMINAL — the server
-                        // already proved it read our PSK-authenticated handshake and
-                        // refused this exact credential (one-time key used / expired /
-                        // disabled), so retrying can never succeed. Stop the loop instead
-                        // of backing off and hammering the server forever under the same
-                        // rejected credential (mirrors the FatalConfigException terminal-
-                        // stop path above — same `break` + `lastStatusText` + finally-block
-                        // terminal notification, just triggered by a polled JNI flag
-                        // instead of a typed exception, since the reject arrives async
-                        // over the wire rather than as a Kotlin-thrown error).
+                        // При окончательном отказе ждем явного действия пользователя.
                         val rejectReason = AivpnJni.handshakeRejectReason()
                         if (rejectReason >= 0) {
                             Log.e(TAG, "Handshake rejected by server (reason=$rejectReason) — not retrying")
@@ -776,7 +767,7 @@ class AivpnService : VpnService() {
     private class TransportPathException(message: String) : Exception(message)
     private class FatalConfigException(message: String) : Exception(message)
 
-    /** Причина терминального отказа: 1 - разовый ключ, 2 - срок, 3 - отключение, 4 - сертификат. */
+    /** Причины окончательного отказа сервера. */
     private fun handshakeRejectMessage(reason: Int): String = when (reason) {
         1 -> getString(R.string.status_handshake_reject_one_time_used)
         2 -> getString(R.string.status_handshake_reject_expired)

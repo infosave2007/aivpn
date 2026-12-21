@@ -586,13 +586,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.appGroupDefaults?.set(Int(streak), forKey: self.failStreakKey)
                 // User/OS-initiated stop: exit the loop immediately, no retry.
                 if self.isStopped { break }
-                // Terminal authenticated refusal (HandshakeReject): the server
-                // has already verified this peer's PSK proof and refused for a
-                // reason retrying can never fix (one-time key already used /
-                // expired / disabled — see aivpn_get_handshake_reject_reason()).
-                // Stop the reconnect loop immediately, same as a user stop,
-                // instead of burning the backoff budget hammering a refusal
-                // that will repeat identically on every attempt.
+                // Окончательный отказ требует ручного подключения.
                 if aivpn_handshake_was_rejected() != 0 {
                     self.appGroupDefaults?.set(Int(aivpn_get_handshake_reject_reason()), forKey: "tunnel_handshake_reject_reason")
                     self.appGroupDefaults?.synchronize()

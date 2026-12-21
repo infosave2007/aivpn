@@ -671,7 +671,7 @@ pub extern "system" fn Java_com_aivpn_client_AivpnJni_handshakeRejectReason(
     _env: JNIEnv,
     _class: JClass,
 ) -> jint {
-    if HANDSHAKE_REJECTED.swap(false, Ordering::Relaxed) {
+    if HANDSHAKE_REJECTED.swap(false, Ordering::Acquire) {
         HANDSHAKE_REJECT_REASON.load(Ordering::Relaxed) as jint
     } else {
         -1

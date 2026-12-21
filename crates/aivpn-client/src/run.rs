@@ -2035,13 +2035,7 @@ async fn run_inner(
                         break;
                     }
                     Err(e) => {
-                        // 3f: an authenticated HandshakeReject is a terminal,
-                        // PSK-proven refusal (one-time key already used /
-                        // expired / disabled) — retrying would only hammer
-                        // the server with a request it will refuse forever.
-                        // Stop the reconnect loop instead of backing off and
-                        // trying again, mirroring the clean-shutdown Ok(())
-                        // arm above (kill-switch deactivated, process exits).
+                        // Временная блокировка обрабатывается отдельно ниже.
                         if client.terminal_rejected() {
                             error!(
                                 "Handshake rejected by server: {} — not retrying",

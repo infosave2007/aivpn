@@ -500,9 +500,7 @@ pub static CERT_REJECTED: AtomicBool = AtomicBool::new(false);
 pub static HANDSHAKE_REJECTED: AtomicBool = AtomicBool::new(false);
 /// Временная блокировка не расходует попытки смены профиля.
 pub static ACCESS_PAUSED: AtomicBool = AtomicBool::new(false);
-/// Reason code accompanying `HANDSHAKE_REJECTED` (only meaningful once that
-/// flag is observed true). 1=one-time key already used, 2=client expired,
-/// 3=client disabled, 0=unspecified — see `ControlPayload::HandshakeReject`.
+/// Причина окончательного отказа. Временная блокировка передается отдельно.
 pub static HANDSHAKE_REJECT_REASON: AtomicU8 = AtomicU8::new(0);
 /// The base mask family this attempt requested (normalized via
 /// `base_mask_family`), set as soon as the initial mask is chosen —

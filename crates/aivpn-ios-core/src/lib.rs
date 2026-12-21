@@ -458,7 +458,7 @@ pub extern "C" fn aivpn_cert_was_rejected() -> libc::c_int {
 /// retrying (see `aivpn_get_handshake_reject_reason` for why).
 #[no_mangle]
 pub extern "C" fn aivpn_handshake_was_rejected() -> libc::c_int {
-    crate::ios_tunnel::HANDSHAKE_REJECTED.load(Ordering::Relaxed) as libc::c_int
+    crate::ios_tunnel::HANDSHAKE_REJECTED.load(Ordering::Acquire) as libc::c_int
 }
 
 #[no_mangle]
@@ -470,11 +470,7 @@ pub extern "C" fn aivpn_access_retry_seconds() -> libc::c_int {
     }
 }
 
-/// Reason code for the most recent `HandshakeReject` (only meaningful when
-/// `aivpn_handshake_was_rejected` returns non-zero). `0` = unspecified,
-/// `1` = one-time key already used, `2` = client expired, `3` = client
-/// disabled — matches `ControlPayload::HandshakeReject`'s `reason` field in
-/// aivpn-common's protocol.rs.
+/// Код окончательного отказа. Временная блокировка передается отдельно.
 #[no_mangle]
 pub extern "C" fn aivpn_get_handshake_reject_reason() -> libc::c_int {
     crate::ios_tunnel::HANDSHAKE_REJECT_REASON.load(Ordering::Relaxed) as libc::c_int

@@ -155,11 +155,16 @@ impl HandshakeAttempt<'_> {
 
 impl Drop for HandshakeAttempt<'_> {
     fn drop(&mut self) {
-        if !self.completed
-            && !self.session.stop_requested.load(Ordering::SeqCst)
-            && !HANDSHAKE_REJECTED.load(Ordering::Relaxed)
-            && !ACCESS_PAUSED.load(Ordering::Relaxed)
-        {
+        if self.completed {
+            return;
+        }
+        if HANDSHAKE_REJECTED.load(Ordering::Acquire) || ACCESS_PAUSED.load(Ordering::Relaxed) {
+            // Отказ в доступе не означает сбой сети. Платформа пропускает
+            // запись результата, если семейство этой попытки не задано.
+            *ATTEMPTED_MASK_FAMILY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        } else if !self.session.stop_requested.load(Ordering::SeqCst) {
             let _ = HANDSHAKE_FAIL_STREAK.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 Some(n.saturating_add(1))
             });
@@ -638,7 +643,7 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                                     // flag and then reads the reason, so publishing the
                                     // flag first could expose a stale reason.
                                     HANDSHAKE_REJECT_REASON.store(reason, Ordering::Relaxed);
-                                    HANDSHAKE_REJECTED.store(true, Ordering::Relaxed);
+                                    HANDSHAKE_REJECTED.store(true, Ordering::Release);
                                     return Err(Error::Session(format!(
                                         "HandshakeReject: reason={reason}"
                                     )));
@@ -2020,7 +2025,7 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                                         reason
                                     );
                                     HANDSHAKE_REJECT_REASON.store(reason, Ordering::Relaxed);
-                                    HANDSHAKE_REJECTED.store(true, Ordering::Relaxed);
+                                    HANDSHAKE_REJECTED.store(true, Ordering::Release);
                                     stop_data_plane(&tun, &mut tun_reader_task, &mut upload_sender_task).await;
                                     return Err(Error::Session(format!(
                                         "HandshakeReject: reason={reason}"
@@ -2654,6 +2659,19 @@ mod keepalive_tests {
         session.stop_requested.store(true, Ordering::SeqCst);
         drop(attempt);
         assert_eq!(HANDSHAKE_FAIL_STREAK.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn access_suspension_does_not_report_a_network_failure() {
+        let session = SessionRuntime::new();
+        *ATTEMPTED_MASK_FAMILY.lock().unwrap() = Some("test".into());
+        ACCESS_PAUSED.store(true, Ordering::Relaxed);
+        drop(HandshakeAttempt {
+            session: &session,
+            completed: false,
+        });
+        ACCESS_PAUSED.store(false, Ordering::Relaxed);
+        assert!(ATTEMPTED_MASK_FAMILY.lock().unwrap().is_none());
     }
 
     #[test]
