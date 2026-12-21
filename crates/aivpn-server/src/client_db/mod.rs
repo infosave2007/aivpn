@@ -1091,7 +1091,7 @@ fn write_and_sync(mut file: File, content: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn fsync_parent(dest: &Path) -> std::io::Result<()> {
+pub(crate) fn fsync_parent(dest: &Path) -> std::io::Result<()> {
     let dir = File::open(parent_dir(dest))?;
     dir.sync_all()
 }

@@ -238,24 +238,8 @@ pub fn apply_heavy(
             return Err(MgmtError::Internal(format!("mkdir failed: {}", e)));
         }
     }
-    // Unique (random-suffixed) temp name: two concurrent applies targeting
-    // the same file (REST and tunnel are independent transports) must not
-    // share one `<file>.tmp` — interleaved write/rename of a shared name
-    // can rename the OTHER writer's half-written content into place.
-    // Mirrors `backup.rs`'s randomized temp-file pattern.
-    if let Err(e) =
-        crate::client_db::write_bytes_atomic(&resolved.target_path, &resolved.new_content)
-    {
-        audit(
-            ctx,
-            "ConfigApply",
-            &resolved.descriptor,
-            &format!("failed: write: {}", e),
-        );
-        return Err(MgmtError::Internal(format!("write failed: {}", e)));
-    }
     let token = generate_token();
-    manager.begin_locked(
+    if let Err(error) = manager.apply_locked(
         PendingConfig::begin(
             token.clone(),
             resolved.target_path,
@@ -264,8 +248,17 @@ pub fn apply_heavy(
             now,
             PENDING_CONFIG_TIMEOUT,
         ),
+        &resolved.new_content,
         &mutation_guard,
-    );
+    ) {
+        audit(
+            ctx,
+            "ConfigApply",
+            &resolved.descriptor,
+            &format!("failed: write: {error}"),
+        );
+        return Err(MgmtError::Internal(format!("write failed: {error}")));
+    }
 
     audit(
         ctx,
@@ -295,7 +288,10 @@ pub fn confirm_config(ctx: &MgmtCtx, token: &str) -> Result<PendingConfig, MgmtE
     let manager = ctx.pending_config.ok_or_else(|| {
         MgmtError::Internal("pending-config manager not configured on this node".into())
     })?;
-    match manager.confirm_and_take(token) {
+    match manager
+        .try_confirm(token)
+        .map_err(|error| MgmtError::Internal(format!("confirmation failed: {error}")))?
+    {
         Some(confirmed) => {
             audit(ctx, "ConfigConfirm", token, "ok");
             Ok(confirmed)

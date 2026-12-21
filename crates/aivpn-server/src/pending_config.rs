@@ -13,6 +13,9 @@
 //! Менеджер удерживает блокировку от начала записи до регистрации отката.
 //! По таймауту и при штатной остановке он восстанавливает прежнее содержимое.
 
+mod journal;
+pub use journal::{recover_mask_trials, recover_trial};
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -38,6 +41,7 @@ pub struct PendingConfig {
     descriptor: String,
     expires_at: Instant,
     confirmed: bool,
+    trial: Option<journal::Trial>,
 }
 
 impl PendingConfig {
@@ -60,6 +64,7 @@ impl PendingConfig {
             descriptor,
             expires_at: now + timeout,
             confirmed: false,
+            trial: None,
         }
     }
 
@@ -137,6 +142,29 @@ impl PendingConfigManager {
         self.mutation_lock.lock()
     }
 
+    pub(crate) fn apply_locked(
+        &self,
+        mut pending: PendingConfig,
+        bytes: &[u8],
+        guard: &MutexGuard<'_, MutationState>,
+    ) -> std::io::Result<()> {
+        let active = self
+            .inner
+            .iter()
+            .find(|e| e.target_path == pending.target_path)
+            .map(|e| e.value().clone());
+        let original = active.as_ref().unwrap_or(&pending).rollback_value();
+        pending.trial = Some(journal::Trial::apply(
+            &pending.target_path,
+            original,
+            pending.rollback_value(),
+            bytes,
+            active.as_ref().and_then(|p| p.trial.as_ref()),
+        )?);
+        self.begin_locked(pending, guard);
+        Ok(())
+    }
+
     /// Register a newly-applied heavy change.
     ///
     /// **Supersedes any existing unconfirmed entry for the SAME
@@ -205,10 +233,27 @@ impl PendingConfigManager {
     /// must not take an unrelated, still-pending `server.json` exit-node
     /// change live).
     pub fn confirm_and_take(&self, token: &str) -> Option<PendingConfig> {
-        let _guard = self.lock_mutation();
-        self.inner
-            .remove_if(token, |_, pending| !pending.is_expired(Instant::now()))
-            .map(|(_, pending)| pending)
+        self.try_confirm(token).ok().flatten()
+    }
+
+    pub(crate) fn try_confirm(&self, token: &str) -> std::io::Result<Option<PendingConfig>> {
+        let guard = self.lock_mutation();
+        if guard.stopping {
+            return Ok(None);
+        }
+        if let Some(entry) = self.inner.get(token) {
+            if entry.is_expired(Instant::now()) {
+                return Ok(None);
+            }
+            if let Some(trial) = &entry.trial {
+                trial.confirm(entry.target_path())?;
+            }
+        }
+        Ok(self.inner.remove(token).map(|(_, mut pending)| {
+            pending.trial = None;
+            pending.confirm();
+            pending
+        }))
     }
 
     /// Неудачный откат остается в очереди и повторяется на следующем проходе.
@@ -240,15 +285,19 @@ impl PendingConfigManager {
         entries
             .into_iter()
             .map(|pending| {
-                let result = match pending.rollback_value() {
-                    Some(bytes) => {
-                        crate::client_db::write_bytes_atomic(pending.target_path(), bytes)
-                            .map_err(std::io::Error::other)
+                let result = if pending.trial.is_some() {
+                    journal::restore(pending.target_path())
+                } else {
+                    match pending.rollback_value() {
+                        Some(bytes) => {
+                            crate::client_db::write_bytes_atomic(pending.target_path(), bytes)
+                                .map_err(std::io::Error::other)
+                        }
+                        None => match std::fs::remove_file(pending.target_path()) {
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                            result => result,
+                        },
                     }
-                    None => match std::fs::remove_file(pending.target_path()) {
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                        result => result,
-                    },
                 };
                 if result.is_err() {
                     self.inner.insert(pending.token.clone(), pending.clone());
