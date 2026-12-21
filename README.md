@@ -325,6 +325,16 @@ aivpn-server --add-client "Admin Phone" --role admin --device-pubkey "$DEVICE_PU
 
 Other management commands: `--list-clients`, `--show-client`, `--remove-client`, `--enable-client`/`--disable-client`, `--reset-device`.
 
+#### Traffic priority
+
+```bash
+aivpn-server --set-client-qos "Alice Phone" --priority 1 --clients-db /etc/aivpn/clients.json
+```
+
+The client page in the web panel offers the same setting. Values `1`, `0` and `2` select high, normal and low priority. When clients continuously compete for a TUN queue, each gets 4, 2 or 1 shares by byte count respectively. Upload and download are scheduled independently. Each client shares one allowance across IPv4 and IPv6. Idle clients leave their shares available to others. Bandwidth limits still apply.
+
+With all priorities set to normal, queues retain their original ordering. Enabling priorities routes client traffic through the shared userspace scheduler, which can increase CPU usage on servers with kernel acceleration. Queues are bounded and may drop packets under overload. Priority cannot guarantee throughput on an external link. Changes take effect when the server next syncs the client database.
+
 ---
 
 ### Client — Linux
