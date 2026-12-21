@@ -1731,11 +1731,21 @@ class AivpnService : VpnService() {
         val excludedIPs = if (splitEnabled) resolveDomainExclusions() else emptyList()
         currentCoroutineContext().ensureActive()
         val excludedNames = excludedIPs.map { it.hostAddress ?: "" }.toSet()
-        val allowedApps = if (splitEnabled) SecureStorage.loadAllowedApps(this).toSet() else emptySet()
+        val selectedApps = if (splitEnabled) SecureStorage.loadAllowedApps(this).toSet() else emptySet()
         synchronized(tunLock) {
             if (!current() || manualDisconnect || !isServiceActive || instance !== this) {
                 throw CancellationException("Настройка завершенного VPN отменена")
             }
+            // Повторно проверяем список и при переиспользовании TUN.
+            val builder = Builder()
+            val allowedApps = resolveTunnelApps(selectedApps) { pkg ->
+                try {
+                    builder.addAllowedApplication(pkg)
+                    true
+                } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+                    false
+                }
+            } ?: throw FatalConfigException(getString(R.string.status_split_apps_unavailable))
             val previous = vpnInterface
             if (previous != null) {
                 if (!replaceTun && currentTunMtu == tunMtu && currentTunAddress == tunAddress4 &&
@@ -1769,7 +1779,7 @@ class AivpnService : VpnService() {
                 // setBlocking(false): Rust uses epoll/AsyncFd on the raw fd.
                 // allowBypass() is intentionally NOT called — default behaviour
                 // prevents any app from bypassing the VPN tunnel.
-                val b = Builder()
+                val b = builder
                     .setSession("AIVPN")
                     .addAddress(tunAddress4, tunPrefixLen)
                     .setMtu(tunMtu)
@@ -1798,13 +1808,6 @@ class AivpnService : VpnService() {
                     if (!includeIpv6 && dns.contains(':')) continue
                     try { b.addDnsServer(dns) } catch (e: Exception) {
                         Log.w(TAG, "Skipping invalid DNS server: $dns")
-                    }
-                }
-                for (pkg in allowedApps) {
-                    try {
-                        b.addAllowedApplication(pkg)
-                    } catch (_: Exception) {
-                        // Package may have been uninstalled — skip silently
                     }
                 }
                 return b
