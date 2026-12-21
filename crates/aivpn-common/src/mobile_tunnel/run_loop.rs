@@ -121,10 +121,17 @@ fn resolve_direct_destination<P: PlatformIo>(
     async move {
         let mut addresses: Vec<_> = tokio::time::timeout(Duration::from_secs(5), lookup)
             .await
-            .map_err(|_| Error::Session("DNS lookup timeout (5 s)".into()))??;
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "DNS lookup timeout (5 s)")
+            })?
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, e))?;
         addresses.sort_by_key(|address| address.is_ipv6());
-        crate::dns_candidates::select(&endpoint, addresses)
-            .ok_or_else(|| Error::Session("Cannot resolve server host".into()))
+        crate::dns_candidates::select(&endpoint, addresses).ok_or_else(|| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "Cannot resolve server host",
+            ))
+        })
     }
 }
 
@@ -567,7 +574,11 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
         if now >= handshake_deadline {
             // Feed the resilience net: a timeout here is the signature of an
             // unmatchable handshake mask (tag mismatch server-side is silent).
-            return Err(Error::Session("Handshake timeout (10 s)".into()));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Handshake timeout (10 s)",
+            )
+            .into());
         }
 
         let retry = time::sleep_until(handshake_start + handshake_retry.next_at());
@@ -692,7 +703,7 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                     return Ok(());
                 }
                 if handshake_retry.expired(handshake_start.elapsed()) {
-                    return Err(Error::Session("Handshake timeout (10 s)".into()));
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Handshake timeout (10 s)").into());
                 }
                 // Повтор не меняет соединение и не сбрасывает счетчик.
                 let obf_pub = obfuscate_client_eph_pub(&keypair, &server_key);
@@ -1290,7 +1301,7 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                         return Err(Error::Io(e));
                     }
                 };
-                log::debug!("aivpn: udp.recv() → {} bytes", n);
+                log::trace!("aivpn: udp.recv() → {} bytes", n);
                 if transition_recv_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     transition_recv_deadline = None;
                     transition_grace_hard = None;
@@ -1319,7 +1330,7 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                         Some(decoded)
                     }
                     Err(e) => {
-                        log::debug!("aivpn: decode failed (primary keys): {}", e);
+                        log::trace!("aivpn: decode failed (primary keys): {}", e);
                         if let Some(fallback_keys) = transition_recv_keys.as_ref() {
                             let r = decode_transition_downlink(
                                 &udp_buf[..n],
@@ -1331,7 +1342,7 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                                 pending_upload_keys.is_some(),
                             );
                             if r.is_err() {
-                                log::debug!("aivpn: decode failed (fallback keys) — packet dropped");
+                                log::trace!("aivpn: decode failed (fallback keys) — packet dropped");
                             }
                             r.ok()
                         } else {
@@ -1380,7 +1391,11 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                     // traffic (keepalive-acks, KeyRotate retransmits) must not
                     // mask a dead data downlink.
                     last_rx = Instant::now();
-                    log::debug!("aivpn: decoded inner_type={:?} payload={} bytes",
+                    if !session.verified_downlink.load(Ordering::Relaxed) {
+                        session.verified_downlink.store(true, Ordering::Relaxed);
+                        platform.verified_downlink();
+                    }
+                    log::trace!("aivpn: decoded inner_type={:?} payload={} bytes",
                         decoded.header.inner_type, decoded.payload.len());
                     if decoded.header.inner_type == InnerType::Data && !decoded.payload.is_empty() {
                         // Same reasoning as the UDP-recv error path: abort both
@@ -1413,7 +1428,7 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                             *LAST_GOOD_MASK.lock().unwrap_or_else(|e| e.into_inner()) =
                                 Some(handshake_mask.clone());
                         }
-                        log::debug!("aivpn: wrote {} bytes to TUN (rx total={})",
+                        log::trace!("aivpn: wrote {} bytes to TUN (rx total={})",
                             decoded.payload.len(),
                             session.download_bytes.load(Ordering::Relaxed));
                     }
@@ -2281,12 +2296,12 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                         wake_probe = None;
                     } else if tick_now >= deadline {
                         stop_data_plane(&tun, &mut tun_reader_task, &mut upload_sender_task).await;
-                        return Err(Error::Session(format!(
+                        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!(
                             "post-wake liveness probe: no RX for {:?} after a {:?} \
                              freeze/suspend gap — reconnecting",
                             last_rx.elapsed(),
                             gap,
-                        )));
+                        )).into());
                     }
                 }
                 if data_plane_proven || data_liveness.peer_supports_echo {
@@ -2304,7 +2319,7 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                         Action::Reconnect => {
                             stop_data_plane(&tun, &mut tun_reader_task, &mut upload_sender_task).await;
                             note_data_stall_and_maybe_explore(session_established);
-                            return Err(Error::Session("DATA liveness probes timed out".into()));
+                            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "DATA liveness probes timed out").into());
                         }
                         Action::Wait => {}
                     }
@@ -2317,9 +2332,7 @@ pub async fn run_tunnel_generic<P: PlatformIo>(
                         data_plane_proven,
                     );
                     stop_data_plane(&tun, &mut tun_reader_task, &mut upload_sender_task).await;
-                    return Err(Error::Session(
-                        format!("No RX for {:?} — reconnecting", silence)
-                    ));
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("No RX for {:?} — reconnecting", silence)).into());
                 }
             }
         }

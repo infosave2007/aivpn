@@ -174,6 +174,11 @@ impl AivpnApp {
                     self.vpn.release_managed_profile();
                     return Ok(());
                 }
+                if !active {
+                    aivpn_client::profile_editor::check_managed(
+                        &self.keys.selected_key().ok_or("Выберите профиль")?.key,
+                    )?;
+                }
                 let operation = if active {
                     Operation::Inspect
                 } else {

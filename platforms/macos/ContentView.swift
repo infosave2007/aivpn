@@ -227,6 +227,10 @@ struct ContentView: View {
                     .help(loc.t("add_key"))
                 }
 
+                #if PROFILE_EDITOR
+                BundleImport { key in vpn.addKey(name: "VPN", keyValue: key) }
+                    .disabled(vpn.isConnected || vpn.isConnecting)
+                #endif
                 if vpn.keys.isEmpty && !showKeyInput {
                     // Empty state — hidden while the add-key form is open, so the
                     // "Add First Key" button can't be clicked again instead of Save.
@@ -392,6 +396,11 @@ struct ContentView: View {
                         Spacer()
                     }
 
+                    #if PROFILE_EDITOR
+                    if let profile = vpn.selectedKey ?? vpn.keys.first {
+                        ProfileEditor(key: profile.keyValue).id(profile.id)
+                    }
+                    #endif
                     if proxyMode {
                         HStack(spacing: 4) {
                             Text(loc.t("proxy_port"))

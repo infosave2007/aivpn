@@ -56,7 +56,7 @@ pub use guarded_dns::resolve_with_route as resolve_dns_with_route;
 #[cfg(windows)]
 mod windows_guard;
 #[cfg(windows)]
-pub use windows_guard::InterfaceGuard;
+pub use windows_guard::{bind_interface, InterfaceGuard};
 #[cfg(target_os = "macos")]
 mod macos_guard;
 #[cfg(target_os = "macos")]
@@ -569,6 +569,21 @@ impl TransportConfig {
     }
 }
 
+/// Причина завершения попытки для выбранного пользователем транспорта.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AttemptFailure {
+    Unavailable { was_healthy: bool },
+    NetworkChanged,
+}
+
+/// Отдельный экземпляр принадлежит одному циклу подключения и одному профилю.
+pub trait ReconnectPolicy: Send + Sync {
+    fn use_registered_transport(&self) -> bool;
+    fn on_failure(&mut self, failure: AttemptFailure);
+}
+
+pub type DirectSessionTask = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
 /// Builds one kind of transport on demand.
 ///
 /// Registering a factory is the whole extension mechanism: a module that
@@ -588,6 +603,19 @@ pub trait TransportFactory: Send + Sync {
     /// build should contribute no strings to that build.
     fn display_name(&self) -> &str {
         self.name()
+    }
+
+    /// Сборка может выбирать транспорт заново перед каждой попыткой.
+    fn reconnect_policy(&self, _cfg: &TransportConfig) -> Result<Option<Box<dyn ReconnectPolicy>>> {
+        Ok(None)
+    }
+
+    /// Получен первый проверенный ответ VPN через открытый этой фабрикой путь.
+    fn confirmed(&self) {}
+
+    /// Задача живет ровно до завершения подтвержденной прямой сессии с этим TUN.
+    fn direct_session(&self, _interface: &str) -> Option<DirectSessionTask> {
+        None
     }
 
     /// Open a transport. `guard` must be applied to every socket the transport

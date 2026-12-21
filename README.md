@@ -40,9 +40,9 @@ crates/aivpn-common/     — shared crypto, protocol, mask profiles (no I/O)
 crates/aivpn-server/     — Linux-only VPN gateway and management CLI
 crates/aivpn-client/     — cross-platform VPN client (Linux / macOS / Windows)
 crates/aivpn-android-core/ — JNI bridge for Android (Rust → Kotlin via C FFI)
-crates/aivpn-ios-core/   — iOS Rust staticlib (C FFI), linked by PacketTunnelProvider
+crates/aivpn-ios-core/   - Rust library and C ABI for the iOS app and PacketTunnelProvider
 crates/aivpn-windows/    — Windows GUI (egui/eframe 0.31, includes CLI and service modes)
-crates/aivpn-linux/      - Linux GUI (Iced 0.14, wraps aivpn-client subprocess)
+crates/aivpn-linux/      - Linux GUI (Iced 0.14), launches its own executable in CLI mode
 platforms/android/       — Android Kotlin app (MVVM: MainViewModel + RecyclerView)
 platforms/ios/           — iOS SwiftUI app + NetworkExtension PacketTunnelProvider
 platforms/macos/         — macOS SwiftUI menu bar app + privileged helper daemon

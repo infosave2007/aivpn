@@ -7,7 +7,7 @@ license.workspace = true
 # Produces a C-compatible static library linked into the iOS Network Extension.
 [lib]
 name = "aivpn_core"
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "rlib"]
 
 [features]
 default = ["ssh-install"]

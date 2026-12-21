@@ -563,7 +563,8 @@ pub async fn run_upload_loop(
             _ = time::sleep_until(handshake_start + handshake_retry.next_at()), if !enc.data_ready() => {
                 let elapsed = handshake_start.elapsed();
                 if handshake_retry.expired(elapsed) {
-                    return Err(Error::Session("Handshake timeout (10 s)".into()));
+                    // Клиент учитывает таймаут независимо от того, какой из таймеров сработал первым.
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Handshake timeout (10 s)").into());
                 }
                 let encrypted = enc.encrypt_keepalive()?;
                 send_tolerant(transport.as_ref(), &encrypted, enc).await?;
@@ -1799,6 +1800,41 @@ mod tests {
             data_sent <= 8,
             "keepalive waited for {data_sent} data packets"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handshake_timeout_is_a_network_timeout_when_upload_finishes_first() {
+        struct WaitingForHandshake;
+        impl PacketEncryptor for WaitingForHandshake {
+            fn data_ready(&self) -> bool {
+                false
+            }
+            fn encrypt_data(&mut self, _: &[u8]) -> Result<Vec<u8>> {
+                unreachable!()
+            }
+            fn encrypt_control(&mut self, _: &ControlPayload) -> Result<Vec<u8>> {
+                unreachable!()
+            }
+            fn encrypt_keepalive(&mut self) -> Result<Vec<u8>> {
+                Ok(vec![2])
+            }
+            fn on_data_sent(&mut self, _: usize) {
+                unreachable!()
+            }
+        }
+
+        let transport: Arc<dyn DatagramTransport> = Arc::new(PendingDataTransport::default());
+        let (_sender, mut receiver) = mpsc::channel(1);
+        let result = run_upload_loop(
+            &mut receiver,
+            None,
+            &transport,
+            &mut WaitingForHandshake,
+            &UploadConfig::default(),
+            None,
+        )
+        .await;
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut));
     }
 
     /// Minimal `PacketEncryptor` test double: no real crypto, just tags each

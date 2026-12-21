@@ -190,6 +190,14 @@ impl App {
                         self.status = VpnStatus::Disconnected;
                         return Task::none();
                     }
+                    if !active {
+                        if let Some(key) = self.storage.selected_key() {
+                            if let Err(e) = aivpn_client::profile_editor::check_managed(&key.key) {
+                                self.status = VpnStatus::Error(e);
+                                return Task::none();
+                            }
+                        }
+                    }
                     let operation = if active {
                         Ok(Operation::Inspect)
                     } else {

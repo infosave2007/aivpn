@@ -305,15 +305,15 @@ pub async fn run_tunnel_android(
 
     // Open the alternative transport if one was configured. A build that
     // installed no factory has none to open and stays on direct UDP.
-    let alt_transport: Option<std::sync::Arc<dyn aivpn_common::transport::DatagramTransport>> =
-        build_alt_transport(
-            &vm,
-            &vpn_service,
-            transport_name,
-            transport_params_json,
-            runtime,
-        )
-        .await?;
+    let mut stop = crate::stop_generation().subscribe();
+    if aivpn_common::mobile_tunnel::STOP_PENDING.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(());
+    }
+    let alt_transport = tokio::select! {
+        biased;
+        _ = stop.changed() => return Ok(()),
+        result = build_alt_transport(&vm, &vpn_service, transport_name, transport_params_json, runtime) => result?,
+    };
 
     run_tunnel_generic(
         AndroidPlatform {
@@ -391,10 +391,7 @@ async fn build_alt_transport(
     let params = transport_params_json.unwrap_or_default().into_bytes();
     let cfg =
         aivpn_common::transport::TransportConfig::new(name, params).with_runtime_config(runtime);
-    let transport = registry
-        .open(&cfg, guard)
-        .await
-        .map_err(|e| Error::Session(format!("open alt transport: {e}")))?;
+    let transport = registry.open(&cfg, guard).await?;
     Ok(Some(transport))
 }
 

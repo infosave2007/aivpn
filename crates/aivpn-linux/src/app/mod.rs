@@ -1078,12 +1078,12 @@ pub struct App {
     child_handle: Arc<Mutex<Option<tokio::process::Child>>>,
     /// Extra settings section declared by an optional descriptor file. `None`
     /// in a public build, in which case none of this UI is rendered.
+    editor: Option<aivpn_client::profile_editor::Draft>,
+    editor_epoch: u64,
+    selected_transport: Option<aivpn_common::transport::TransportConfig>,
     ext_descriptor: Option<aivpn_common::ui_ext::Descriptor>,
     /// Live values of that section's fields, in declaration order.
     ext_values: Vec<(String, aivpn_common::ui_ext::FieldValue)>,
-    /// Transport the section selected, passed to the client process on the
-    /// next connect. `None` = the default transport.
-    ext_transport: Option<aivpn_common::transport::TransportConfig>,
     ext_open: bool,
     dialog: DialogMode,
     dlg_name: String,
@@ -1322,6 +1322,9 @@ impl App {
                 adopted_client,
                 adopted_reap_in_flight: false,
                 child_handle: Arc::new(Mutex::new(None)),
+                editor: None,
+                editor_epoch: 0,
+                selected_transport: None,
                 ext_descriptor: {
                     let d = aivpn_common::ui_ext::load_default();
                     if d.is_some() {
@@ -1330,7 +1333,6 @@ impl App {
                     d
                 },
                 ext_values: Vec::new(),
-                ext_transport: None,
                 ext_open: false,
                 dialog: DialogMode::None,
                 dlg_name: String::new(),
@@ -1654,6 +1656,11 @@ impl App {
                     | Message::BootstrapTelegramChatChanged(_)
                     | Message::BootstrapGithubChanged(_)
                     | Message::ServerSigningKeyChanged(_)
+                    | Message::EditorAdd
+                    | Message::EditorChosen(..)
+                    | Message::EditorImport(..)
+                    | Message::EditorSave
+                    | Message::EditorFile(..)
                     | Message::ExtApply
                     | Message::ExtToggleChanged(..)
                     | Message::ExtTextChanged(..)
@@ -1692,6 +1699,8 @@ impl App {
             Message::CancelRemoveProfile => self.pending_remove = None,
             Message::ConfirmRemoveProfile => {
                 if let Some(idx) = self.pending_remove.take() {
+                    self.ext_open = false;
+                    self.ext_values.clear();
                     if let Err(error) = self.storage.remove(idx) {
                         self.show_storage_error(error);
                     }
@@ -1757,6 +1766,13 @@ impl App {
                 self.disconnect_requested = false;
                 if let Some(k) = self.storage.selected_key() {
                     let key = k.key.clone();
+                    self.selected_transport = match aivpn_client::profile_editor::selected(&key) {
+                        Ok(saved) => saved,
+                        Err(e) => {
+                            self.status = VpnStatus::Error(e);
+                            return Task::none();
+                        }
+                    };
                     self.invalidate_session_views();
                     // Kill any existing child before starting a new connection to
                     // avoid leaking a zombie VPN process when the user reconnects.
@@ -2102,6 +2118,10 @@ impl App {
             }
             Message::SelectProfile(idx) => {
                 if idx < self.storage.keys.len() {
+                    if self.storage.selected != Some(idx) {
+                        self.ext_open = false;
+                        self.ext_values.clear();
+                    }
                     if let Err(error) = self.storage.select(idx) {
                         self.show_storage_error(error);
                     }
@@ -2175,6 +2195,12 @@ impl App {
                                 if let Some(previous) = self.storage.keys.get(idx) {
                                     conn_key.exclude_routes = previous.exclude_routes.clone();
                                     conn_key.proxy_listen = previous.proxy_listen.clone();
+                                    if conn_key.key == previous.key {
+                                        conn_key.extension = previous.extension.clone();
+                                    } else {
+                                        self.ext_open = false;
+                                        self.ext_values.clear();
+                                    }
                                 }
                                 if let Err(error) = self.storage.update(idx, conn_key) {
                                     self.dlg_error = Some(error);
@@ -2291,10 +2317,112 @@ impl App {
             // Generic handling: the GUI mutates whatever field the descriptor
             // declared and hands the whole set back on apply. It never
             // interprets a key, a label or a value.
+            Message::EditorAdd => {
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .pick_file()
+                            .await
+                            .map(|f| f.path().to_owned())
+                    },
+                    Message::EditorChosen,
+                );
+            }
+            Message::EditorChosen(path) => {
+                if let (Some(editor), Some(path)) =
+                    (aivpn_client::profile_editor::installed(), path)
+                {
+                    let result = editor.import(&path).and_then(|key| {
+                        let mut profile = ConnectionKey::from_key_string(String::new(), key)?;
+                        profile.name = profile.server_addr.clone();
+                        let normalize =
+                            |s: &str| s.trim().trim_start_matches("aivpn://").to_owned();
+                        if let Some(i) = self
+                            .storage
+                            .keys
+                            .iter()
+                            .position(|k| normalize(&k.key) == normalize(&profile.key))
+                        {
+                            self.storage.select(i)?;
+                        } else {
+                            self.storage.add(profile)?;
+                            self.storage.select(self.storage.keys.len() - 1)?;
+                        }
+                        self.ext_values.clear();
+                        self.ext_open = false;
+                        self.editor = self
+                            .storage
+                            .selected_key()
+                            .map(|k| aivpn_client::profile_editor::Draft::open(editor, &k.key));
+                        Ok(())
+                    });
+                    if let Err(e) = result {
+                        self.show_storage_error(e);
+                    }
+                }
+            }
+            Message::EditorOpen => {
+                self.editor_epoch = self.editor_epoch.wrapping_add(1);
+                if let (Some(editor), Some(profile)) = (
+                    aivpn_client::profile_editor::installed(),
+                    self.storage.selected_key(),
+                ) {
+                    self.editor = if self
+                        .editor
+                        .as_ref()
+                        .is_some_and(|d| d.matches(&profile.key))
+                    {
+                        None
+                    } else {
+                        Some(aivpn_client::profile_editor::Draft::open(
+                            editor,
+                            &profile.key,
+                        ))
+                    };
+                }
+            }
+            Message::EditorMode(mode) => {
+                if let Some(d) = &mut self.editor {
+                    d.settings.mode = mode;
+                }
+            }
+            Message::EditorAttempts(n) => {
+                if let Some(d) = &mut self.editor {
+                    d.settings.attempts = n;
+                }
+            }
+            Message::EditorUpdates(on) => {
+                if let Some(d) = &mut self.editor {
+                    d.settings.updates = on;
+                }
+            }
+            Message::EditorImport(update) => {
+                self.editor_epoch = self.editor_epoch.wrapping_add(1);
+                let epoch = self.editor_epoch;
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .pick_file()
+                            .await
+                            .map(|f| f.path().to_owned())
+                    },
+                    move |path| Message::EditorFile(epoch, update, path),
+                );
+            }
+            Message::EditorFile(epoch, update, Some(path)) if self.editor_epoch == epoch => {
+                self.apply_editor(Some((&path, update)));
+            }
+            Message::EditorFile(..) => {}
+            Message::EditorSave => self.apply_editor(None),
             Message::ToggleExtPanel => {
                 self.ext_open = !self.ext_open;
                 if self.ext_open && self.ext_values.is_empty() {
                     if let Some(d) = &self.ext_descriptor {
+                        let saved = self
+                            .storage
+                            .selected_key()
+                            .and_then(|profile| profile.extension.as_ref())
+                            .filter(|settings| settings.id == d.id);
                         self.ext_values = d
                             .fields
                             .iter()
@@ -2311,7 +2439,16 @@ impl App {
                                         aivpn_common::ui_ext::FieldValue::Select(0)
                                     }
                                 };
-                                (f.key.clone(), v)
+                                let value = saved
+                                    .and_then(|settings| {
+                                        settings.fields.iter().find(|(key, value)| {
+                                            key == &f.key
+                                                && std::mem::discriminant(value)
+                                                    == std::mem::discriminant(&v)
+                                        })
+                                    })
+                                    .map_or(v, |(_, value)| value.clone());
+                                (f.key.clone(), value)
                             })
                             .collect();
                     }
@@ -2333,17 +2470,23 @@ impl App {
                 }
             }
             Message::ExtApply => {
-                // The descriptor decides whether these values select a
-                // transport; `None` means the default one.
-                self.ext_transport = self
-                    .ext_descriptor
-                    .as_ref()
-                    .and_then(|d| aivpn_common::ui_ext::apply(d, &self.ext_values));
-                self.log_lines.push(if self.ext_transport.is_some() {
-                    "Settings applied — will take effect on next connect".into()
-                } else {
-                    "Settings applied — using default transport".into()
-                });
+                if let (Some(index), Some(descriptor), Some(profile)) = (
+                    self.storage.selected,
+                    self.ext_descriptor.as_ref(),
+                    self.storage.selected_key(),
+                ) {
+                    let mut profile = profile.clone();
+                    profile.extension = Some(crate::key_storage::ExtensionSettings {
+                        id: descriptor.id.clone(),
+                        fields: self.ext_values.clone(),
+                    });
+                    if let Err(error) = self.storage.update(index, profile) {
+                        self.show_storage_error(error);
+                    } else {
+                        self.log_lines
+                            .push("Настройки сохранены в выбранном профиле".into());
+                    }
+                }
             }
             Message::ToggleBootstrapPanel => {
                 self.bootstrap_open = !self.bootstrap_open;
@@ -3487,12 +3630,37 @@ impl App {
         }
     }
 
+    fn apply_editor(&mut self, file: Option<(&std::path::Path, bool)>) {
+        if let (Some(editor), Some(profile), Some(draft)) = (
+            aivpn_client::profile_editor::installed(),
+            self.storage.selected_key(),
+            &mut self.editor,
+        ) {
+            if draft.matches(&profile.key) {
+                draft.apply(editor, file);
+            }
+        }
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         let worker_sub = match &self.connection_key {
             Some(key) => {
                 let key = key.clone();
                 let child_handle = self.child_handle.clone();
-                let ext_transport = self.ext_transport.clone();
+                let ext_transport = self.selected_transport.clone().or_else(|| {
+                    self.ext_descriptor.as_ref().and_then(|descriptor| {
+                        let settings = self
+                            .storage
+                            .keys
+                            .iter()
+                            .find(|profile| profile.key == key)?
+                            .extension
+                            .as_ref()?;
+                        (settings.id == descriptor.id)
+                            .then(|| aivpn_common::ui_ext::apply(descriptor, &settings.fields))
+                            .flatten()
+                    })
+                });
                 let split_enabled = self.settings.split_enabled;
                 let kill_switch = self.launched_kill_switch;
                 let adaptive_level = self.settings.adaptive_level;
@@ -4140,12 +4308,12 @@ mod kill_switch_lifecycle_tests {
             .build()
             .unwrap();
         let ok_bin = fake_client(&dir.0, "ok-client", "#!/bin/sh\nexit 0\n");
-        assert!(runtime
+        runtime
             .block_on(verified_kill_switch_clear_with(
                 &ok_bin,
                 Duration::from_secs(2),
             ))
-            .is_ok());
+            .expect("тестовый клиент должен завершиться успешно");
 
         let bad_bin = fake_client(&dir.0, "bad-client", "#!/bin/sh\nexit 3\n");
         assert!(runtime

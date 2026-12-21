@@ -64,6 +64,53 @@ fn is_elevated() -> bool {
     }
 }
 
+/// Открывает сокет только на указанном интерфейсе. При его исчезновении
+/// вызывающий код должен дождаться следующего сеанса.
+pub fn tunnel_tcp_socket(
+    interface: &str,
+    peer: std::net::SocketAddr,
+) -> std::io::Result<tokio::net::TcpSocket> {
+    if interface.is_empty() || interface.contains('\0') {
+        return Err(std::io::Error::other("Не задан интерфейс туннеля"));
+    }
+    let socket = if peer.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+        aivpn_common::transport::bind_interface(
+            socket.as_raw_socket() as _,
+            if peer.is_ipv4() { AF_INET } else { AF_INET6 },
+            windows_routes::interface_index(interface)?,
+        )?;
+    }
+    #[cfg(not(windows))]
+    crate::dns_proxy::bind_tunnel(&socket2::SockRef::from(&socket), interface, peer.is_ipv4())?;
+    Ok(socket)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn tunnel_socket_requires_a_real_interface() {
+    let peer = "127.0.0.1:1234".parse().unwrap();
+    for invalid in ["", "lo\0", "no-aivpn-test"] {
+        assert!(tunnel_tcp_socket(invalid, peer).is_err());
+    }
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        tunnel_tcp_socket("lo", peer)
+            .unwrap()
+            .device()
+            .unwrap()
+            .unwrap(),
+        b"lo"
+    );
+}
+
 /// Tunnel configuration
 #[derive(Debug, Clone)]
 pub struct TunnelConfig {

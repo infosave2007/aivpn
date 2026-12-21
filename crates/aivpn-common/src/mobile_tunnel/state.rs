@@ -94,6 +94,7 @@ pub struct SessionRuntime {
     pub(crate) control_tx: Mutex<Option<mpsc::Sender<ControlPayload>>>,
     pub upload_bytes: AtomicU64,
     pub download_bytes: AtomicU64,
+    pub verified_downlink: AtomicBool,
     // Wall-clock epoch ms at which this session completed its handshake, 0
     // until then. Same session scope as the byte counters so the UI stopwatch
     // can never desync from them (the app's self-rolled Date() reset on every
@@ -121,6 +122,7 @@ impl SessionRuntime {
             control_tx: Mutex::new(None),
             upload_bytes: AtomicU64::new(0),
             download_bytes: AtomicU64::new(0),
+            verified_downlink: AtomicBool::new(false),
             connected_at_unix_ms: AtomicU64::new(0),
             mask_assessment: Mutex::new(Default::default()),
             stop_requested: AtomicBool::new(false),

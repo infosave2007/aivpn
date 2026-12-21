@@ -917,6 +917,25 @@ impl super::AivpnClient {
                 // ServerHello или ratchet не создают новое событие connected.
                 self.send_mask_state_offer().await?;
                 if !self.ever_connected.swap(true, Ordering::Relaxed) {
+                    if let Some(factory) = self
+                        .config
+                        .transport
+                        .as_ref()
+                        .and_then(|cfg| self.transport_registry.get(cfg.name()))
+                    {
+                        factory.confirmed();
+                    } else if self.config.transport.is_none()
+                        && self.config.proxy_listen.is_none()
+                        && !self.config.control_only
+                    {
+                        if let Some(task) = self
+                            .direct_observer
+                            .as_ref()
+                            .and_then(|factory| factory.direct_session(self.tunnel.name()))
+                        {
+                            self.direct_task = Some(super::AbortOnDrop(tokio::spawn(task)));
+                        }
+                    }
                     if self.config.proxy_listen.is_none() && !self.config.control_only {
                         if let Some(gate) = &self.dns_proxy_gate {
                             gate.set_tunnel(self.tunnel.name());

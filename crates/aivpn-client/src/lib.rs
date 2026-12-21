@@ -141,6 +141,7 @@ mod managed_worker_config;
 pub mod network_helper;
 #[cfg(target_os = "linux")]
 pub mod network_session;
+pub mod profile_editor;
 #[cfg(all(feature = "desktop-service", target_os = "linux"))]
 #[path = "routing_service/linux.rs"]
 pub mod routing_service;

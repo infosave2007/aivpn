@@ -603,6 +603,8 @@ impl VpnManager {
         let mut cmd = Command::new(&self.client_binary);
         cmd.arg("cli");
         cmd.env_remove("AIVPN_ADMIN_LISTEN");
+        cmd.env_remove("AIVPN_TRANSPORT");
+        cmd.env_remove("AIVPN_TRANSPORT_PARAMS");
         cmd.env("AIVPN_CONNECTION_KEY", connection_key);
         // An extension may have selected an alternative transport. Pass it
         // neutrally: a name plus a base64 blob the client forwards to the

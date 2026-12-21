@@ -605,9 +605,28 @@ class VPNManager: ObservableObject {
         durationTimer?.invalidate(); durationTimer = nil
     }
 
+    #if PROFILE_EDITOR
+    private var nextProfileCheck = Date.distantPast
+    private var checkedProfile = ""
+    #endif
     private func fetchTrafficStats() {
         sendMessage(type: .getTraffic, body: [:]) { [weak self] response in
             guard let self = self, let r = response else { return }
+            #if PROFILE_EDITOR
+            if let identity = r["profileIdentity"] as? String,
+               let ip = r["tunnelIP"] as? String, let key = self.selectedKey?.keyValue,
+               self.checkedProfile != identity || self.nextProfileCheck <= Date() {
+                self.checkedProfile = identity
+                self.nextProfileCheck = Date().addingTimeInterval(.random(in: 300...900))
+                DispatchQueue.global(qos: .utility).async {
+                    do {
+                        _ = try ProfileBridge.send("refresh", key: key, values: ["identity": identity, "ip": ip])
+                    } catch {
+                        NSLog("Не удалось обновить профиль через VPN")
+                    }
+                }
+            }
+            #endif
             if let up = r["upload"] as? Int64 { self.bytesSent = up }
             if let down = r["download"] as? Int64 { self.bytesReceived = down }
             // Core-owned session start (epoch ms, 0 = not established) —

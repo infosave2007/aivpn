@@ -680,12 +680,110 @@ impl super::AivpnApp {
     /// strings — a build the module is not part of contributes none of its
     /// text.
     pub(crate) fn draw_ext_section(&mut self, ui: &mut eframe::egui::Ui, _lang: Lang) {
-        use aivpn_common::ui_ext::{FieldKind, FieldValue};
+        if let Some(desc) = self.ext_descriptor.clone() {
+            self.draw_descriptor(ui, desc);
+        }
+    }
+    pub(crate) fn draw_profile_editor(&mut self, ui: &mut eframe::egui::Ui) {
         use eframe::egui;
-
-        let Some(desc) = self.ext_descriptor.clone() else {
+        let Some(editor) = aivpn_client::profile_editor::installed() else {
             return;
         };
+        let label = "Добавить профиль из комплекта";
+        if ui.button(label).clicked() {
+            if let Some(path) = crate::platform_win::choose_file(label, "Все файлы\0*.*\0\0")
+            {
+                let result = editor.import(std::path::Path::new(&path)).and_then(|key| {
+                    let profile = crate::key_storage::ConnectionKey::from_key_string("", &key)
+                        .ok_or("Некорректный ключ VPN")?;
+                    let idx = if let Some(idx) = self.keys.keys.iter().position(|k| {
+                        k.key.trim_start_matches("aivpn://") == key.trim_start_matches("aivpn://")
+                    }) {
+                        idx
+                    } else {
+                        self.keys.add_key(
+                            &profile.server_addr,
+                            &key,
+                            false,
+                            None,
+                            None,
+                            Vec::new(),
+                            Vec::new(),
+                        )?;
+                        self.keys.keys.len() - 1
+                    };
+                    let previous = self.keys.selected;
+                    self.keys.selected = Some(idx);
+                    if let Err(e) = self.keys.save() {
+                        self.keys.selected = previous;
+                        return Err(e);
+                    }
+                    self.editor = None;
+                    Ok(())
+                });
+                if let Err(e) = result {
+                    self.show_error(e);
+                }
+            }
+        }
+        if let Some(profile) = self.keys.selected_key() {
+            if !self
+                .editor
+                .as_ref()
+                .is_some_and(|v| v.matches(&profile.key))
+            {
+                self.editor = Some(aivpn_client::profile_editor::Draft::open(
+                    editor,
+                    &profile.key,
+                ));
+                self.ext_transport = None;
+                self.ext_values.clear();
+            }
+            if let Some(draft) = &mut self.editor {
+                egui::CollapsingHeader::new(format!("{} / {}", editor.title(), profile.name)).show(
+                    ui,
+                    |ui| {
+                        ui.label(&draft.notice);
+                        for (i, label) in editor.modes().iter().enumerate() {
+                            ui.radio_value(&mut draft.settings.mode, i, *label);
+                        }
+                        if draft.settings.mode == 1 {
+                            ui.add(
+                                egui::Slider::new(&mut draft.settings.attempts, 1..=3)
+                                    .text(editor.attempts_label()),
+                            );
+                        }
+                        if draft.settings.external {
+                            ui.checkbox(&mut draft.settings.updates, editor.updates_label());
+                        }
+                        for (label, update) in
+                            [("Импорт комплекта", false), ("Обновить из файла", true)]
+                        {
+                            if ui.button(label).clicked() {
+                                if let Some(path) =
+                                    crate::platform_win::choose_file(label, "Все файлы\0*.*\0\0")
+                                {
+                                    draft
+                                        .apply(editor, Some((std::path::Path::new(&path), update)));
+                                }
+                            }
+                        }
+                        if ui.button("Сохранить").clicked() {
+                            draft.apply(editor, None);
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    fn draw_descriptor(
+        &mut self,
+        ui: &mut eframe::egui::Ui,
+        desc: aivpn_common::ui_ext::Descriptor,
+    ) {
+        use aivpn_common::ui_ext::{FieldKind, FieldValue};
+        use eframe::egui;
 
         // Seed live values from the descriptor once.
         if self.ext_values.is_empty() {

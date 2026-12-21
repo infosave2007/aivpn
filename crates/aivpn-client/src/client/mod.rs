@@ -55,6 +55,16 @@ use aivpn_common::kernel_accel::{
 };
 use aivpn_common::mimicry::MimicryEngine;
 
+async fn wait_for_shutdown(shutdown: Option<&AtomicBool>) {
+    if let Some(flag) = shutdown {
+        while !flag.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// RAII guard that aborts a spawned task when dropped.
 /// Used to ensure the admin IPC socket task is cancelled when run() returns,
 /// so the next reconnect iteration can bind 127.0.0.1:44301 without
@@ -418,6 +428,11 @@ pub struct AivpnClient {
     /// connection attempt that never completed the handshake can be attributed
     /// as a mask FAILURE (§2 L2 failure attribution).
     ever_connected: Arc<AtomicBool>,
+    path_failure: Option<aivpn_common::transport::AttemptFailure>,
+    pub(crate) local_setup_failed: bool,
+    pub(crate) physical_network: Option<crate::net_change::physical::Network>,
+    direct_observer: Option<Arc<dyn aivpn_common::transport::TransportFactory>>,
+    direct_task: Option<AbortOnDrop>,
     /// §3 polymorphic masks — set true once a `MaskUpdate` whose `mask_id`
     /// starts with `polymorphic:` has been applied. The `MaskPreference` retry
     /// task polls this to know when to stop resending (see the ServerHello
@@ -702,6 +717,11 @@ impl AivpnClient {
             mask_success_recorded: false,
             regional_mask_hints: None,
             ever_connected: Arc::new(AtomicBool::new(false)),
+            path_failure: None,
+            local_setup_failed: false,
+            physical_network: None,
+            direct_observer: None,
+            direct_task: None,
             polymorphic_confirmed: Arc::new(AtomicBool::new(false)),
             terminal_rejected: false,
             reject_reason: 0,
@@ -800,6 +820,13 @@ impl AivpnClient {
 
     /// Connect to server
     pub async fn connect(&mut self) -> Result<()> {
+        self.connect_until(None).await.map(|_| ())
+    }
+
+    async fn connect_until(&mut self, shutdown: Option<&AtomicBool>) -> Result<bool> {
+        self.direct_task.take();
+        self.path_failure = None;
+        self.local_setup_failed = false;
         // Старые права и ожидающие команды не переходят в новую попытку подключения.
         self.mgmt.reset();
         self.tx_fec_feedback.reset();
@@ -810,7 +837,9 @@ impl AivpnClient {
         #[cfg(target_os = "macos")]
         if self.config.proxy_listen.is_none() && !self.config.control_only {
             if let Some(tunnel) = self.tunnel.legacy_mut() {
-                tunnel.prepare_macos_routes(None)?;
+                tunnel
+                    .prepare_macos_routes(None)
+                    .inspect_err(|_| self.local_setup_failed = true)?;
             }
         }
 
@@ -819,8 +848,13 @@ impl AivpnClient {
         if let Some(cfg) = self.config.transport.clone() {
             if self.config.proxy_listen.is_none() && !self.config.control_only {
                 if let Some(tunnel) = self.tunnel.legacy_mut() {
-                    tunnel.create().await?;
-                    tunnel.set_transport_guard(self.socket_guard.clone())?;
+                    tunnel
+                        .create()
+                        .await
+                        .inspect_err(|_| self.local_setup_failed = true)?;
+                    tunnel
+                        .set_transport_guard(self.socket_guard.clone())
+                        .inspect_err(|_| self.local_setup_failed = true)?;
                 }
             }
             let (host, port) = self
@@ -832,17 +866,22 @@ impl AivpnClient {
                 .parse()
                 .map_err(|_| Error::InvalidPacket("Некорректный порт сервера"))?;
             let server_addr = aivpn_common::transport::logical_peer_addr(host, port);
-            let transport = self
-                .transport_registry
-                .open(&cfg, self.socket_guard.clone())
-                .await?;
+            let transport = tokio::select! {
+                biased;
+                _ = wait_for_shutdown(shutdown) => return Ok(false),
+                _ = crate::net_change::physical::changed(self.physical_network.clone()) => {
+                    self.path_failure = Some(aivpn_common::transport::AttemptFailure::NetworkChanged);
+                    return Err(Error::Session("Изменилась физическая сеть".into()));
+                }
+                result = self.transport_registry.open(&cfg, self.socket_guard.clone()) => result?,
+            };
             info!(
                 "Session datagrams carried by transport '{}' (max datagram {} B)",
                 cfg.name(),
                 transport.max_datagram()
             );
             self.transport = Some(transport);
-            return self.finish_connect(server_addr).await;
+            return self.finish_connect(server_addr).await.map(|_| true);
         }
 
         let (host, port) = self
@@ -856,18 +895,26 @@ impl AivpnClient {
         let addresses = if let Ok(numeric) = self.config.server_addr.parse::<SocketAddr>() {
             vec![numeric]
         } else {
-            tokio::time::timeout(
+            let lookup = tokio::time::timeout(
                 Duration::from_secs(10),
                 self.socket_guard
                     .resolve(host.trim_matches(['[', ']']), port),
-            )
-            .await
-            .map_err(|_| {
-                Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("DNS lookup timed out for {}", self.config.server_addr),
-                ))
-            })??
+            );
+            let resolved = tokio::select! {
+                biased;
+                _ = wait_for_shutdown(shutdown) => return Ok(false),
+                _ = crate::net_change::physical::changed(self.physical_network.clone()) => {
+                    self.path_failure = Some(aivpn_common::transport::AttemptFailure::NetworkChanged);
+                    return Err(Error::Session("Изменилась физическая сеть".into()));
+                }
+                result = lookup => result.map_err(|_| Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut, format!("DNS lookup timed out for {}", self.config.server_addr))))?,
+            };
+            resolved.inspect_err(|error| {
+                if !matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied) {
+                    self.path_failure = Some(aivpn_common::transport::AttemptFailure::Unavailable { was_healthy: false });
+                }
+            })?
         };
         let server_addr = aivpn_common::dns_candidates::select(&self.config.server_addr, addresses)
             .ok_or_else(|| {
@@ -886,7 +933,9 @@ impl AivpnClient {
         #[cfg(target_os = "macos")]
         if self.config.proxy_listen.is_none() && !self.config.control_only {
             if let Some(tunnel) = self.tunnel.legacy_mut() {
-                tunnel.prepare_macos_routes(Some(server_addr.ip()))?;
+                tunnel
+                    .prepare_macos_routes(Some(server_addr.ip()))
+                    .inspect_err(|_| self.local_setup_failed = true)?;
             }
         }
         self.open_udp_socket(server_addr).await?;
@@ -894,10 +943,13 @@ impl AivpnClient {
         // подсеть VPN может совпадать с адресом физического DNS или сервера.
         if self.config.proxy_listen.is_none() && !self.config.control_only {
             if let Some(tunnel) = self.tunnel.legacy_mut() {
-                tunnel.create().await?;
+                tunnel
+                    .create()
+                    .await
+                    .inspect_err(|_| self.local_setup_failed = true)?;
             }
         }
-        self.finish_connect(server_addr).await
+        self.finish_connect(server_addr).await.map(|_| true)
     }
 
     /// Install the set of transports this build can open, and the platform hook
@@ -913,6 +965,13 @@ impl AivpnClient {
     ) {
         self.transport_registry = registry;
         self.socket_guard = guard;
+    }
+
+    pub fn set_direct_observer(
+        &mut self,
+        observer: Arc<dyn aivpn_common::transport::TransportFactory>,
+    ) {
+        self.direct_observer = Some(observer);
     }
 
     /// Create the connected UDP socket this client has always used, and install
@@ -1202,6 +1261,34 @@ impl AivpnClient {
         self.ever_connected.load(Ordering::Relaxed)
     }
 
+    pub fn attempt_failure(
+        &self,
+        error: &Error,
+    ) -> Option<aivpn_common::transport::AttemptFailure> {
+        use std::io::ErrorKind;
+        if self.local_setup_failed {
+            return None;
+        }
+        self.path_failure.or_else(|| match error {
+            Error::Io(io)
+                if matches!(
+                    io.kind(),
+                    ErrorKind::TimedOut
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::NetworkUnreachable
+                        | ErrorKind::HostUnreachable
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                Some(aivpn_common::transport::AttemptFailure::Unavailable {
+                    was_healthy: self.ever_connected(),
+                })
+            }
+            _ => None,
+        })
+    }
+
     /// 3f: true when the server sent an authenticated `HandshakeReject`
     /// during this run. `main.rs`'s reconnect loop checks this after
     /// `run()` returns and, when true, stops the reconnect loop instead of
@@ -1277,6 +1364,7 @@ impl AivpnClient {
 
     /// Disconnect from server
     pub async fn disconnect(&mut self) {
+        self.direct_task.take();
         // Отменяем управление до сетевых await, в том числе при медленном close.
         self.mgmt.reset();
         info!("Disconnecting...");

@@ -562,6 +562,52 @@ pub async fn run_with_context(
     arguments: Vec<std::ffi::OsString>,
     context: RunContext,
 ) {
+    run_inner(extra, guard, arguments, context, None).await;
+}
+
+/// Обертка передает проверенные настройки профиля без записи ключей в окружение.
+pub async fn run_with_transport_config(
+    extra: Vec<Arc<dyn aivpn_common::transport::TransportFactory>>,
+    guard: aivpn_common::transport::SharedGuard,
+    arguments: Vec<std::ffi::OsString>,
+    config: aivpn_common::transport::TransportConfig,
+) {
+    run_inner(extra, guard, arguments, RunContext::default(), Some(config)).await;
+}
+
+async fn run_inner(
+    extra: Vec<Arc<dyn aivpn_common::transport::TransportFactory>>,
+    guard: aivpn_common::transport::SharedGuard,
+    arguments: Vec<std::ffi::OsString>,
+    context: RunContext,
+    profile_transport: Option<aivpn_common::transport::TransportConfig>,
+) {
+    let mut args = ClientArgs::parse_from(&arguments);
+    if args.connection_key.is_none() {
+        if let Ok(val) = std::env::var("AIVPN_CONNECTION_KEY") {
+            args.connection_key = Some(val);
+        }
+    }
+    std::env::remove_var("AIVPN_CONNECTION_KEY");
+    // Профиль и само подключение должны использовать один ключ, в том числе при явном -k.
+    let (extra, guard, profile_transport) = if profile_transport.is_none()
+        && args.command.is_none()
+        && std::env::var("AIVPN_TRANSPORT").as_deref() == Ok("saved-profile")
+    {
+        let launch = crate::profile_editor::installed()
+            .zip(args.connection_key.as_deref())
+            .ok_or_else(|| "Для запуска требуется подходящая сборка и выбранный ключ".to_string())
+            .and_then(|(editor, key)| editor.launch(key));
+        match launch {
+            Ok(launch) => (vec![launch.factory], launch.guard, Some(launch.config)),
+            Err(error) => {
+                eprintln!("Не удалось открыть выбранный профиль: {error}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        (extra, guard, profile_transport)
+    };
     #[cfg(target_os = "linux")]
     let guard = match crate::network_session::delegated_guard(guard) {
         Ok(guard) => guard,
@@ -571,7 +617,6 @@ pub async fn run_with_context(
         }
     };
     let registry = std::sync::Arc::new(transport_registry(extra));
-    let mut args = ClientArgs::parse_from(&arguments);
 
     // On Windows, stderr inheritance via Stdio::from(File) is unreliable for
     // cross-compiled (MinGW) binaries with CREATE_NO_WINDOW. Write the log
@@ -600,42 +645,13 @@ pub async fn run_with_context(
             .as_ref()
             .and_then(|path| crate::windows_log::open(path).ok());
         if let Some(file) = log_file.as_mut() {
-            let raw_arguments: Vec<String> = arguments
-                .iter()
-                .map(|value| value.to_string_lossy().into_owned())
-                .collect();
-            // Redact the connection key before logging: the value of
-            // --connection-key/-k (or any bare aivpn:// token) embeds the PSK
-            // and server keys — a reusable secret that must never land in a
-            // persistent plaintext log.
-            let redacted_args: Vec<String> = {
-                let mut out = Vec::with_capacity(raw_arguments.len());
-                let mut redact_next = false;
-                for a in &raw_arguments {
-                    if redact_next {
-                        redact_next = false;
-                        out.push("<redacted>".to_string());
-                    } else if a == "--connection-key" || a == "-k" || a == "--preshared-key" {
-                        redact_next = true;
-                        out.push(a.clone());
-                    } else if a.starts_with("--connection-key=") {
-                        out.push("--connection-key=<redacted>".to_string());
-                    } else if a.starts_with("--preshared-key=") {
-                        out.push("--preshared-key=<redacted>".to_string());
-                    } else if a.contains("aivpn://") {
-                        out.push("<redacted>".to_string());
-                    } else {
-                        out.push(a.clone());
-                    }
-                }
-                out
-            };
+            // В аргументах могут быть ключи VPN и учетные данные источников.
             // Truncate and write startup header so each connect starts fresh.
             let _ = std::io::Write::write_all(
                 file,
                 format!(
-                    "=== aivpn-client started ===\nargs: {:?}\nfull_tunnel: {}\n",
-                    redacted_args, args.full_tunnel
+                    "=== aivpn-client started ===\nfull_tunnel: {}\n",
+                    args.full_tunnel
                 )
                 .as_bytes(),
             );
@@ -753,12 +769,6 @@ pub async fn run_with_context(
         });
     }
 
-    if args.connection_key.is_none() {
-        if let Ok(val) = std::env::var("AIVPN_CONNECTION_KEY") {
-            args.connection_key = Some(val);
-        }
-    }
-    std::env::remove_var("AIVPN_CONNECTION_KEY");
     std::env::remove_var("AIVPN_ADMIN_TOKEN");
 
     // Handle subcommands
@@ -1012,7 +1022,11 @@ pub async fn run_with_context(
         }
     };
     let upload_shaping = runtime.upload_shaping;
-    let local_transport = match transport_config(runtime) {
+    let local_transport = match profile_transport {
+        Some(config) => Ok(Some(config.with_runtime_config(runtime))),
+        None => transport_config(runtime),
+    };
+    let local_transport = match local_transport {
         Ok(config) => config,
         Err(error) => {
             error!("локальная конфигурация: {error}");
@@ -1020,11 +1034,28 @@ pub async fn run_with_context(
         }
     };
 
+    let mut transport_policy = match local_transport.as_ref() {
+        Some(config) => match registry.get(config.name()) {
+            Some(factory) => match factory.reconnect_policy(config) {
+                Ok(policy) => policy,
+                Err(error) => {
+                    error!("Неверная настройка транспорта: {error}");
+                    std::process::exit(1);
+                }
+            },
+            None => {
+                error!("Транспорт профиля отсутствует в этой сборке");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+
     // Parse connection key or individual args
     let (
         server_addr,
         server_key_b64,
-        psk_bytes,
+        preshared_key,
         network_config,
         inline_descriptors,
         bootstrap_descriptor_urls,
@@ -1059,9 +1090,16 @@ pub async fn run_with_context(
                 std::process::exit(1);
             })
             .to_string();
-        let psk: Option<Vec<u8>> = json["p"]
-            .as_str()
-            .and_then(|p| base64::engine::general_purpose::STANDARD.decode(p).ok());
+        let psk = match json.get("p") {
+            Some(serde_json::Value::String(value)) => {
+                Some(decode_base64_key("preshared key", value))
+            }
+            None | Some(serde_json::Value::Null) => None,
+            Some(_) => {
+                error!("Поле p в ключе подключения должно содержать ключ в base64");
+                std::process::exit(1);
+            }
+        };
         let network_config = json
             .get("n")
             .cloned()
@@ -1127,7 +1165,7 @@ pub async fn run_with_context(
                     .as_ref()
                     .and_then(|config| config.preshared_key.as_ref())
             })
-            .map(|value| decode_base64_key("preshared key", value).to_vec());
+            .map(|value| decode_base64_key("preshared key", value));
         let network_config = file_config
             .as_ref()
             .and_then(|config| config.network_config.clone())
@@ -1188,7 +1226,11 @@ pub async fn run_with_context(
         }
         Some(peers)
     });
-    let server_pool = match pool_peers {
+    let starts_direct = local_transport.is_none()
+        || transport_policy
+            .as_ref()
+            .is_some_and(|policy| !policy.use_registered_transport());
+    let server_pool = match pool_peers.filter(|_| starts_direct) {
         Some(peers) => {
             Some(ServerPool::resolve_and_new(&server_addr, peers, PoolMode::Failover).await)
         }
@@ -1298,17 +1340,6 @@ pub async fn run_with_context(
             error!("{}", e);
             std::process::exit(1);
         });
-
-    // Parse PSK
-    let preshared_key: Option<[u8; 32]> = psk_bytes.and_then(|v| {
-        if v.len() == 32 {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&v);
-            Some(arr)
-        } else {
-            None
-        }
-    });
 
     #[cfg(feature = "production-secure")]
     if !production_secure_client_keys_present(
@@ -1537,6 +1568,12 @@ pub async fn run_with_context(
         ))
     });
 
+    let mut physical_network =
+        if transport_policy.is_some() && std::env::var_os("AIVPN_DISABLE_NETCHANGE").is_none() {
+            crate::net_change::physical::monitor(&server_addr, guard.clone()).await
+        } else {
+            None
+        };
     let mut reconnect_kill_switch: Option<aivpn_client::kill_switch::KillSwitch> = None;
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -1544,6 +1581,20 @@ pub async fn run_with_context(
             break;
         }
 
+        if let (Some(network), Some(policy)) = (&mut physical_network, &mut transport_policy) {
+            if network.has_changed().unwrap_or(false) {
+                policy.on_failure(aivpn_common::transport::AttemptFailure::NetworkChanged);
+                backoff = INITIAL_BACKOFF;
+            }
+            if !*network.borrow_and_update() {
+                crate::report_status(format_args!("waiting-network"));
+                tokio::select! {
+                    _ = crate::net_change::physical::changed(Some(network.clone())) => {},
+                    _ = wait_reconnect_backoff(Duration::from_secs(60), &shutdown) => {},
+                }
+                continue;
+            }
+        }
         // Use stable TUN name when user asked for it; otherwise generate fresh.
         // Fresh name avoids rare conflicts when previous TUN wasn't fully torn down yet.
         let tun_name = tun_name_fixed.clone().unwrap_or_else(|| {
@@ -1619,7 +1670,7 @@ pub async fn run_with_context(
                          Ensure multi-channel bootstrap is configured or descriptors are cached."
                     );
                     crate::report_status(format_args!("reconnecting"));
-                    tokio::time::sleep(backoff).await;
+                    wait_reconnect_backoff(backoff, &shutdown).await;
                     backoff = std::cmp::min(backoff * 2, max_backoff);
                     continue;
                 }
@@ -1633,7 +1684,7 @@ pub async fn run_with_context(
                     None => {
                         error!("No valid bootstrap descriptors available");
                         crate::report_status(format_args!("reconnecting"));
-                        tokio::time::sleep(backoff).await;
+                        wait_reconnect_backoff(backoff, &shutdown).await;
                         backoff = std::cmp::min(backoff * 2, max_backoff);
                         continue;
                     }
@@ -1865,8 +1916,22 @@ pub async fn run_with_context(
                 .unwrap_or(false);
 
         // Failover: pick next healthy node from pool, or fall back to primary
-        let active_server_addr: Option<std::net::SocketAddr> =
-            server_pool.as_ref().and_then(|p| p.next_server());
+        let attempt_transport = local_transport.as_ref().filter(|_| {
+            transport_policy
+                .as_ref()
+                .is_none_or(|policy| policy.use_registered_transport())
+        });
+        if transport_policy.is_some() {
+            crate::report_status(format_args!(
+                "transport {}",
+                attempt_transport.map_or("direct", |config| config.name())
+            ));
+        }
+        let active_server_addr = if attempt_transport.is_none() {
+            server_pool.as_ref().and_then(|pool| pool.next_server())
+        } else {
+            None
+        };
         let active_server = active_server_addr
             .map(|a| a.to_string())
             .unwrap_or_else(|| server_addr.clone());
@@ -1898,14 +1963,23 @@ pub async fn run_with_context(
             pool_node_id: None,
             remote_verified_node: None,
             remote_enroll_hook: None,
-            transport: local_transport.clone(),
+            transport: attempt_transport.cloned(),
         };
 
         match AivpnClient::new(config) {
             Ok(mut client) => {
+                client.physical_network = physical_network.clone();
                 client.set_upload_shaping(upload_shaping);
                 client.set_dns_proxy_gate(dns_proxy_gate.clone());
                 client.set_transport_registry(registry.clone(), guard.clone());
+                if attempt_transport.is_none() {
+                    if let Some(factory) = local_transport
+                        .as_ref()
+                        .and_then(|config| registry.get(config.name()))
+                    {
+                        client.set_direct_observer(factory.clone());
+                    }
+                }
                 info!("Client initialized successfully (TUN: {})", tun_name);
 
                 client.set_admin_listen(args.admin_listen);
@@ -1922,6 +1996,16 @@ pub async fn run_with_context(
                     std::process::exit(1);
                 }
 
+                let path_failure = run_result
+                    .as_ref()
+                    .err()
+                    .and_then(|e| client.attempt_failure(e));
+                // Остановка, смена сети и сбой локального TUN ничего не говорят о маске и сервере.
+                let failed_attempt = run_result.is_err()
+                    && !client.terminal_rejected()
+                    && !client.local_setup_failed
+                    && path_failure
+                        != Some(aivpn_common::transport::AttemptFailure::NetworkChanged);
                 // §2 L2 failure attribution — did this attempt ever reach a
                 // connected state? An attempt that never connected is evidence
                 // the mask may be blocked; record it (subject to the consecutive
@@ -1932,7 +2016,7 @@ pub async fn run_with_context(
                 // built-in-mask fallback above kicks in.
                 if client.ever_connected() {
                     handshake_fail_streak = 0;
-                } else {
+                } else if failed_attempt {
                     handshake_fail_streak = handshake_fail_streak.saturating_add(1);
                 }
 
@@ -1947,7 +2031,7 @@ pub async fn run_with_context(
                         if rtt > 0 {
                             pool.update_rtt(addr, rtt as f64);
                         }
-                    } else {
+                    } else if failed_attempt {
                         pool.report_failure(addr);
                     }
                 }
@@ -1955,7 +2039,7 @@ pub async fn run_with_context(
                 if feedback_share_enabled {
                     if client.ever_connected() {
                         consecutive_fails.remove(&attempt_mask_family);
-                    } else {
+                    } else if failed_attempt {
                         let mut log = MaskFeedbackLog::load_default();
                         let threshold = log.failure_threshold().max(1);
                         let count = consecutive_fails
@@ -2011,8 +2095,13 @@ pub async fn run_with_context(
                         // after hours of healthy uptime would inherit the grown backoff
                         // from earlier failures (up to max_backoff) and stall the first
                         // reconnect attempt for up to a full minute.
+                        if let (Some(policy), Some(failure)) =
+                            (transport_policy.as_mut(), path_failure)
+                        {
+                            policy.on_failure(failure);
+                        }
                         let uptime = connect_started.elapsed();
-                        if should_reset_backoff(uptime) {
+                        if client.ever_connected() && should_reset_backoff(uptime) {
                             backoff = INITIAL_BACKOFF;
                         }
                         warn!(
@@ -2042,8 +2131,12 @@ pub async fn run_with_context(
         }
 
         crate::report_status(format_args!("reconnecting"));
-        wait_reconnect_backoff(backoff, &shutdown).await;
-        backoff = std::cmp::min(backoff * 2, max_backoff);
+        tokio::select! {
+            _ = crate::net_change::physical::changed(physical_network.clone()) => {},
+            _ = wait_reconnect_backoff(backoff, &shutdown) => {
+                backoff = std::cmp::min(backoff * 2, max_backoff);
+            }
+        }
     }
     if let Some(ks) = &mut reconnect_kill_switch {
         if !retain_firewall.load(Ordering::SeqCst) {

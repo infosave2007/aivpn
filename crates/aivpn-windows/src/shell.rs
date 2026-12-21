@@ -505,6 +505,9 @@ impl crate::AivpnApp {
     }
 
     fn draw_preferences(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(can_edit_network(self.vpn.state()), |ui| {
+            self.draw_profile_editor(ui)
+        });
         let lang = self.settings.lang;
         ui.label(RichText::new(text(lang, "Оформление", "Appearance")).size(18.0));
         ui.label(text(lang, "Компоновка", "Layout"));

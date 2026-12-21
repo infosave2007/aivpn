@@ -11,6 +11,20 @@ struct StoredData {
     selected: Option<usize>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ExtensionSettings {
+    pub id: String,
+    pub fields: Vec<(String, aivpn_common::ui_ext::FieldValue)>,
+}
+
+impl std::fmt::Debug for ExtensionSettings {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("ExtensionSettings")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ConnectionKey {
     pub name: String,
@@ -24,6 +38,8 @@ pub struct ConnectionKey {
     #[serde(default)]
     pub mtls_cert: Option<String>,
     pub exclude_routes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<ExtensionSettings>,
 }
 
 impl ConnectionKey {
@@ -63,6 +79,7 @@ impl ConnectionKey {
             proxy_listen: None,
             mtls_cert: None,
             exclude_routes: Vec::new(),
+            extension: None,
         })
     }
 }

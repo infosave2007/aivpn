@@ -40,9 +40,9 @@ crates/aivpn-common/     — общая крипто, протокол, маск
 crates/aivpn-server/     — VPN-шлюз и управляющий CLI (только Linux)
 crates/aivpn-client/     — кроссплатформенный клиент (Linux / macOS / Windows)
 crates/aivpn-android-core/ — JNI-мост для Android (Rust → Kotlin via C FFI)
-crates/aivpn-ios-core/   — iOS Rust staticlib (C FFI), линкуется в PacketTunnelProvider
+crates/aivpn-ios-core/   - библиотека Rust и C ABI для приложения iOS и PacketTunnelProvider
 crates/aivpn-windows/    — Windows GUI (egui/eframe 0.31, включает CLI и служебные режимы)
-crates/aivpn-linux/      — Linux GUI (iced 0.13, обёртка над subprocess aivpn-client)
+crates/aivpn-linux/      - Linux GUI (Iced 0.14), запускает свой исполняемый файл в режиме CLI
 platforms/android/       — Android Kotlin (MVVM: MainViewModel + RecyclerView)
 platforms/ios/           — iOS SwiftUI + NetworkExtension PacketTunnelProvider
 platforms/macos/         — macOS SwiftUI в строке меню + привилегированный демон

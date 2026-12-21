@@ -22,6 +22,26 @@ use ios_tunnel::{
     HANDSHAKE_FAIL_STREAK, MASK_FEEDBACK_SENT, RECORDING_FEEDBACK_SEQ, REGIONAL_HINTS_SEQ,
 };
 
+/// Подготовка и вызов C ABI выполняются на одном потоке расширения.
+/// Попытка одноразовая, даже если открытие транспорта прерывает смена сети.
+pub struct Attempt {
+    pub factory: std::sync::Arc<dyn aivpn_common::transport::TransportFactory>,
+    pub config: aivpn_common::transport::TransportConfig,
+    pub alternate: bool,
+    pub healthy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+thread_local! { static ATTEMPT:std::cell::RefCell<Option<Attempt>> = const {std::cell::RefCell::new(None)}; }
+pub fn set_attempt(plan: Option<Attempt>) {
+    ATTEMPT.with(|slot| *slot.borrow_mut() = plan);
+}
+fn take_attempt() -> Option<Attempt> {
+    ATTEMPT.with(|slot| slot.take())
+}
+fn stop_token() -> &'static tokio::sync::watch::Sender<()> {
+    static STOP: std::sync::OnceLock<tokio::sync::watch::Sender<()>> = std::sync::OnceLock::new();
+    STOP.get_or_init(|| tokio::sync::watch::channel(()).0)
+}
+
 fn optional_buffer_valid(pointer: *const u8, length: libc::c_int, expected: libc::c_int) -> bool {
     (pointer.is_null() && length == 0) || (!pointer.is_null() && length == expected)
 }
@@ -315,6 +335,7 @@ pub unsafe extern "C" fn aivpn_run_tunnel(
 #[no_mangle]
 pub extern "C" fn aivpn_stop_tunnel() {
     stop_active_tunnel();
+    stop_token().send_replace(());
 }
 
 /// Clear a stop that arrived while no session was active (STOP_PENDING), so an
