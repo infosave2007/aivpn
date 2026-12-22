@@ -766,6 +766,10 @@ class LocalizationManager: ObservableObject {
             "en": "This client's key has expired.",
             "ru": "Срок действия ключа этого клиента истёк."
         ],
+        "reject_reason_revoked": [
+            "en": "The administrator revoked access. Request a new connection key.",
+            "ru": "Администратор отозвал доступ. Запросите новый ключ подключения."
+        ],
         "reject_reason_disabled": [
             "en": "This client has been disabled by the server administrator.",
             "ru": "Этот клиент отключён администратором сервера."
@@ -1293,6 +1297,7 @@ class LocalizationManager: ObservableObject {
         case "one_time_used": return t("reject_reason_one_time_used")
         case "expired": return t("reject_reason_expired")
         case "disabled": return t("reject_reason_disabled")
+        case "revoked": return t("reject_reason_revoked")
         default: return t("reject_reason_unspecified")
         }
     }

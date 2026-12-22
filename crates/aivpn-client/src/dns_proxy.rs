@@ -106,7 +106,7 @@ impl DnsSocketRoute for TunnelRoute {
     }
 }
 
-fn bind_tunnel(socket: &socket2::Socket, tunnel: &str, _ipv4: bool) -> io::Result<()> {
+pub(crate) fn bind_tunnel(socket: &socket2::Socket, tunnel: &str, _ipv4: bool) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         socket.bind_device(Some(tunnel.as_bytes()))

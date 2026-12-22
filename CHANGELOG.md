@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.3.4] - 2026-12-21
+
+### Added
+
+- **Client traffic priority** - the server schedules both directions of the TUN queues by bytes when clients compete. High, normal and low priorities have weights of 4, 2 and 1. The web panel and `--set-client-qos` configure the same setting. Existing bandwidth limits still apply.
+- **Recovery of trial settings** - the server journals the previous exit node configuration and per-client mask overrides before applying a trial. An unconfirmed change rolls back on timeout, graceful shutdown or the next startup after a crash. A concurrent CLI command leaves a live trial alone. A file edited outside the trial is kept and never blocks startup.
+
+### Fixed
+
+- **Access changes** - revoking a connected client through the management API closes its sessions immediately. A client that receives the explicit revocation stops retrying. Temporary suspension and the older, ambiguous shutdown code 4 cause a longer wait before retrying.
+- **Android split tunneling** - if none of the selected apps are available, the client stops setup and explains how to fix the list. The saved selection survives. When some apps are available, the tunnel stays restricted to them.
+- **Android traffic during a network change** - switching between Wi-Fi and mobile data no longer replaces the VPN interface, so app traffic does not reach the physical network for a moment and open connections survive the switch. The interface is rebuilt when Android has dropped the VPN address, the settings changed or an established session stopped responding. In that case the old interface stays open until the system has moved the routes. Android itself still needs a moment for that move, so enable "Block connections without VPN" in the system settings for a strict kill switch.
+- **Android after a final refusal** - when the server revokes the key or the saved settings cannot be used, the app closes the VPN interface. Before, it reported a stopped VPN but kept the interface open, which left the phone without internet access.
+- **Windows** - background commands for routes, DNS, interface setup and the kill switch no longer open console windows. Cleanup preserves the process marker of a newer connection.
+- **Profiles and network changes** - desktop clients consistently use the explicit network assignment in connection keys. Mobile clients validate addresses and prefixes on import. Desktop clients distinguish changes to the physical network from unrelated interface events.
+- **Server DNS and shutdown** - the DNS proxy waits for the tunnel address before binding. DNS cleanup preserves unrelated firewall rules. The server saves counters for short sessions and flushes traffic statistics on SIGTERM.
+- **Client administration** - client creation validates the role and device binding before saving. Device reset updates the role and enrollment state in management views. Client names are measured in characters.
+- **Web panel and QoS** - corrected the conversion between kbit/s and bytes/s, traffic directions, search, pagination and read-only views. Editing one limit preserves other settings. The API applies QoS when creating clients and rejects invalid DSCP and priority values.
+
 ## [1.3.3] - 2026-12-03
 
 ### Fixed

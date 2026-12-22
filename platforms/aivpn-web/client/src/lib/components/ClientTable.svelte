@@ -2,7 +2,7 @@
   import type { Client, ClientRole } from '$lib/api';
   import { authStore } from '$lib/stores/auth.svelte';
   import StatusBadge from './StatusBadge.svelte';
-  import { Key, QrCode, Edit, Trash2, ShieldOff } from 'lucide-svelte';
+  import { Key, QrCode, Edit, Eye, Trash2, ShieldOff } from 'lucide-svelte';
 
   let {
     clients,
@@ -102,42 +102,44 @@
             {/if}
           </td>
           <td class="px-4 py-3 text-gray-600 dark:text-gray-400 text-xs">
-            ↑{formatBytes(client.stats?.bytes_out ?? 0)} ↓{formatBytes(client.stats?.bytes_in ?? 0)}
+            ↑{formatBytes(client.stats?.bytes_in ?? 0)} ↓{formatBytes(client.stats?.bytes_out ?? 0)}
           </td>
           <td class="px-4 py-3 text-gray-600 dark:text-gray-400 text-xs">
             {client.stats?.last_connected ? new Date(client.stats.last_connected).toLocaleString() : '—'}
           </td>
           <td class="px-4 py-3">
             <div class="flex items-center justify-end gap-1">
-              <button
-                onclick={() => onViewKey(client.id)}
-                class="p-1.5 text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400 rounded"
-                title="Connection Key"
-              >
-                <Key size={15} />
-              </button>
-              <button
-                onclick={() => onViewQr(client.id)}
-                class="p-1.5 text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400 rounded"
-                title="QR Code"
-              >
-                <QrCode size={15} />
-              </button>
+              {#if isAdmin}
+                <button
+                  onclick={() => onViewKey(client.id)}
+                  class="p-1.5 text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400 rounded"
+                  title="Connection Key"
+                >
+                  <Key size={15} />
+                </button>
+                <button
+                  onclick={() => onViewQr(client.id)}
+                  class="p-1.5 text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400 rounded"
+                  title="QR Code"
+                >
+                  <QrCode size={15} />
+                </button>
+              {/if}
               <button
                 onclick={() => onEdit(client.id)}
                 class="p-1.5 text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 rounded"
-                title="Edit"
+                title={isAdmin ? "Edit" : "Details"}
               >
-                <Edit size={15} />
-              </button>
-              <button
-                onclick={() => onDelete(client.id)}
-                class="p-1.5 text-gray-400 hover:text-red-600 dark:hover:text-red-400 rounded"
-                title="Delete"
-              >
-                <Trash2 size={15} />
+                {#if isAdmin}<Edit size={15} />{:else}<Eye size={15} />{/if}
               </button>
               {#if isAdmin}
+                <button
+                  onclick={() => onDelete(client.id)}
+                  class="p-1.5 text-gray-400 hover:text-red-600 dark:hover:text-red-400 rounded"
+                  title="Delete"
+                >
+                  <Trash2 size={15} />
+                </button>
                 <button
                   onclick={() => onRevoke(client.id)}
                   class="p-1.5 text-gray-400 hover:text-red-600 dark:hover:text-red-400 rounded"

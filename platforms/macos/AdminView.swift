@@ -25,11 +25,11 @@ struct AdminClientView: Codable, Identifiable, Equatable {
     let name: String
     let vpn_ip: String
     let enabled: Bool
-    let one_time: Bool
+    var one_time: Bool
     var device_bound: Bool
     let created_at: String
     let expires_at: String?
-    let role: String
+    var role: String
     /// Wave B2a/B3-macOS: this client's per-client exit-node override
     /// (`host:port`), or nil to fall back to the server's global default
     /// (`pool.exit_node`). Mirrors `mgmt_service::ClientView::exit_node`.
@@ -1277,6 +1277,8 @@ struct AdminClientDetailSheet: View {
             isBusy = false
             if success {
                 client.device_bound = false
+                client.one_time = true
+                client.role = "user"
                 resetFeedback = loc.t("admin_reset_device_done")
             } else {
                 actionError = adminErrorMessage(status: status, loc: loc)

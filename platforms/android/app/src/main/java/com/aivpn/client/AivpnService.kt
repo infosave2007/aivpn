@@ -23,6 +23,29 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.net.InetAddress
 
+/**
+ * A new TUN re-assigns the VPN address, but Android moves the routes with a short gap in
+ * which apps reach the internet directly. Rebuild it only when an established session
+ * stopped working: a failed handshake, a network change and suspended access say nothing
+ * about the interface.
+ */
+internal fun shouldRebuildTun(sessionEstablished: Boolean, networkChanged: Boolean, accessPaused: Boolean): Boolean =
+    sessionEstablished && !networkChanged && !accessPaused
+
+/** Whether every address in [expected] (numeric) is present in [assigned]. */
+internal fun hasAddresses(assigned: Collection<InetAddress>, expected: Collection<String>): Boolean {
+    // Compare raw bytes: link addresses carry a scope that numeric strings do not.
+    val present = assigned.map { it.address.toList() }.toSet()
+    return expected.all { InetAddress.getByName(it).address.toList() in present }
+}
+
+/** Polls [condition] until it holds. Returns false when [timeoutMs] runs out first. */
+internal suspend fun awaitCondition(timeoutMs: Long, condition: () -> Boolean): Boolean =
+    withTimeoutOrNull(timeoutMs) {
+        while (!condition()) delay(10)
+        true
+    } ?: false
+
 internal fun shouldSwitchUnderlyingNetwork(currentUsable: Boolean, wifiUpgrade: Boolean, captivePortal: Boolean): Boolean =
     !currentUsable || (wifiUpgrade && !captivePortal)
 
@@ -46,6 +69,17 @@ class AivpnService : VpnService() {
     enum class UiState { DISCONNECTED, CONNECTING, CONNECTED }
 
     companion object {
+        internal fun transportChanged(id: String, preferDirect: Boolean?, restartActive: Boolean = false) {
+            val service = instance ?: return
+            service.mainHandler.post {
+                if (instance !== service || !isServiceActive || service.manualDisconnect ||
+                    service.selectedProfileId != id) return@post
+                if (restartActive || !isEstablished || (preferDirect != null && preferDirect == service.usingExtensionTransport)) {
+                    service.restartAfterNetworkChange()
+                }
+            }
+        }
+
         const val ACTION_CONNECT    = "com.aivpn.CONNECT"
         const val ACTION_DISCONNECT = "com.aivpn.DISCONNECT"
         private const val CHANNEL_ID        = "aivpn_vpn"
@@ -62,6 +96,7 @@ class AivpnService : VpnService() {
         private const val ADAPTIVE_TUN_MTU = 1200
         private const val LEGACY_PREFIX_LEN = 24
         private const val INITIAL_RETRY_DELAY_MS = 500L
+        private const val ROUTE_HANDOVER_TIMEOUT_MS = 1_500L
         private const val MAX_RETRY_DELAY_MS     = 8_000L
         // A session must have stayed up at least this long to count as
         // "genuinely established" for backoff purposes (mirrors desktop
@@ -175,6 +210,7 @@ class AivpnService : VpnService() {
     @Volatile private var vpnInterface: ParcelFileDescriptor? = null
     /** MTU the current [vpnInterface] was built with; 0 when no interface exists. */
     @Volatile private var currentTunMtu: Int = 0
+    @Volatile private var replaceTun = false
     @Volatile private var currentTunIpv6: String? = null
     @Volatile private var currentTunIpv6Prefix: Int = 0
     @Volatile private var currentTunPrefix: Int = 0
@@ -201,6 +237,9 @@ class AivpnService : VpnService() {
     @Volatile private var savedVpnIp: String?      = null
     /** Prefs key the current profile's VPN-IP override is stored under (see [vpnIpOverrideKey]). */
     @Volatile private var savedVpnIpOverrideKey: String? = null
+    @Volatile private var selectedProfileId: String? = null
+    @Volatile private var usingExtensionTransport = false
+
     private data class RequestedNetwork(val gateway: String?, val prefix: Int, val mtu: Int)
     private var requestedNetwork: RequestedNetwork? = null
     @Volatile private var savedServerVpnIp: String? = null
@@ -384,6 +423,7 @@ class AivpnService : VpnService() {
     }
 
     private fun startVpn(
+        profile: SecureStorage.ConnectionProfile,
         serverAddr: String,
         serverKeyBase64: String,
         pskBase64: String? = null,
@@ -436,6 +476,7 @@ class AivpnService : VpnService() {
 
         val requested = RequestedNetwork(serverVpnIp, normalizedPrefixLen, normalizedMtu)
         val sameTarget =
+            selectedProfileId == profile.id &&
             savedServerAddr == serverAddr &&
             savedServerKey == serverKeyBase64 &&
             savedPsk == pskBase64 &&
@@ -456,6 +497,7 @@ class AivpnService : VpnService() {
             return
         }
 
+        selectedProfileId = profile.id
         requestedNetwork = requested
         savedServerAddr  = serverAddr
         savedServerKey   = serverKeyBase64
@@ -517,7 +559,7 @@ class AivpnService : VpnService() {
                 // was active (race window between old session exit and new activation).
                 // We are about to start an intentional new connection.
                 AivpnJni.clearPendingStop()
-                closeTunnel()
+                replaceTun = true
 
                 createNotificationChannel()
                 // Disconnect may have raced in while this job waited on the mutex /
@@ -566,6 +608,7 @@ class AivpnService : VpnService() {
                 }
                 serviceJob = serviceScope.launch {
             val mySessionId = capturedSessionId
+            val transportSession = packagedTransport?.session(this@AivpnService, profile)
             var retryDelayMs = INITIAL_RETRY_DELAY_MS
             var tunnelStartMs = System.currentTimeMillis()
             try {
@@ -581,20 +624,15 @@ class AivpnService : VpnService() {
                         // exit on. An intentional new attempt never honors a stale stop.
                         AivpnJni.clearPendingStop()
                         tunnelStartMs = System.currentTimeMillis()
-                        runTunnel(mySessionId)
+                        runTunnel(mySessionId, profile.id, transportSession)
                         if (instance !== this@AivpnService || mySessionId != sessionId) {
                             throw CancellationException("VPN уже заменен новым подключением")
                         }
                         // runTunnel() returns normally on Rust rekey/network trigger — reconnect fast.
-                        // Keep the TUN open on a plain rekey return (no routing gap, fd reuse), BUT
-                        // rebuild it on a network-trigger return: a Wi-Fi→cellular switch leaves the
-                        // reused interface tunnelling app packets with the device's real source
-                        // address, which the server drops as anti-spoof (TX up, RX 0). Rebuilding
-                        // re-binds the TUN to the VPN IP — the same reason a manual reconnect works.
-                        if (networkTrigger) {
-                            closeTunnel()
-                        }
-                        //
+                        // The TUN stays open across a network change, so no app traffic can
+                        // take the physical network. ensureVpnInterface() rebuilds it when
+                        // Android dropped the VPN address or the settings changed.
+
                         // Guard: if the tunnel exited normally in under 2 s without ever establishing
                         // a session (e.g. Rust returns "" immediately on a transient error), apply
                         // backoff to avoid a busy reconnect loop that drains the battery.
@@ -612,6 +650,9 @@ class AivpnService : VpnService() {
                         }
                     } catch (e: CancellationException) {
                         throw e
+                    } catch (e: TransportConfigurationException) {
+                        lastStatusText = e.message ?: getString(R.string.status_disconnected)
+                        break
                     } catch (e: FatalConfigException) {
                         // Permanently-invalid config — retrying cannot succeed.
                         // Record the reason and break; the finally block below posts
@@ -629,35 +670,19 @@ class AivpnService : VpnService() {
                         isEstablished = false
                         connectedAtMillis = 0L
                         if (manualDisconnect) break
-                        // 3f: an authenticated HandshakeReject is TERMINAL — the server
-                        // already proved it read our PSK-authenticated handshake and
-                        // refused this exact credential (one-time key used / expired /
-                        // disabled), so retrying can never succeed. Stop the loop instead
-                        // of backing off and hammering the server forever under the same
-                        // rejected credential (mirrors the FatalConfigException terminal-
-                        // stop path above — same `break` + `lastStatusText` + finally-block
-                        // terminal notification, just triggered by a polled JNI flag
-                        // instead of a typed exception, since the reject arrives async
-                        // over the wire rather than as a Kotlin-thrown error).
+                        // При окончательном отказе ждем явного действия пользователя.
                         val rejectReason = AivpnJni.handshakeRejectReason()
                         if (rejectReason >= 0) {
                             Log.e(TAG, "Handshake rejected by server (reason=$rejectReason) — not retrying")
                             lastStatusText = handshakeRejectMessage(rejectReason)
                             break
                         }
-                        // Rebuild the TUN on an error-triggered reconnect instead of
-                        // reusing it. A reused interface that survives an underlying
-                        // network change (Wi-Fi→cellular) keeps tunnelling app packets
-                        // with the device's REAL source address (e.g. a carrier-CGNAT
-                        // 10.x) instead of the VPN IP — the server then drops every
-                        // uplink packet as anti-spoof ("dropping packet src=… from
-                        // session owning vpn_ip=…"), so TX flows but RX stays 0. A
-                        // manual disconnect+reconnect worked precisely because it
-                        // rebuilds the interface; do the same here. Inline rekeys never
-                        // reach this catch (they stay in-session), so this does not add
-                        // a routing gap to the steady-state 120 s key rotation. The
-                        // kill switch keeps traffic blocked during the brief rebuild.
-                        closeTunnel()
+                        val pauseMs = AivpnJni.accessRetrySeconds() * 1000L
+                        if (pauseMs == 0L && !networkTrigger && e is TransportPathException) {
+                            transportSession?.pathFailed(sessionEstablished)
+                        }
+                        // Packets sent while waiting stay in the old TUN.
+                        if (shouldRebuildTun(sessionEstablished, networkTrigger, pauseMs > 0L)) replaceTun = true
 
                         // Network-triggered reconnects and reconnects after a genuinely
                         // healthy established session use zero delay so the switch feels
@@ -671,12 +696,13 @@ class AivpnService : VpnService() {
                         val tunnelLifeMs = System.currentTimeMillis() - tunnelStartMs
                         val healthySession = sessionEstablished && tunnelLifeMs >= HEALTHY_SESSION_MS
                         val delayMs = when {
+                            pauseMs > 0L -> pauseMs
                             networkTrigger -> 0L
                             healthySession -> 0L
                             else           -> retryDelayMs
                         }
 
-                        lastStatusText = getString(R.string.status_reconnecting)
+                        lastStatusText = getString(if (pauseMs > 0L) R.string.status_access_paused else R.string.status_reconnecting)
                         uiState = UiState.CONNECTING
                         postStatusCallback(false, lastStatusText)
                         fireTileCallback()
@@ -727,6 +753,9 @@ class AivpnService : VpnService() {
                         // Non-manual terminal exit (today: fatal config). This used
                         // to be silent — no status post, no tile refresh, no event —
                         // leaving the UI frozen at "Connected" while the service died.
+                        // The system stays bound to the service while the TUN is open,
+                        // so stopSelf() alone would leave all app traffic in a dead tunnel.
+                        closeTunnel()
                         notifyTerminalStop(
                             lastStatusText.ifEmpty { getString(R.string.status_disconnected) })
                         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -761,14 +790,16 @@ class AivpnService : VpnService() {
      * fatal and stops the service cleanly (mirroring the native-lib-unavailable
      * path) instead of retrying forever every [MAX_RETRY_DELAY_MS].
      */
+    private class TransportPathException(message: String) : Exception(message)
     private class FatalConfigException(message: String) : Exception(message)
 
-    /** Причина терминального отказа: 1 - разовый ключ, 2 - срок, 3 - отключение, 4 - сертификат. */
+    /** Причины окончательного отказа сервера. */
     private fun handshakeRejectMessage(reason: Int): String = when (reason) {
         1 -> getString(R.string.status_handshake_reject_one_time_used)
         2 -> getString(R.string.status_handshake_reject_expired)
         3 -> getString(R.string.status_handshake_reject_disabled)
         4 -> getString(R.string.status_cert_rejected)
+        5 -> getString(R.string.status_access_revoked)
         else -> getString(R.string.status_handshake_reject_unspecified)
     }
 
@@ -778,7 +809,7 @@ class AivpnService : VpnService() {
      * loop that launched this session — the end-of-session bookkeeping in the
      * finally below is skipped when a newer session has superseded this one (M4).
      */
-    private suspend fun runTunnel(mySessionId: Long) {
+    private suspend fun runTunnel(mySessionId: Long, attemptProfile: String, transportSession: TransportSession?) {
         // M4: mark this session as the latest one to (be about to) touch the
         // native statics — set well before AivpnJni.runTunnel resets them, so a
         // superseded session's finally can never observe reset statics without
@@ -850,9 +881,14 @@ class AivpnService : VpnService() {
         // Use coroutineScope so statsJob is automatically cancelled when runTunnel exits,
         // preventing stale callbacks after disconnect.
         coroutineScope {
+            val verifiedStart = android.os.SystemClock.elapsedRealtime()
             val statsJob = launch {
                 while (isActive) {
                     delay(1_000L)
+                    if (transportSession != null && sessionEstablished && mySessionId == sessionId && AivpnJni.hasVerifiedDownlink()) {
+                        transportSession.connected(AivpnJni.getDownloadBytes() > 0 ||
+                            android.os.SystemClock.elapsedRealtime() - verifiedStart >= HEALTHY_SESSION_MS)
+                    }
                     val tcb = trafficCallback; tcb?.invoke(AivpnJni.getUploadBytes(), AivpnJni.getDownloadBytes())
                     // Apply server-suggested adaptive level silently (takes effect on next
                     // reconnect — ensureVpnInterface() rebuilds the TUN when the desired
@@ -963,24 +999,60 @@ class AivpnService : VpnService() {
                 // registers a provider that can produce one). Absent → null →
                 // the core uses the built-in default transport. Params are only
                 // meaningful alongside a name, so they are gated on it.
-                val transportPrefs = SecureStorage.transportPreferences(this@AivpnService)
-                val extTransportName = transportPrefs
-                    .getString(PrefsKeys.PREF_EXT_TRANSPORT_NAME, null)
-                    ?.takeIf { it.isNotBlank() }
-                val extTransportParams = if (extTransportName != null) {
-                    transportPrefs.getString(PrefsKeys.PREF_EXT_TRANSPORT_PARAMS, null)
+                val choice = if (transportSession != null) {
+                    transportSession.select(underlyingNetwork)
+                } else if (loadTransportDescriptor(this@AivpnService) != null) {
+                    val prefs = SecureStorage.transportPreferences(this@AivpnService)
+                    prefs.getString(PrefsKeys.PREF_EXT_TRANSPORT_NAME, null)?.takeIf { it.isNotBlank() }?.let {
+                        TransportChoice(it, prefs.getString(PrefsKeys.PREF_EXT_TRANSPORT_PARAMS, null).orEmpty())
+                    }
                 } else null
-                val error = withContext(Dispatchers.IO) {
-                    AivpnJni.runTunnel(
-                        this@AivpnService, tunFd, host, port, serverKey, psk, snapMtlsCert,
-                        adaptiveLevel(), deviceKey, initialMaskArg, serverSigningKey,
-                        maskOperatorPubkey, maskVerifyMode,
-                        polymorphicBase, effShareFeedback, effReceiveHints, countryCode(),
-                        priorOutcomesArg, cachedDescriptorsArg,
-                        extTransportName, extTransportParams,
-                    )
+                val owner = currentCoroutineContext()[Job]!!
+                val attempt = NativeAttempt(underlyingNetwork) {
+                    owner.isActive && instance === this@AivpnService && mySessionId == sessionId &&
+                        selectedProfileId == attemptProfile && !manualDisconnect && !networkTrigger &&
+                        currentUnderlyingNetwork == underlyingNetwork
                 }
-                if (error.isNotEmpty()) throw RuntimeException(error)
+                usingExtensionTransport = choice != null
+                val refreshJob = if (choice != null && transportSession != null) launch {
+                    val job = currentCoroutineContext()[Job]!!
+                    val current = {
+                        job.isActive && instance === this@AivpnService && mySessionId == sessionId &&
+                            !manualDisconnect && !networkTrigger && !sessionEstablished &&
+                            currentUnderlyingNetwork == underlyingNetwork
+                    }
+                    if (transportSession.refresh(this@AivpnService, underlyingNetwork, current) && current()) {
+                        AivpnJni.stopTunnel()
+                    }
+                } else if (choice == null && transportSession != null) launch {
+                    val job = currentCoroutineContext()[Job]!!
+                    val current = {
+                        job.isActive && instance === this@AivpnService && mySessionId == sessionId &&
+                            !manualDisconnect && !networkTrigger && !usingExtensionTransport &&
+                            currentUnderlyingNetwork == underlyingNetwork
+                    }
+                    while (current() && !(sessionEstablished && AivpnJni.hasVerifiedDownlink())) delay(500)
+                    if (current()) transportSession.refreshConnected(this@AivpnService) { current() && sessionEstablished }
+                } else null
+                try {
+                    val error = withContext(Dispatchers.IO) {
+                        AivpnJni.runTunnel(
+                            attempt, tunFd, host, port, serverKey, psk, snapMtlsCert,
+                            adaptiveLevel(), deviceKey, initialMaskArg, serverSigningKey,
+                            maskOperatorPubkey, maskVerifyMode,
+                            polymorphicBase, effShareFeedback, effReceiveHints, countryCode(),
+                            priorOutcomesArg, cachedDescriptorsArg,
+                            choice?.name, choice?.paramsJson,
+                        )
+                    }
+                    when {
+                        error.startsWith("PATH:") -> throw TransportPathException(error.removePrefix("PATH:"))
+                        error.isNotEmpty() -> throw RuntimeException(error)
+                        else -> Unit
+                    }
+                } finally {
+                    refreshJob?.cancelAndJoin()
+                }
             } finally {
                 // HIGH-1: the native runTunnel returns when stopTunnel() closes the
                 // socket, but on a manual disconnect / service destroy serviceJob is
@@ -1597,18 +1669,43 @@ class AivpnService : VpnService() {
         }
     }
 
-    /** Защищает сокет и закрепляет его за сетью текущей попытки до connect(). */
-    @Suppress("unused")
-    fun protectTransportSocket(fd: Int): Boolean {
-        if (instance !== this || manualDisconnect || !isServiceActive || !protect(fd)) return false
-        val network = transportUnderlyingNetwork ?: return false
-        return try {
-            ParcelFileDescriptor.fromFd(fd).use { network.bindSocket(it.fileDescriptor) }
-            true
-        } catch (e: Exception) {
-            Log.w(TAG, "Socket binding to underlying network $network failed: ${e.message}")
-            false
+    /** Обратные вызовы JNI принадлежат одной попытке и одной физической сети. */
+    private inner class NativeAttempt(
+        private val network: Network,
+        private val current: () -> Boolean,
+    ) : NativeTunnelCallbacks {
+        override fun getFilesDir(): java.io.File = this@AivpnService.filesDir
+        override fun resolveTransportHost(host: String): Array<String> {
+            if (!current()) throw java.net.UnknownHostException("Подключение отменено")
+            return network.getAllByName(host).mapNotNull { it.hostAddress }.toTypedArray()
         }
+        override fun protectTransportSocket(fd: Int): Boolean {
+            if (!current() || !protect(fd)) return false
+            return try {
+                ParcelFileDescriptor.fromFd(fd).use { network.bindSocket(it.fileDescriptor) }
+                current()
+            } catch (_: Exception) { false }
+        }
+        override fun configureTunnel(networkJson: String): Int =
+            if (current()) this@AivpnService.configureTunnel(networkJson, current) else -1
+        override fun onTunnelReady(host: String) {
+            if (current()) this@AivpnService.onTunnelReady(host)
+        }
+    }
+
+    internal fun reportTransportProgress(text: String, current: () -> Boolean) {
+        mainHandler.post {
+            if (!current() || isEstablished || !isServiceActive || instance !== this) return@post
+            lastStatusText = text
+            postStatusCallback(false, text)
+            updateNotification(text)
+        }
+    }
+
+    /** Возвращает копию TUN, через который разрешен трафик самого приложения. */
+    internal fun duplicateVpnInterface(): ParcelFileDescriptor? = synchronized(tunLock) {
+        if (currentAllowedApps.isNotEmpty() && packageName !in currentAllowedApps) return@synchronized null
+        vpnInterface?.let { ParcelFileDescriptor.dup(it.fileDescriptor) }
     }
 
     /** DNS использует ту же физическую сеть, что и защищенные сокеты. */
@@ -1620,8 +1717,8 @@ class AivpnService : VpnService() {
 
     /** JNI получает собственный dup только после применения проверенного ServerHello. */
     @Suppress("unused")
-    fun configureTunnel(networkJson: String): Int = runBlocking {
-        if (manualDisconnect || !isServiceActive || instance !== this@AivpnService) {
+    private fun configureTunnel(networkJson: String, current: () -> Boolean): Int = runBlocking {
+        if (!current() || manualDisconnect || !isServiceActive || instance !== this@AivpnService) {
             return@runBlocking -1
         }
         if (networkJson != "null") {
@@ -1637,16 +1734,16 @@ class AivpnService : VpnService() {
                     .edit().putString(key, savedVpnIp).apply()
             }
         }
-        ensureVpnInterface()
+        ensureVpnInterface(current)
         synchronized(tunLock) {
-            if (manualDisconnect || !isServiceActive || instance !== this@AivpnService) {
+            if (!current() || manualDisconnect || !isServiceActive || instance !== this@AivpnService) {
                 return@synchronized -1
             }
             ParcelFileDescriptor.dup(requireNotNull(vpnInterface).fileDescriptor).detachFd()
         }
     }
 
-    private suspend fun ensureVpnInterface() {
+    private suspend fun ensureVpnInterface(current: () -> Boolean = { true }) {
         val tunMtu = TunnelMtu.effective(savedVpnMtu, isAdaptiveEnabled(), savedIpv6 != null)
         val tunAddress4 = savedVpnIp ?: "10.0.0.2"
         val tunPrefixLen = savedVpnPrefixLen.coerceIn(1, 30)
@@ -1654,28 +1751,33 @@ class AivpnService : VpnService() {
         val excludedIPs = if (splitEnabled) resolveDomainExclusions() else emptyList()
         currentCoroutineContext().ensureActive()
         val excludedNames = excludedIPs.map { it.hostAddress ?: "" }.toSet()
-        val allowedApps = if (splitEnabled) SecureStorage.loadAllowedApps(this).toSet() else emptySet()
+        val selectedApps = if (splitEnabled) SecureStorage.loadAllowedApps(this).toSet() else emptySet()
+        val connectivity = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val routedBefore = routedVpnInterfaces(connectivity)
+        var superseded: ParcelFileDescriptor? = null
         synchronized(tunLock) {
-            if (manualDisconnect || !isServiceActive || instance !== this) {
+            if (!current() || manualDisconnect || !isServiceActive || instance !== this) {
                 throw CancellationException("Настройка завершенного VPN отменена")
             }
-            if (vpnInterface != null) {
-                if (currentTunMtu == tunMtu && currentTunAddress == tunAddress4 &&
+            // Повторно проверяем список и при переиспользовании TUN.
+            val builder = Builder()
+            val allowedApps = resolveTunnelApps(selectedApps) { pkg ->
+                try {
+                    builder.addAllowedApplication(pkg)
+                    true
+                } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+                    false
+                }
+            } ?: throw FatalConfigException(getString(R.string.status_split_apps_unavailable))
+            val previous = vpnInterface
+            if (previous != null) {
+                if (!replaceTun && currentTunMtu == tunMtu && currentTunAddress == tunAddress4 &&
                     currentTunIpv6 == savedIpv6 && currentTunIpv6Prefix == savedIpv6Prefix &&
-                    currentTunPrefix == tunPrefixLen && currentExcludedIPs == excludedNames && currentAllowedApps == allowedApps) {
+                    currentTunPrefix == tunPrefixLen && currentExcludedIPs == excludedNames && currentAllowedApps == allowedApps &&
+                    hasAddresses(tunInterfaceAddresses(), listOfNotNull(tunAddress4, savedIpv6))) {
                     return
                 }
-                // The desired MTU or address changed since this interface was built —
-                // both only apply at establish() time, so rebuild. Address changes come
-                // from a pool re-home (server-assigned VPN IP differs from the key); MTU
-                // changes come from the adaptive level. This runs only at a reconnect
-                // boundary (no live session holds the fd) and mirrors the first connect;
-                // the brief routing gap is the price of the new value taking effect.
-                Log.i(
-                    TAG,
-                    "TUN params changed (mtu $currentTunMtu->$tunMtu addr $currentTunAddress->$tunAddress4) — recreating VPN interface",
-                )
-                closeTunnel()
+                Log.i(TAG, "Обновление интерфейса VPN")
             }
 
             // Diagnostic: surface the EXACT address set on the TUN. A
@@ -1701,7 +1803,7 @@ class AivpnService : VpnService() {
                 // setBlocking(false): Rust uses epoll/AsyncFd on the raw fd.
                 // allowBypass() is intentionally NOT called — default behaviour
                 // prevents any app from bypassing the VPN tunnel.
-                val b = Builder()
+                val b = builder
                     .setSession("AIVPN")
                     .addAddress(tunAddress4, tunPrefixLen)
                     .setMtu(tunMtu)
@@ -1732,13 +1834,6 @@ class AivpnService : VpnService() {
                         Log.w(TAG, "Skipping invalid DNS server: $dns")
                     }
                 }
-                for (pkg in allowedApps) {
-                    try {
-                        b.addAllowedApplication(pkg)
-                    } catch (_: Exception) {
-                        // Package may have been uninstalled — skip silently
-                    }
-                }
                 return b
             }
 
@@ -1751,6 +1846,8 @@ class AivpnService : VpnService() {
                         "IPv6=${savedIpv6 ?: "disabled"}: ${e.message}",
                 )
             }
+            superseded = previous
+            replaceTun = false
             currentTunIpv6 = savedIpv6
             currentTunIpv6Prefix = savedIpv6Prefix
             currentTunPrefix = tunPrefixLen
@@ -1759,7 +1856,51 @@ class AivpnService : VpnService() {
             currentTunMtu = tunMtu
             currentTunAddress = tunAddress4
         }
+        superseded?.let { closeAfterRouteHandover(it, connectivity, routedBefore) }
     }
+
+    /**
+     * establish() returns before the system moves the VPN routes to the new interface.
+     * Closing the old one right away removes its routes first, and until the move is
+     * done apps reach the internet through the physical network. Keep it open until the
+     * VPN network reports the new interface.
+     */
+    private suspend fun closeAfterRouteHandover(
+        old: ParcelFileDescriptor,
+        connectivity: ConnectivityManager,
+        routedBefore: Set<String>,
+    ) {
+        val opened = vpnInterface
+        try {
+            val moved = awaitCondition(ROUTE_HANDOVER_TIMEOUT_MS) {
+                // A disconnect closed the new interface: nothing left to hand over to.
+                vpnInterface !== opened || (routedVpnInterfaces(connectivity) - routedBefore).isNotEmpty()
+            }
+            if (!moved) Log.w(TAG, "VPN routes did not move to the new interface in time")
+        } finally {
+            try { old.close() } catch (_: java.io.IOException) {}
+        }
+    }
+
+    /** Addresses on TUN interfaces; empty when the system does not let the app list them. */
+    private fun tunInterfaceAddresses(): List<InetAddress> = try {
+        java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            .filter { it.name.startsWith("tun") }
+            .flatMap { it.inetAddresses.toList() }
+    } catch (e: java.net.SocketException) {
+        Log.w(TAG, "Cannot list interface addresses: ${e.message}")
+        emptyList()
+    }
+
+    /** Interfaces that the system currently uses for VPN networks. */
+    @Suppress("DEPRECATION")
+    private fun routedVpnInterfaces(connectivity: ConnectivityManager): Set<String> =
+        connectivity.allNetworks
+            .filter {
+                connectivity.getNetworkCapabilities(it)
+                    ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            }
+            .mapNotNullTo(mutableSetOf()) { connectivity.getLinkProperties(it)?.interfaceName }
 
     /** Адреса исключений обновляются при подключении через DNS физической сети. */
     private fun resolveDomainExclusions(): List<InetAddress> {
@@ -1941,6 +2082,7 @@ class AivpnService : VpnService() {
             catch (e: Exception) { Log.e(TAG, "mTLS cert decode failed: ${e.message}"); null }
         }
         startVpn(
+            profile         = profile,
             serverAddr      = parsed.server,
             serverKeyBase64 = parsed.serverKey,
             pskBase64       = parsed.psk,

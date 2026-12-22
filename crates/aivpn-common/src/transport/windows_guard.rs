@@ -197,29 +197,7 @@ impl SocketGuard for InterfaceGuard {
         }
         let family = protocol.iAddressFamily as u16;
         let index = physical_interface(family)?;
-        let (level, option, value) = match family {
-            AF_INET => (IPPROTO_IP, IP_UNICAST_IF, index.to_be()),
-            AF_INET6 => (IPPROTO_IPV6, IPV6_UNICAST_IF, index),
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "неизвестное семейство сокета",
-                )
-                .into())
-            }
-        };
-        if unsafe {
-            setsockopt(
-                socket,
-                level,
-                option,
-                ptr::from_ref(&value).cast(),
-                size_of::<u32>() as i32,
-            )
-        } == SOCKET_ERROR
-        {
-            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }).into());
-        }
+        bind_interface(socket, family, index)?;
         Ok(())
     }
 
@@ -238,4 +216,33 @@ impl SocketGuard for InterfaceGuard {
             guarded_dns::resolve(self, &servers, host, port).await
         })
     }
+}
+
+pub fn bind_interface(socket: SOCKET, family: u16, index: u32) -> io::Result<()> {
+    if index == 0 {
+        return Err(io::Error::other("Не задан сетевой интерфейс"));
+    }
+    let (level, option, value) = match family {
+        AF_INET => (IPPROTO_IP, IP_UNICAST_IF, index.to_be()),
+        AF_INET6 => (IPPROTO_IPV6, IPV6_UNICAST_IF, index),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "неизвестное семейство сокета",
+            ))
+        }
+    };
+    if unsafe {
+        setsockopt(
+            socket,
+            level,
+            option,
+            ptr::from_ref(&value).cast(),
+            size_of::<u32>() as i32,
+        )
+    } == SOCKET_ERROR
+    {
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    Ok(())
 }

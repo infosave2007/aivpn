@@ -5,6 +5,9 @@ import UserNotifications
 // MARK: - Helper Protocol Types
 
 struct HelperRequest: Codable {
+    #if PROFILE_EDITOR
+    var profileData: Data?
+    #endif
     let action: String
     let key: String?
     let splitEnabled: Bool?
@@ -627,8 +630,16 @@ class VPNManager: ObservableObject {
         // Determine binary path — prefer the one bundled in the app
         let binaryPath = helperClientBinaryPath()
 
-        let request = HelperRequest(
-            action: "connect",
+        #if PROFILE_EDITOR
+        let payload: Data?
+        do { payload = try ProfileBridge.export(normalizedKey) }
+        catch { isConnecting = false; lastError = error.localizedDescription; return }
+        let connectAction = payload == nil ? "connect" : "connectProfile"
+        #else
+        let connectAction = "connect"
+        #endif
+        var request = HelperRequest(
+            action: connectAction,
             key: normalizedKey,
             fullTunnel: fullTunnel,
             binaryPath: binaryPath,
@@ -651,6 +662,9 @@ class VPNManager: ObservableObject {
             splitEnabled: UserDefaults.standard.object(forKey: "splitEnabled") as? Bool ?? true
         )
 
+        #if PROFILE_EDITOR
+        request.profileData = payload
+        #endif
         sendToHelper(request) { [weak self] response in
             guard let self = self else { return }
 
@@ -758,6 +772,18 @@ class VPNManager: ObservableObject {
         var env = ProcessInfo.processInfo.environment
         env["RUST_LOG"] = "info"
         env["AIVPN_CONNECTION_KEY"] = normalizedKey
+        env.removeValue(forKey: "AIVPN_TRANSPORT")
+        env.removeValue(forKey: "AIVPN_TRANSPORT_PARAMS")
+        #if PROFILE_EDITOR
+        do {
+            if try ProfileBridge.export(normalizedKey) != nil { env["AIVPN_TRANSPORT"] = "saved-profile" }
+        } catch {
+            isProxyMode = false
+            isConnecting = false
+            lastError = error.localizedDescription
+            return
+        }
+        #endif
         process.environment = env
 
         let logHandle = FileHandle(forWritingAtPath: proxyLogPath)

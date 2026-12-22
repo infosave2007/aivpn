@@ -35,6 +35,30 @@ mod carrier_mtu_tests {
     use super::*;
 
     #[test]
+    fn explicit_profile_network_takes_precedence_and_never_falls_back_on_error() {
+        use serde_json::json;
+        let mut profile = json!({"i":"10.0.0.2", "n":{
+            "client_ip":"10.7.3.9", "server_vpn_ip":"10.7.0.1", "prefix_len":20
+        }});
+        let read = ClientNetworkConfig::from_profile;
+        assert_eq!(
+            read(&profile).unwrap().unwrap().client_ip,
+            Ipv4Addr::new(10, 7, 3, 9)
+        );
+        profile["n"]["prefix_len"] = json!(24);
+        assert!(read(&profile).is_err());
+        profile["n"] = json!({});
+        assert!(read(&profile).is_err());
+        profile["n"] = json!(null);
+        assert_eq!(
+            read(&profile).unwrap().unwrap().client_ip,
+            Ipv4Addr::new(10, 0, 0, 2)
+        );
+        assert!(read(&json!({"i":"malformed"})).is_err());
+        assert!(read(&json!({})).unwrap().is_none());
+    }
+
+    #[test]
     fn non_unicast_addresses_are_rejected_in_server_and_client_assignments() {
         for address in [
             "0.1.2.3",
@@ -371,6 +395,25 @@ fn default_mdh_len() -> u16 {
 }
 
 impl ClientNetworkConfig {
+    /// Блок n имеет приоритет над прежним полем i. Поврежденный блок
+    /// нельзя заменять адресом из старого ключа или параметров запуска.
+    pub fn from_profile(profile: &serde_json::Value) -> Result<Option<Self>> {
+        if let Some(network) = profile.get("n").filter(|value| !value.is_null()) {
+            let config: Self = serde_json::from_value(network.clone())
+                .map_err(|_| Error::InvalidPacket("Invalid profile network configuration"))?;
+            config.validate()?;
+            return Ok(Some(config));
+        }
+        let Some(address) = profile.get("i").filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        let address = address
+            .as_str()
+            .and_then(|value| value.parse().ok())
+            .ok_or(Error::InvalidPacket("Invalid profile IPv4 address"))?;
+        Ok(Some(Self::from_legacy_address(address)))
+    }
+
     /// Параметры старого ключа, в котором указан только IPv4 клиента.
     pub fn from_legacy_address(client_ip: Ipv4Addr) -> Self {
         Self {

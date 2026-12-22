@@ -143,7 +143,7 @@ pub(crate) fn choose_application(lang: crate::localization::Lang) -> Option<Stri
     )
 }
 
-fn choose_file(title: &str, filter: &str) -> Option<String> {
+pub(crate) fn choose_file(title: &str, filter: &str) -> Option<String> {
     use winapi::um::commdlg::{
         GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
         OPENFILENAMEW,

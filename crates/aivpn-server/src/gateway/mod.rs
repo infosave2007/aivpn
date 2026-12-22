@@ -12,7 +12,7 @@ use dashmap::DashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -74,11 +74,12 @@ mod security;
 use security::{hash_addr, verify_device_enrollment_proof};
 
 mod kernel_offload;
+pub(crate) use kernel_offload::harvest_kernel_counters;
 use kernel_offload::{
-    harvest_kernel_counters, kernel_claim_deliver, kernel_clear_offload, kernel_client_key,
-    kernel_input_from_session, kernel_maintain, kernel_note_rejected, kernel_qos_decide,
-    kernel_wire_layout, make_kernel_downlink, make_kernel_update_tags, session_allows_client_data,
-    QosGate, ReplayGate, KERNEL_DOWNLINK_ARMED,
+    kernel_claim_deliver, kernel_clear_offload, kernel_client_key, kernel_input_from_session,
+    kernel_maintain, kernel_note_rejected, kernel_qos_decide, kernel_wire_layout,
+    make_kernel_downlink, make_kernel_update_tags, session_allows_client_data, QosGate, ReplayGate,
+    KERNEL_DOWNLINK_ARMED,
 };
 
 mod recording;
@@ -182,6 +183,10 @@ fn route_sync_must_be_dropped_unverified(
 /// Gateway server
 pub struct Gateway {
     config: GatewayConfig,
+    #[cfg(all(feature = "management-api", unix))]
+    pub(crate) management_api: Option<crate::management_api::ServeConfig>,
+    #[cfg(feature = "dns")]
+    pub(crate) dns_config: Option<crate::dns_proxy::DnsProxyConfig>,
     session_manager: Arc<SessionManager>,
     udp_socket: Option<Arc<MaskSocket>>,
     nat_forwarder: Option<Arc<NatForwarder>>,
@@ -434,26 +439,6 @@ const MAX_FALLBACK_SCANS_PER_SEC: u64 = 20;
 const MAX_HANDSHAKE_SCANS_PER_SEC: u64 = 100;
 
 impl Gateway {
-    /// Сохранить отложенные счетчики перед удалением сессии.
-    pub(super) fn flush_session_traffic(&self, session: &Arc<parking_lot::Mutex<Session>>) {
-        let (client_id, received, sent) = {
-            let mut sess = session.lock();
-            let (rx, tx) = self
-                .kernel_accel
-                .as_ref()
-                .map(|ka| harvest_kernel_counters(ka, &mut sess))
-                .unwrap_or((0, 0));
-            let received = std::mem::take(&mut sess.pending_bytes_in).saturating_add(rx);
-            let sent = std::mem::take(&mut sess.pending_bytes_out).saturating_add(tx);
-            (sess.client_id.clone(), received, sent)
-        };
-        if let (Some(db), Some(id)) = (self.client_db.as_ref(), client_id) {
-            if received != 0 || sent != 0 {
-                db.record_traffic(&id, received, sent);
-            }
-        }
-    }
-
     pub fn mask_store(&self) -> Option<Arc<crate::mask_store::MaskStore>> {
         self.mask_store.clone()
     }
@@ -701,32 +686,20 @@ impl Gateway {
         }
     }
 
-    /// P1.3 (admin revoke): force-disconnect any live session(s) for
-    /// `client_id` on THIS node — sends `ControlPayload::Shutdown{reason:
-    /// 4 /* revoked */}` to each, then immediately `remove_session`s it.
-    /// Called synchronously from the in-tunnel `MgmtRequest` revoke arm
-    /// (see `handle_control_message`'s `MgmtRequest` match) right after a
-    /// successful `mgmt_service::revoke`, so a connected client is dropped
-    /// in the SAME round-trip as the admin's revoke request — unlike the
-    /// REST revoke path (`management_api.rs`), whose `ApiState` holds no
-    /// `Gateway`/`SessionManager` handle and so falls back to the periodic
-    /// revocation sweep in `run()` (which now also sends this same
-    /// `Shutdown{reason:4}`, just up to ~5s later). See
-    /// `mgmt_service::revoke`'s doc comment for the full split.
-    ///
-    /// Reason code 4 = revoked, alongside the pre-existing
-    /// 1=one-time-used/2=expired/3=disabled `Shutdown` reasons already sent
-    /// elsewhere in this file.
-    ///
+    /// Сразу после записи отзыва отключаем клиента и уведомляем соседей
+    /// по пулу. Оба интерфейса управления используют один порядок действий.
+    pub(crate) async fn finish_revocation(&self, client_id: &str) {
+        self.force_disconnect_client(client_id).await;
+        self.trigger_priority_pool_beacon();
+    }
+
+    /// Отзыв окончательный. Не используем общий код 4 старых серверов.
     /// A client should hold at most one live session per node in normal
     /// operation (`SessionManager::cleanup_old_sessions_for_client_id`
     /// already evicts stale duplicates on every fresh handshake), but this
     /// collects and drops every matching session defensively rather than
     /// assuming exactly one.
     async fn force_disconnect_client(&self, client_id: &str) {
-        if self.udp_socket.is_none() {
-            return;
-        }
         let targets: Vec<([u8; 16], Arc<parking_lot::Mutex<Session>>)> = self
             .session_manager
             .iter_sessions()
@@ -741,7 +714,9 @@ impl Gateway {
             let _ = ka.client_revoke(&kernel_client_key(client_id));
         }
         for (session_id, session) in targets {
-            let shutdown = ControlPayload::Shutdown { reason: 4 };
+            let shutdown = ControlPayload::HandshakeReject {
+                reason: aivpn_common::protocol::REVOKED_REJECT_REASON,
+            };
             // `send_control_message` (not `_via` with the CATALOG mdh):
             // a session running a generated/custom mask has a different
             // MDH length, and a catalog-mdh packet lands at the wrong
@@ -754,7 +729,6 @@ impl Gateway {
                     client_id, e
                 );
             }
-            self.flush_session_traffic(&session);
             self.remove_session_and_state(&session_id);
             warn!(
                 "Force-disconnected session {:02x}{:02x}{:02x}{:02x} — client {} revoked",
@@ -887,6 +861,10 @@ impl Gateway {
             config.idle_timeout_secs,
         ));
 
+        if let Some(db) = &config.client_db {
+            session_manager.attach_accounting(db);
+        }
+
         // Initialize neural resonance module (Patent 1)
         let mut neural = NeuralResonanceModule::new(config.neural_config.clone())
             .map_err(|e| Error::Session(format!("Neural module init failed: {}", e)))?;
@@ -931,6 +909,10 @@ impl Gateway {
 
         Ok(Self {
             config: config.clone(),
+            #[cfg(all(feature = "management-api", unix))]
+            management_api: None,
+            #[cfg(feature = "dns")]
+            dns_config: None,
             session_manager,
             udp_socket: None,
             nat_forwarder: None,
@@ -1418,7 +1400,7 @@ mod tests {
         .unwrap();
         let without_exit = db.add_client("no-exit").unwrap();
 
-        let mut config = make_test_gateway_config("exit-cache");
+        let (_directory, mut config) = make_test_gateway_config("exit-cache");
         config.client_db = Some(db.clone());
         let gateway = Gateway::new(config).expect("gateway constructs");
 
@@ -1536,7 +1518,7 @@ mod tests {
         // still backing off / never connected.
         let _rx_a = dialer.test_register_live_session("exit-a.example.com:51820");
 
-        let mut config = make_test_gateway_config("exit-decision");
+        let (_directory, mut config) = make_test_gateway_config("exit-decision");
         config.client_db = Some(db.clone());
         let mut gateway = Gateway::new(config).expect("gateway constructs");
         gateway.set_masked_exit(dialer, "global-exit.example.com:51820".to_string());
@@ -1672,7 +1654,7 @@ mod tests {
             .expect("dialer constructs with a valid sync_key + node_id");
         dialer.test_mark_started(Arc::new(std::sync::atomic::AtomicBool::new(false)));
 
-        let config = make_test_gateway_config("p1-live-swap");
+        let (_directory, config) = make_test_gateway_config("p1-live-swap");
         let mut gateway = Gateway::new(config).expect("gateway constructs");
         gateway.set_pool_dialer(dialer.clone());
 
@@ -1722,7 +1704,7 @@ mod tests {
     /// `exit_decision_for_session` still returning `NoExit`).
     #[test]
     fn apply_global_exit_update_noop_without_pool_dialer() {
-        let config = make_test_gateway_config("p1-live-swap-no-dialer");
+        let (_directory, config) = make_test_gateway_config("p1-live-swap-no-dialer");
         let gateway = Gateway::new(config).expect("gateway constructs");
 
         gateway.apply_global_exit_update(Some("should-be-ignored:51820".to_string()));
@@ -1791,7 +1773,7 @@ mod tests {
         // teardown tests.
         dialer.test_spawn_startup_peer("startup-pool-sync-peer:443");
 
-        let mut config = make_test_gateway_config("wave2-teardown");
+        let (_directory, mut config) = make_test_gateway_config("wave2-teardown");
         config.client_db = Some(db.clone());
         let mut gateway = Gateway::new(config).expect("gateway constructs");
         gateway.set_pool_dialer(dialer.clone());
@@ -1834,7 +1816,7 @@ mod tests {
     /// node has no `pool_dialer` wired at all.
     #[test]
     fn teardown_unused_exit_dials_noop_without_pool_dialer() {
-        let config = make_test_gateway_config("wave2-teardown-no-dialer");
+        let (_directory, config) = make_test_gateway_config("wave2-teardown-no-dialer");
         let gateway = Gateway::new(config).expect("gateway constructs");
         gateway.teardown_unused_exit_dials();
     }
@@ -1893,7 +1875,7 @@ mod tests {
         dialer.test_mark_started(Arc::new(std::sync::atomic::AtomicBool::new(false)));
         assert!(!dialer.is_dialed_peer("runtime-exit.example.com:51820"));
 
-        let mut config = make_test_gateway_config("b2c-runtime-add-peer");
+        let (_directory, mut config) = make_test_gateway_config("b2c-runtime-add-peer");
         config.client_db = Some(db.clone());
         let mut gateway = Gateway::new(config).expect("gateway constructs");
         gateway.set_pool_dialer(dialer.clone());
@@ -1951,7 +1933,7 @@ mod tests {
         let dialer = PoolDialer::new(db.clone(), &pool_cfg, vec![], None, None).unwrap();
         dialer.test_mark_started(Arc::new(std::sync::atomic::AtomicBool::new(false)));
 
-        let mut config = make_test_gateway_config("b2c-idempotent-hook");
+        let (_directory, mut config) = make_test_gateway_config("b2c-idempotent-hook");
         config.client_db = Some(db.clone());
         let mut gateway = Gateway::new(config).expect("gateway constructs");
         gateway.set_pool_dialer(dialer.clone());
@@ -1984,41 +1966,27 @@ mod tests {
         let db = Arc::new(ClientDatabase::load(&dir.path().join("clients.json"), network).unwrap());
         db.add_client("no-pool-dialer-client").unwrap();
 
-        let mut config = make_test_gateway_config("b2c-no-dialer");
+        let (_directory, mut config) = make_test_gateway_config("b2c-no-dialer");
         config.client_db = Some(db);
         let gateway = Gateway::new(config).expect("gateway constructs");
 
         gateway.add_dial_peers_for_client_exits();
     }
 
-    /// Build a `GatewayConfig` pointing at a fresh temp mask directory
-    /// seeded with one preset mask, so `Gateway::new` (which requires at
-    /// least one mask on disk) succeeds without needing root or any real
-    /// network/TUN setup — `Gateway::new` never binds a socket or opens a
-    /// TUN device, only `run()` does. `label` plus a monotonic counter keep
-    /// each call's directory unique so parallel `#[test]` runs never
-    /// collide. Neural is disabled to keep construction fast and dependency-
-    /// free for these tests.
-    fn make_test_gateway_config(label: &str) -> GatewayConfig {
+    /// Временная папка живет до конца теста, в том числе при панике.
+    fn make_test_gateway_config(label: &str) -> (tempfile::TempDir, GatewayConfig) {
         make_test_gateway_config_with_mask(label, webrtc_zoom_v3())
     }
 
-    /// Like `make_test_gateway_config`, but seeds the mask dir with the given
-    /// mask, which therefore becomes the catalog's primary mask.
     fn make_test_gateway_config_with_mask(
         label: &str,
         mut mask: aivpn_common::mask::MaskProfile,
-    ) -> GatewayConfig {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mask_dir = std::env::temp_dir().join(format!(
-            "aivpn-test-gw-{}-{}-{}",
-            std::process::id(),
-            label,
-            id
-        ));
-        std::fs::create_dir_all(&mask_dir).expect("create temp mask dir");
+    ) -> (tempfile::TempDir, GatewayConfig) {
+        let directory = tempfile::Builder::new()
+            .prefix(&format!("aivpn-test-gw-{label}-"))
+            .tempdir()
+            .unwrap();
+        let mask_dir = directory.path().to_path_buf();
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&[71; 32]);
         crate::test_masks::sign(&mut mask, &signing_key);
         let json = serde_json::to_string_pretty(&mask).expect("serialize preset mask");
@@ -2038,7 +2006,7 @@ mod tests {
         config.mask_signing_key = Some([71; 32]);
         config.mask_operator_pubkey = Some(signing_key.verifying_key().to_bytes());
         config.enable_neural = false;
-        config
+        (directory, config)
     }
 
     /// Масочный PoolSync проходит реальный decrypt/dispatch и изоляцию ролей.
@@ -2051,7 +2019,7 @@ mod tests {
             crypto,
             protocol::{ControlPayload, InnerType},
         };
-        let config = make_test_gateway_config_with_mask(label, mask.clone());
+        let (_directory, config) = make_test_gateway_config_with_mask(label, mask.clone());
         let db = config.client_db.clone().unwrap();
         let gateway = Gateway::new(config).unwrap();
         let sender_dir = tempfile::tempdir().unwrap();
@@ -2141,7 +2109,8 @@ mod tests {
         use aivpn_common::crypto;
         use aivpn_common::protocol::{ControlPayload, InnerType};
         use tokio::net::UdpSocket;
-        let mut gateway = Gateway::new(make_test_gateway_config("initial-no-effects")).unwrap();
+        let (_directory, config) = make_test_gateway_config("initial-no-effects");
+        let mut gateway = Gateway::new(config).unwrap();
         gateway.udp_socket = Some(super::MaskSocket::new(Arc::new(
             UdpSocket::bind("127.0.0.1:0").await.unwrap(),
         )));
@@ -2527,7 +2496,7 @@ mod tests {
     /// not just present.
     #[test]
     fn preset_tag_offsets_cached_at_construction_matches_presets() {
-        let config = make_test_gateway_config("presetoffsets");
+        let (_directory, config) = make_test_gateway_config("presetoffsets");
         let gateway = Gateway::new(config).expect("gateway constructs");
         let expected =
             super::distinct_tag_offsets_of(aivpn_common::mask::preset_masks::all().iter());
@@ -2546,7 +2515,8 @@ mod tests {
     fn adjacent_window_packets_do_not_consume_recovery_budget() {
         use super::{crypto, Instant, MAX_FALLBACK_SCANS_PER_SEC, TAG_SIZE};
         for embedded in [false, true] {
-            let gateway = Gateway::new(make_test_gateway_config("adjacent-window")).unwrap();
+            let (_directory, config) = make_test_gateway_config("adjacent-window");
+            let gateway = Gateway::new(config).unwrap();
             let addr: SocketAddr = "203.0.113.7:40000".parse().unwrap();
             let session = gateway
                 .session_manager
@@ -2580,7 +2550,8 @@ mod tests {
 
     #[test]
     fn exhausted_recovery_is_not_reported_as_missing_session() {
-        let gateway = Gateway::new(make_test_gateway_config("recovery-limited")).unwrap();
+        let (_directory, config) = make_test_gateway_config("recovery-limited");
+        let gateway = Gateway::new(config).unwrap();
         *gateway.fallback_scan_budget.lock() =
             (super::MAX_FALLBACK_SCANS_PER_SEC, std::time::Instant::now());
         let result = gateway
@@ -2595,7 +2566,8 @@ mod tests {
     #[tokio::test]
     async fn established_peer_cannot_repeat_expensive_handshake_without_pause() {
         use aivpn_common::error::Error;
-        let gateway = Gateway::new(make_test_gateway_config("established-cooldown")).unwrap();
+        let (_directory, config) = make_test_gateway_config("established-cooldown");
+        let gateway = Gateway::new(config).unwrap();
         let addr = "203.0.113.7:40000".parse().unwrap();
         gateway
             .session_manager
@@ -2612,7 +2584,8 @@ mod tests {
 
     #[tokio::test]
     async fn established_peer_probe_resumes_without_extending_pause_on_each_packet() {
-        let gateway = Gateway::new(make_test_gateway_config("reconnect-probe")).unwrap();
+        let (_directory, config) = make_test_gateway_config("reconnect-probe");
+        let gateway = Gateway::new(config).unwrap();
         let addr = "203.0.113.7:40000".parse().unwrap();
         gateway
             .session_manager
@@ -2637,7 +2610,7 @@ mod tests {
         };
         use aivpn_common::crypto::{self, KeyPair};
         use aivpn_common::protocol::{ControlPayload, InnerType};
-        let mut config = make_test_gateway_config("real-reconnect");
+        let (_directory, mut config) = make_test_gateway_config("real-reconnect");
         config.polymorphic_all_sessions = true;
         let mut gateway = Gateway::new(config).unwrap();
         let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -2749,7 +2722,7 @@ mod tests {
     /// construction, not on every call.
     #[test]
     fn distinct_tag_offsets_merges_cached_presets_with_live_catalog_without_mutating_cache() {
-        let config = make_test_gateway_config("mergeoffsets");
+        let (_directory, config) = make_test_gateway_config("mergeoffsets");
         let gateway = Gateway::new(config).expect("gateway constructs");
         let preset_only = gateway.preset_tag_offsets.clone();
 
@@ -2797,7 +2770,7 @@ mod tests {
     /// process (the full crate's test suite runs multi-threaded by default).
     #[test]
     fn distinct_tag_offsets_hot_path_is_cheap_at_scale() {
-        let config = make_test_gateway_config("perfoffsets");
+        let (_directory, config) = make_test_gateway_config("perfoffsets");
         let gateway = Gateway::new(config).expect("gateway constructs");
 
         const N: u32 = 50_000;
@@ -2873,7 +2846,8 @@ mod tests {
     #[tokio::test]
     async fn gateway_data_liveness_uses_assigned_addresses_and_regular_downlink() {
         use aivpn_common::data_liveness::{DataLiveness, Reply};
-        let mut gateway = Gateway::new(make_test_gateway_config("data-liveness")).unwrap();
+        let (_directory, config) = make_test_gateway_config("data-liveness");
+        let mut gateway = Gateway::new(config).unwrap();
         let client_ip = "10.0.0.2".parse().unwrap();
         let gateway_ip = gateway.config.network_config.server_vpn_ip;
         let session = make_bare_session(None);
@@ -2941,7 +2915,8 @@ mod tests {
     async fn diagnostic_data_budget_survives_restarted_phases() {
         use aivpn_common::diagnostics::{self as diag, data};
         use std::time::Instant;
-        let mut gateway = Gateway::new(make_test_gateway_config("diagnostic-budget")).unwrap();
+        let (_directory, config) = make_test_gateway_config("diagnostic-budget");
+        let mut gateway = Gateway::new(config).unwrap();
         let mut packets = gateway.chain_reverse_rx.take().unwrap();
         let session = make_bare_session(None);
         session.lock().vpn_ip = Some("10.0.0.2".parse().unwrap());
@@ -3003,7 +2978,6 @@ mod tests {
         for _ in 0..256 {
             assert!(session.lock().diagnostic_budget.take(Instant::now()));
         }
-        std::fs::remove_dir_all(&gateway.config.mask_dir).unwrap();
     }
 
     /// `Gateway::session_role` (used by both the `Capabilities` push and
@@ -3036,7 +3010,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut config = make_test_gateway_config("session-role");
+        let (_directory, mut config) = make_test_gateway_config("session-role");
         config.client_db = Some(db.clone());
         let gateway = Gateway::new(config).expect("gateway constructs");
 
@@ -3090,7 +3064,7 @@ mod tests {
         use aivpn_common::crypto;
         use aivpn_common::protocol::ControlPayload;
         for broken_database in [true, false] {
-            let (gateway, session, device) = mtls_fixture().await;
+            let (_directory, gateway, session, device) = mtls_fixture().await;
             let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let addr = receiver.local_addr().unwrap();
             session.lock().client_addr = addr;
@@ -3151,11 +3125,12 @@ mod tests {
     }
 
     async fn mtls_fixture() -> (
+        tempfile::TempDir,
         Gateway,
         Arc<parking_lot::Mutex<Session>>,
         aivpn_common::crypto::KeyPair,
     ) {
-        let mut config = make_test_gateway_config("verified-mtls");
+        let (directory, mut config) = make_test_gateway_config("verified-mtls");
         config.server_private_key = [19; 32];
         let ca = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
         config.mtls = Some(crate::mtls::MtlsConfig {
@@ -3184,6 +3159,7 @@ mod tests {
         session.lock().client_id = Some(client.id);
         session.lock().mtls_ok = false;
         (
+            directory,
             gateway,
             session,
             aivpn_common::crypto::KeyPair::from_private_key([23; 32]),
@@ -3194,7 +3170,7 @@ mod tests {
     async fn mtls_uses_verified_static_identity_in_either_delivery_order() {
         use aivpn_common::{crypto, protocol::ControlPayload};
         for cert_first in [true, false] {
-            let (gateway, session, device) = mtls_fixture().await;
+            let (_directory, gateway, session, device) = mtls_fixture().await;
             let addr = session.lock().client_addr;
             let cert = crate::mtls::issue_cert(
                 device.public_key_bytes(),
@@ -3246,7 +3222,7 @@ mod tests {
     #[tokio::test]
     async fn expired_mtls_does_not_forward_userspace_data() {
         use aivpn_common::{client_wire::build_inner_packet, protocol::InnerType};
-        let (mut gateway, session, device) = mtls_fixture().await;
+        let (_directory, mut gateway, session, device) = mtls_fixture().await;
         {
             let mut sess = session.lock();
             assert!(sess.record_verified_device(device.public_key_bytes()));
@@ -3278,7 +3254,7 @@ mod tests {
     #[tokio::test]
     async fn client_mtls_does_not_replace_masked_peer_authentication() {
         use aivpn_common::protocol::ControlPayload;
-        let (mut gateway, session, _) = mtls_fixture().await;
+        let (_directory, mut gateway, session, _) = mtls_fixture().await;
         gateway.config.exit_node_enabled = true;
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
         gateway.tun_write_tx = Some(tx);
@@ -3314,7 +3290,7 @@ mod tests {
     async fn bound_one_time_client_requires_device_proof_for_data_and_kernel() {
         use aivpn_common::client_wire::build_inner_packet;
         use aivpn_common::protocol::InnerType;
-        let (mut gateway, session, device) = mtls_fixture().await;
+        let (_directory, mut gateway, session, device) = mtls_fixture().await;
         gateway.config.mtls = None;
         let db = gateway.client_db.as_ref().unwrap();
         let client_id = session.lock().client_id.clone().unwrap();
@@ -3369,7 +3345,7 @@ mod tests {
     #[tokio::test]
     async fn protected_reconnect_waits_for_device_and_certificate_before_replacing_owner() {
         use aivpn_common::{crypto, protocol::ControlPayload};
-        let (gateway, pending, device) = mtls_fixture().await;
+        let (_directory, gateway, pending, device) = mtls_fixture().await;
         let cid = pending.lock().client_id.clone().unwrap();
         let db = gateway.client_db.as_ref().unwrap();
         db.enroll_device(&cid, &device.public_key_bytes()).unwrap();
@@ -3475,7 +3451,8 @@ mod tests {
 
     #[test]
     fn concurrent_admission_keeps_one_live_owner() {
-        let gateway = Gateway::new(make_test_gateway_config("concurrent-admission")).unwrap();
+        let (_directory, config) = make_test_gateway_config("concurrent-admission");
+        let gateway = Gateway::new(config).unwrap();
         let client = gateway
             .client_db
             .as_ref()
@@ -3534,7 +3511,7 @@ mod tests {
     #[tokio::test]
     async fn pending_device_authentication_retries_the_same_hello_after_pfs() {
         use aivpn_common::{client_wire, protocol::ControlPayload};
-        let (gateway, session, _) = mtls_fixture().await;
+        let (_directory, gateway, session, _) = mtls_fixture().await;
         let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = peer.local_addr().unwrap();
         let sid = session.lock().session_id;
@@ -3571,7 +3548,7 @@ mod tests {
 
     #[tokio::test]
     async fn incomplete_client_authentication_has_a_deadline() {
-        let (gateway, session, _) = mtls_fixture().await;
+        let (_directory, gateway, session, _) = mtls_fixture().await;
         let sid = session.lock().session_id;
         gateway.session_manager.complete_session_ratchet(&sid);
         session.lock().created_at = std::time::Instant::now() - Duration::from_secs(61);
@@ -3595,7 +3572,7 @@ mod tests {
     #[tokio::test]
     async fn capabilities_are_reannounced_after_a_lost_udp_reply() {
         use aivpn_common::{client_wire, protocol::ControlPayload};
-        let (gateway, session, _) = mtls_fixture().await;
+        let (_directory, gateway, session, _) = mtls_fixture().await;
         let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = peer.local_addr().unwrap();
         let sid = session.lock().session_id;
@@ -3649,7 +3626,8 @@ mod tests {
     #[tokio::test]
     async fn reconnects_of_one_client_do_not_create_independent_anomaly_reporters() {
         use aivpn_common::protocol::ControlPayload;
-        let gateway = Gateway::new(make_test_gateway_config("stable-reporters")).unwrap();
+        let (_directory, config) = make_test_gateway_config("stable-reporters");
+        let gateway = Gateway::new(config).unwrap();
         let report = ControlPayload::TelemetryResponse {
             packet_loss: 1000,
             rtt_ms: 1000,
@@ -3679,7 +3657,8 @@ mod tests {
     #[tokio::test]
     async fn quality_reports_feed_current_telemetry_and_the_anomaly_detector() {
         use aivpn_common::protocol::ControlPayload;
-        let mut gateway = Gateway::new(make_test_gateway_config("quality-telemetry")).unwrap();
+        let (_directory, config) = make_test_gateway_config("quality-telemetry");
+        let mut gateway = Gateway::new(config).unwrap();
         let (tx, _rx) = tokio::sync::mpsc::channel(4);
         tx.send(vec![1]).await.unwrap();
         tx.send(vec![2]).await.unwrap();
@@ -3756,7 +3735,8 @@ mod tests {
             aivpn_common::mask::preset_masks::quic_https_v2(),
             webrtc_zoom_v3(),
         ] {
-            let mut config = make_test_gateway_config_with_mask("fragmented-fec", mask.clone());
+            let (_directory, mut config) =
+                make_test_gateway_config_with_mask("fragmented-fec", mask.clone());
             config.network_config.mtu = 1500;
             let client = config
                 .client_db
@@ -3949,7 +3929,7 @@ mod tests {
             packet
         }
         let mask = aivpn_common::mask::preset_masks::quic_https_v2();
-        let config = make_test_gateway_config_with_mask("fec-indexed", mask.clone());
+        let (_directory, config) = make_test_gateway_config_with_mask("fec-indexed", mask.clone());
         let client = config
             .client_db
             .as_ref()

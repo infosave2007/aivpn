@@ -1,6 +1,13 @@
 package com.aivpn.client
 
-import android.net.VpnService
+/** Операции Android, доступные нативной части на одной попытке подключения. */
+interface NativeTunnelCallbacks {
+    fun getFilesDir(): java.io.File
+    fun resolveTransportHost(host: String): Array<String>
+    fun protectTransportSocket(fd: Int): Boolean
+    fun configureTunnel(networkJson: String): Int
+    fun onTunnelReady(host: String)
+}
 
 /**
  * JNI bridge to the native Rust core (libaivpn_core.so).
@@ -40,7 +47,7 @@ object AivpnJni {
     /**
      * Runs a full VPN tunnel session on the calling thread (blocks until done).
      *
-     * @param vpnService  The VpnService instance — used to call `protect(int)` on the UDP socket.
+     * @param vpnService Сокеты и обратные вызовы текущей попытки.
      * @param tunFd       Borrowed raw TUN file descriptor ([android.os.ParcelFileDescriptor.getFd]
      *                    on the still-owned descriptor — NOT `detachFd`). Rust `dup(2)`s it
      *                    internally (android_tunnel.rs) and only ever closes its own duplicate;
@@ -57,7 +64,7 @@ object AivpnJni {
      * The level controls keepalive interval and FEC group size.
      */
     external fun runTunnel(
-        vpnService: VpnService,
+        vpnService: NativeTunnelCallbacks,
         tunFd: Int,
         serverHost: String,
         serverPort: Int,
@@ -158,6 +165,7 @@ object AivpnJni {
 
     /** Total bytes written to the TUN interface in the current session. */
     external fun getDownloadBytes(): Long
+    external fun hasVerifiedDownlink(): Boolean
 
     external fun getMaskAssessment(): String
 
@@ -192,17 +200,10 @@ object AivpnJni {
      */
     external fun certRejected(): Boolean
 
-    /**
-     * Returns the `HandshakeReject` reason code (0=unspecified, 1=one-time key
-     * already used, 2=client expired, 3=client disabled) and atomically clears
-     * the pending flag, or -1 if no `HandshakeReject` has been observed since
-     * the last call. Unlike [certRejected], this is a TERMINAL, authenticated
-     * refusal — the server only ever sends it to a peer that already proved
-     * PSK knowledge during the handshake — so the caller must STOP the
-     * reconnect loop instead of backing off and retrying under the same
-     * credential.
-     */
+    /** Возвращает код окончательного отказа один раз или -1, если отказа нет. */
     external fun handshakeRejectReason(): Int
+    /** Пауза при временной блокировке. Ноль оставляет обычный алгоритм повтора. */
+    external fun accessRetrySeconds(): Int
 
     // ──────────── §2 crowdsourced blocking feedback getters ────────────
     //

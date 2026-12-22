@@ -837,6 +837,9 @@ private struct AdminClientDetailView: View {
         switch result {
         case .success:
             client.device_bound = false
+            client.one_time = true
+            client.role = "user"
+            onUpdated(client)
             resetMessage = loc.t("admin_reset_device_done")
         case .failure(let err):
             resetMessage = err.errorDescription

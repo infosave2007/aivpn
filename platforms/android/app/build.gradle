@@ -44,6 +44,13 @@ def hasReleaseSigning = [
     releaseKeyPassword,
 ].every { it != null && !it.trim().isEmpty() }
 
+// Поставщик приложения может подключить собственные исходники и нативные библиотеки.
+def extensionDir = providers.gradleProperty('transportExtensionDir').orNull
+def extensionBase = extensionDir == null ? null : file(extensionDir)
+if (extensionBase != null && !new File(extensionBase, 'java').isDirectory()) {
+    throw new GradleException("Каталог исходников расширения отсутствует")
+}
+
 android {
     namespace = 'com.aivpn.client'
     compileSdk = 36
@@ -110,7 +117,9 @@ android {
     // Rust .so files produced by build-rust-android.sh
     sourceSets {
         main {
-            jniLibs.srcDirs = ['src/main/jniLibs']
+            java.srcDir(extensionBase == null ? 'src/default/java' : new File(extensionBase, 'java'))
+            def bundledJni = extensionBase == null ? 'src/main/jniLibs' : new File(extensionBase, 'jniLibs').path
+            jniLibs.srcDirs = [file(providers.gradleProperty('transportJniDir').getOrElse(bundledJni))]
             // Launcher icons live in the shared brand folder (single source of
             // truth across all clients). Gradle merges this res dir with the
             // module's own, so @drawable/ic_launcher / @mipmap/ic_launcher
@@ -119,12 +128,22 @@ android {
         }
     }
 
+    if (extensionBase != null) {
+        def extraManifest = new File(extensionBase, 'AndroidManifest.xml')
+        if (extraManifest.isFile()) {
+            sourceSets.debug.manifest.srcFile(extraManifest)
+            sourceSets.release.manifest.srcFile(extraManifest)
+        }
+        sourceSets.test.java.srcDir(new File(extensionBase, 'test'))
+        sourceSets.androidTest.java.srcDir(new File(extensionBase, 'androidTest'))
+    }
+
     // ABI splits — smaller APKs per architecture
     splits {
         abi {
             enable true
             reset()
-            include 'arm64-v8a', 'armeabi-v7a'
+            include(*providers.gradleProperty('transportAbis').getOrElse('arm64-v8a,armeabi-v7a').split(','))
             universalApk true
         }
     }

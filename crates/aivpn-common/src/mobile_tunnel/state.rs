@@ -94,6 +94,7 @@ pub struct SessionRuntime {
     pub(crate) control_tx: Mutex<Option<mpsc::Sender<ControlPayload>>>,
     pub upload_bytes: AtomicU64,
     pub download_bytes: AtomicU64,
+    pub verified_downlink: AtomicBool,
     // Wall-clock epoch ms at which this session completed its handshake, 0
     // until then. Same session scope as the byte counters so the UI stopwatch
     // can never desync from them (the app's self-rolled Date() reset on every
@@ -121,6 +122,7 @@ impl SessionRuntime {
             control_tx: Mutex::new(None),
             upload_bytes: AtomicU64::new(0),
             download_bytes: AtomicU64::new(0),
+            verified_downlink: AtomicBool::new(false),
             connected_at_unix_ms: AtomicU64::new(0),
             mask_assessment: Mutex::new(Default::default()),
             stop_requested: AtomicBool::new(false),
@@ -496,9 +498,9 @@ pub static CERT_REJECTED: AtomicBool = AtomicBool::new(false);
 /// mirrors the `FatalConfigException` terminal-stop path already used there
 /// for permanently-invalid config.
 pub static HANDSHAKE_REJECTED: AtomicBool = AtomicBool::new(false);
-/// Reason code accompanying `HANDSHAKE_REJECTED` (only meaningful once that
-/// flag is observed true). 1=one-time key already used, 2=client expired,
-/// 3=client disabled, 0=unspecified — see `ControlPayload::HandshakeReject`.
+/// Временная блокировка не расходует попытки смены профиля.
+pub static ACCESS_PAUSED: AtomicBool = AtomicBool::new(false);
+/// Причина окончательного отказа. Временная блокировка передается отдельно.
 pub static HANDSHAKE_REJECT_REASON: AtomicU8 = AtomicU8::new(0);
 /// The base mask family this attempt requested (normalized via
 /// `base_mask_family`), set as soon as the initial mask is chosen —

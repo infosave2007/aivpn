@@ -77,7 +77,7 @@ pub struct Descriptor {
 }
 
 /// Отредактированное значение поля.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub enum FieldValue {
     Toggle(bool),
     Text(String),

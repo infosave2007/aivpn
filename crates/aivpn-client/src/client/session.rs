@@ -584,7 +584,9 @@ impl super::AivpnClient {
             self.recording_status.reset_local_status();
             Some(binding)
         };
-        self.connect().await?;
+        if !self.connect_until(Some(&shutdown)).await? {
+            return Ok(());
+        }
 
         // Send initial handshake packet with eph_pub to establish session
         self.send_init().await?;
@@ -931,8 +933,14 @@ impl super::AivpnClient {
         // so the teardown below knows it must not poll the handle again.
         let mut upload_joined = false;
 
+        let physical_change = crate::net_change::physical::changed(self.physical_network.clone());
+        tokio::pin!(physical_change);
         let run_res: Result<()> = loop {
             tokio::select! {
+                _ = &mut physical_change => {
+                    self.path_failure = Some(aivpn_common::transport::AttemptFailure::NetworkChanged);
+                    break Err(Error::Session("Изменилась физическая сеть".into()));
+                }
                 // Allow fast shutdown.
                 _ = shutdown_tick.tick() => {
                     self.refresh_tx_fec_at(Instant::now());
@@ -946,6 +954,7 @@ impl super::AivpnClient {
                         macos_path_check = Instant::now();
                         if self.tunnel.legacy_mut().is_some_and(|tunnel| tunnel.macos_path_changed()) {
                             warn!("Физический маршрут macOS изменился, переподключение");
+                            self.path_failure = Some(aivpn_common::transport::AttemptFailure::NetworkChanged);
                             break Err(Error::Session("Изменился физический маршрут macOS".into()));
                         }
                     }
@@ -954,6 +963,7 @@ impl super::AivpnClient {
                             server_ep.and_then(crate::net_change::source_address)
                         }) {
                             warn!("Underlying source address changed {from} -> {to}, reconnecting");
+                            self.path_failure = Some(aivpn_common::transport::AttemptFailure::NetworkChanged);
                             break Err(Error::Session("underlying interface changed".into()));
                         }
                     }
@@ -1015,6 +1025,7 @@ impl super::AivpnClient {
                                 last_rx.elapsed(),
                                 gap,
                             );
+                            self.path_failure = Some(aivpn_common::transport::AttemptFailure::Unavailable { was_healthy: self.ever_connected() });
                             break Err(Error::Session(format!(
                                 "post-wake liveness probe: no RX for {:?} after a {:?} \
                                  freeze/suspend gap — reconnecting",
@@ -1063,12 +1074,14 @@ impl super::AivpnClient {
                             rx_silence,
                             uplink_active
                         );
+                        self.path_failure = Some(aivpn_common::transport::AttemptFailure::Unavailable { was_healthy: self.ever_connected() });
                         break Err(Error::Session("RX silence timeout".into()));
                     }
 
                     if self.data_path_timed_out(tick_now, last_rx.elapsed(), &tun_to_udp_tx) {
                         warn!("DATA-пробы до VPN-шлюза остались без ответа, переподключаемся");
                         crate::bootstrap_cache::note_data_stall_and_maybe_explore(session_established);
+                        self.path_failure = Some(aivpn_common::transport::AttemptFailure::Unavailable { was_healthy: self.ever_connected() });
                         break Err(Error::Session("DATA liveness probes timed out".into()));
                     }
                     // First-contact fast fail: no server packet AT ALL since
@@ -1083,6 +1096,7 @@ impl super::AivpnClient {
                             "No server response to handshake within {:?} — reconnecting fast",
                             HANDSHAKE_FIRST_CONTACT
                         );
+                        self.path_failure = Some(aivpn_common::transport::AttemptFailure::Unavailable { was_healthy: self.ever_connected() });
                         break Err(Error::Session("handshake first-contact timeout".into()));
                     }
 

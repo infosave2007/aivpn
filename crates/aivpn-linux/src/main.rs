@@ -11,7 +11,7 @@ mod vpn_manager;
 use app::App;
 use iced::{Settings, Size};
 
-fn main() -> std::process::ExitCode {
+pub fn launch() -> std::process::ExitCode {
     if let Some(code) = aivpn_client::entry::dispatch(aivpn_client::entry::DefaultMode::Gui) {
         return code;
     }

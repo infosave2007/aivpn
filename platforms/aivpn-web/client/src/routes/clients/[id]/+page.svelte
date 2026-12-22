@@ -5,7 +5,8 @@
   import { toStore } from 'svelte/store';
   import { createQuery, createMutation, useQueryClient } from '@tanstack/svelte-query';
   import { clients as clientsApi, masks as masksApi } from '$lib/api';
-  import type { Client, ClientQos, ClientRole } from '$lib/api';
+  import type { Client, ClientRole } from '$lib/api';
+  import { editLimits, limitKbps } from '$lib/client-edit';
   import { authStore } from '$lib/stores/auth.svelte';
   import QrModal from '$lib/components/QrModal.svelte';
   import ConnectionKeyModal from '$lib/components/ConnectionKeyModal.svelte';
@@ -34,45 +35,32 @@
     queryFn: () => clientsApi.get(id),
   })));
 
-  let form = $state<Partial<Client> & { qos: ClientQos }>({ qos: {} });
-  // Exit-node override is edited as plain text (empty = clear to global
-  // default) rather than through `form.exit_node` directly, so an
-  // untouched null/undefined field never gets coerced to '' and flagged
-  // as a change in buildPatch().
+  let form = $state<Partial<Client>>({});
+  let initial = $state.raw<Client | null>(null);
+  let upload = $state<number | undefined>();
+  let download = $state<number | undefined>();
+  let priority = $state(0);
   let exitNodeInput = $state('');
   let toast = $state('');
   let toastError = $state(false);
 
-  // Seed the form ONCE per client (same idea as `initialized` on the config
-  // page). It used to re-seed on EVERY refetch, and with staleTime 30s plus
-  // the default refetchOnWindowFocus that silently reverted the operator's
-  // unsaved edits as soon as they alt-tabbed back. Tracking the seeded id
-  // rather than a plain boolean keeps the form correct when the [id] route
-  // param changes while this component stays mounted.
-  let seededId = $state<string | null>(null);
+  function seed(data: Client) {
+    initial = data;
+    form = { ...data };
+    priority = data.qos?.priority ?? 0;
+    upload = limitKbps(data.qos?.bandwidth_limit_up);
+    download = limitKbps(data.qos?.bandwidth_limit_down);
+    exitNodeInput = data.exit_node ?? '';
+  }
 
   $effect(() => {
     const data = $query.data;
-    if (data && data.id !== seededId) {
-      seededId = data.id;
-      form = { ...data, qos: { ...(data.qos ?? {}) } };
-      exitNodeInput = data.exit_node ?? '';
-    }
+    if (data?.id === id && initial?.id !== id) seed(data);
   });
 
-  /** Normalise a QoS form value: only positive finite numbers are limits. */
-  function qosNum(v: unknown): number | undefined {
-    return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined;
-  }
-
-  /**
-   * Send ONLY changed fields. PATCH semantics on the server: an omitted `qos`
-   * leaves QoS untouched, `null` clears it — the old code spread the ENTIRE
-   * client object (id, stats, …) into the body and always sent a `qos` object
-   * (an empty `{}` when the form was untouched), silently wiping any existing
-   * QoS limits on every unrelated save.
-   */
-  function buildPatch(orig: Client): Parameters<typeof clientsApi.update>[1] {
+  // При фоновом обновлении сравниваем форму с ее исходным снимком.
+  // Иначе неизмененные поля затрут правки другого администратора.
+  function buildPatch(orig: Client, latest: Client): Parameters<typeof clientsApi.update>[1] {
     const patch: Parameters<typeof clientsApi.update>[1] = {};
     if (form.name !== undefined && form.name !== orig.name) patch.name = form.name;
     if (form.enabled !== undefined && form.enabled !== orig.enabled) patch.enabled = form.enabled;
@@ -85,29 +73,18 @@
       if (nextExitNode !== (orig.exit_node ?? null)) patch.exit_node = nextExitNode;
     }
 
-    const newQos: ClientQos = {};
-    const up = qosNum(form.qos.bandwidth_limit_up);
-    const down = qosNum(form.qos.bandwidth_limit_down);
-    if (up !== undefined) newQos.bandwidth_limit_up = up;
-    if (down !== undefined) newQos.bandwidth_limit_down = down;
-    if (orig.qos?.dscp_class !== undefined) newQos.dscp_class = orig.qos.dscp_class; // not editable here — preserve
-
-    const origQos: ClientQos = {
-      ...(qosNum(orig.qos?.bandwidth_limit_up) !== undefined ? { bandwidth_limit_up: orig.qos!.bandwidth_limit_up } : {}),
-      ...(qosNum(orig.qos?.bandwidth_limit_down) !== undefined ? { bandwidth_limit_down: orig.qos!.bandwidth_limit_down } : {}),
-      ...(orig.qos?.dscp_class !== undefined ? { dscp_class: orig.qos.dscp_class } : {}),
-    };
-    if (JSON.stringify(newQos) !== JSON.stringify(origQos)) {
-      patch.qos = Object.keys(newQos).length > 0 ? newQos : null; // null clears QoS server-side
-    }
+    const qos = editLimits(orig.qos, latest.qos, upload, download, priority);
+    if (qos !== undefined) patch.qos = qos;
     return patch;
   }
 
   const updateMut = createMutation({
-    mutationFn: (data: Parameters<typeof clientsApi.update>[1]) => clientsApi.update(id, data),
+    mutationFn: (args: { id: string; patch: Parameters<typeof clientsApi.update>[1] }) => clientsApi.update(args.id, args.patch),
     onSuccess: (updated) => {
       qc.setQueryData(['client', updated.id], updated);
+      qc.invalidateQueries({ queryKey: ['clients'] });
       if (updated.id !== id) return;
+      seed(updated);
       toast = 'Saved successfully';
       toastError = false;
       setTimeout(() => { toast = ''; }, 3000);
@@ -120,14 +97,30 @@
   });
 
   const resetMut = createMutation({
-    mutationFn: () => clientsApi.resetDevice(id),
-    onSuccess: () => { toast = 'Device reset'; toastError = false; setTimeout(() => { toast = ''; }, 3000); },
+    mutationFn: (clientId: string) => clientsApi.resetDevice(clientId),
+    onSuccess: async (_, clientId) => {
+      qc.invalidateQueries({ queryKey: ['clients'] });
+      await qc.invalidateQueries({ queryKey: ['client', clientId] });
+      if (clientId !== id) return;
+      if ($query.data?.id === clientId && initial) {
+        form.role = $query.data.role;
+        form.one_time = $query.data.one_time;
+        initial = { ...initial, role: form.role, one_time: form.one_time };
+      }
+      toast = 'Device reset';
+      toastError = false;
+      setTimeout(() => { toast = ''; }, 3000);
+    },
     onError: (e: Error) => { toast = e.message; toastError = true; setTimeout(() => { toast = ''; }, 4000); },
   });
 
   const revokeMut = createMutation({
-    mutationFn: () => clientsApi.revoke(id),
-    onSuccess: () => { toast = 'Client revoked and disconnected'; toastError = false; goto('/clients'); },
+    mutationFn: (clientId: string) => clientsApi.revoke(clientId),
+    onSuccess: (_, clientId) => {
+      qc.invalidateQueries({ queryKey: ['clients'] });
+      qc.removeQueries({ queryKey: ['client', clientId] });
+      if (clientId === id) goto('/clients');
+    },
     onError: (e: Error) => { toast = e.message; toastError = true; setTimeout(() => { toast = ''; }, 4000); },
   });
 
@@ -160,6 +153,8 @@
   onDestroy(() => { keyRequest += 1; });
   $effect(() => {
     void id;
+    selectedMask = '';
+    toast = '';
     keyRequest += 1;
     connKeyOpen = false;
     qrOpen = false;
@@ -230,95 +225,111 @@
     <div class="flex justify-center py-12">
       <div class="w-8 h-8 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin"></div>
     </div>
-  {:else if $query.data}
+  {:else if $query.data?.id === id && initial?.id === id}
     <form
-      onsubmit={(e) => { e.preventDefault(); if ($query.data) $updateMut.mutate(buildPatch($query.data)); }}
+      onsubmit={(e) => { e.preventDefault(); if (isAdmin && initial?.id === id && $query.data?.id === id) $updateMut.mutate({ id, patch: buildPatch(initial, $query.data) }); }}
       class="bg-white dark:bg-gray-800 rounded-xl p-6 border border-gray-200 dark:border-gray-700 space-y-5"
     >
-      <h2 class="text-base font-semibold text-gray-900 dark:text-white">Edit Client</h2>
-
-      <div>
-        <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1" for="cname">Name</label>
-        <input
-          id="cname"
-          type="text"
-          bind:value={form.name}
-          class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-        />
-      </div>
-
-      <div class="flex items-center gap-6">
-        <label class="flex items-center gap-2 cursor-pointer">
-          <input type="checkbox" bind:checked={form.enabled} class="rounded" />
-          <span class="text-sm text-gray-700 dark:text-gray-300">Enabled</span>
-        </label>
-        <label class="flex items-center gap-2 cursor-pointer">
-          <input type="checkbox" bind:checked={form.one_time} class="rounded" />
-          <span class="text-sm text-gray-700 dark:text-gray-300">One-time use</span>
-        </label>
-      </div>
-
-      {#if isAdmin}
-        <div>
-          <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1" for="crole">Role</label>
-          <select
-            id="crole"
-            bind:value={form.role}
-            class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-          >
-            {#each ROLES as r (r)}
-              <option value={r}>{r}</option>
-            {/each}
-          </select>
-        </div>
+      <fieldset class="space-y-5" disabled={!isAdmin || $updateMut.isPending || $resetMut.isPending}>
+        <h2 class="text-base font-semibold text-gray-900 dark:text-white">{isAdmin ? 'Edit Client' : 'Client Details'}</h2>
 
         <div>
-          <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1" for="cexit">Exit node</label>
+          <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1" for="cname">Name</label>
           <input
-            id="cexit"
+            id="cname"
             type="text"
-            bind:value={exitNodeInput}
-            placeholder="host:port (empty = use pool default)"
-            class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
-          />
-          <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">
-            Overrides the pool's global default exit node for this client only. Takes effect live — no restart needed. Leave empty to fall back to the global default.
-          </p>
-        </div>
-      {/if}
-
-      <div class="grid grid-cols-2 gap-4">
-        <div>
-          <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1" for="bw-up">Upload limit (kbps)</label>
-          <input
-            id="bw-up"
-            type="number"
-            bind:value={form.qos.bandwidth_limit_up}
-            min="0"
+            bind:value={form.name}
             class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-            placeholder="unlimited"
           />
         </div>
-        <div>
-          <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1" for="bw-dn">Download limit (kbps)</label>
-          <input
-            id="bw-dn"
-            type="number"
-            bind:value={form.qos.bandwidth_limit_down}
-            min="0"
-            class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-            placeholder="unlimited"
-          />
-        </div>
-      </div>
 
-      <button
-        type="submit"
-        disabled={$updateMut.isPending}
-        class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-sm font-medium transition-colors"
-      >
-        {$updateMut.isPending ? 'Saving...' : 'Save'}
-      </button>
+        <div class="flex items-center gap-6">
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" bind:checked={form.enabled} class="rounded" />
+            <span class="text-sm text-gray-700 dark:text-gray-300">Enabled</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" bind:checked={form.one_time} class="rounded" />
+            <span class="text-sm text-gray-700 dark:text-gray-300">One-time use</span>
+          </label>
+        </div>
+
+        {#if isAdmin}
+          <div>
+            <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1" for="crole">Role</label>
+            <select
+              id="crole"
+              bind:value={form.role}
+              class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            >
+              {#each ROLES as r (r)}
+                <option value={r}>{r}</option>
+              {/each}
+            </select>
+          </div>
+
+          <div>
+            <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1" for="cexit">Exit node</label>
+            <input
+              id="cexit"
+              type="text"
+              bind:value={exitNodeInput}
+              placeholder="host:port (empty = use pool default)"
+              class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+            <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">
+              Overrides the pool's global default exit node for this client only. Takes effect live — no restart needed. Leave empty to fall back to the global default.
+            </p>
+          </div>
+        {/if}
+
+        <div>
+          <label for="qos-priority" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Traffic priority</label>
+          <select id="qos-priority" bind:value={priority} class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm">
+            <option value={1}>High (4 shares)</option>
+            <option value={0}>Normal (2 shares)</option>
+            <option value={2}>Low (1 share)</option>
+          </select>
+          <p class="mt-1 text-xs text-gray-500">Applies when clients compete for the same server tunnel queue. Bandwidth limits still apply.</p>
+        </div>
+
+        <div class="grid grid-cols-2 gap-4">
+          <div>
+            <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1" for="bw-up">Upload limit (kbps)</label>
+            <input
+              id="bw-up"
+              type="number"
+              bind:value={upload}
+              step="0.008"
+              min="0"
+              class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              placeholder="unlimited"
+            />
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1" for="bw-dn">Download limit (kbps)</label>
+            <input
+              id="bw-dn"
+              type="number"
+              bind:value={download}
+              step="0.008"
+              min="0"
+              class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              placeholder="unlimited"
+            />
+          </div>
+        </div>
+
+        {#if isAdmin}
+          <button
+            type="submit"
+            disabled={$updateMut.isPending}
+            class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-sm font-medium transition-colors"
+          >
+            {$updateMut.isPending ? 'Saving...' : 'Save'}
+          </button>
+        {/if}
+      </fieldset>
     </form>
 
     <div class="bg-white dark:bg-gray-800 rounded-xl p-6 border border-gray-200 dark:border-gray-700">
@@ -345,73 +356,73 @@
       </dl>
     </div>
 
-    <div class="bg-white dark:bg-gray-800 rounded-xl p-6 border border-gray-200 dark:border-gray-700 space-y-4">
-      <h2 class="text-base font-semibold text-gray-900 dark:text-white">Connection Key</h2>
-      <div class="flex gap-3">
-        <button
-          onclick={showKey}
-          class="flex items-center gap-2 px-4 py-2 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 rounded-lg text-sm hover:bg-gray-50 dark:hover:bg-gray-700"
-        >
-          <Key size={16} />
-          Show Key
-        </button>
-        <button
-          onclick={showQr}
-          class="flex items-center gap-2 px-4 py-2 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 rounded-lg text-sm hover:bg-gray-50 dark:hover:bg-gray-700"
-        >
-          <QrCode size={16} />
-          QR Code
-        </button>
-      </div>
-    </div>
-
-    <div class="bg-white dark:bg-gray-800 rounded-xl p-6 border border-gray-200 dark:border-gray-700 space-y-3">
-      <h2 class="text-base font-semibold text-gray-900 dark:text-white">Active Mask Override</h2>
-      <p class="text-sm text-gray-500 dark:text-gray-400">Force this client's traffic-mimicry mask, overriding its normal selection.</p>
-      <div class="flex gap-3">
-        <select
-          bind:value={selectedMask}
-          class="flex-1 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-        >
-          <option value="" disabled selected>Select mask…</option>
-          {#each ($masksQuery.data ?? []) as mask (mask.id)}
-            <option value={mask.id}>{mask.id}{mask.generated ? ' (auto)' : ''}</option>
-          {/each}
-        </select>
-        <button
-          onclick={() => { if (selectedMask) $setMaskMut.mutate(selectedMask); }}
-          disabled={!selectedMask || $setMaskMut.isPending}
-          class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-sm font-medium"
-        >
-          {$setMaskMut.isPending ? 'Applying…' : 'Apply'}
-        </button>
-      </div>
-    </div>
-
-    <div class="bg-white dark:bg-gray-800 rounded-xl p-6 border border-gray-200 dark:border-gray-700 border-red-200 dark:border-red-900">
-      <h2 class="text-base font-semibold text-red-600 dark:text-red-400 mb-2">Danger Zone</h2>
-      <p class="text-sm text-gray-500 dark:text-gray-400 mb-4">Reset device binding — the next device to connect will be bound.</p>
-      <button
-        onclick={() => { if (confirm('Reset device binding?')) $resetMut.mutate(); }}
-        disabled={$resetMut.isPending}
-        class="px-4 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white rounded-lg text-sm font-medium"
-      >
-        {$resetMut.isPending ? 'Resetting...' : 'Reset Device'}
-      </button>
-
-      {#if isAdmin}
-        <div class="mt-6 pt-6 border-t border-red-200 dark:border-red-900">
-          <p class="text-sm text-gray-500 dark:text-gray-400 mb-4">Revoke — tombstone this client and force-disconnect any active session. Distinct from delete; irreversible.</p>
+    {#if isAdmin}
+      <div class="bg-white dark:bg-gray-800 rounded-xl p-6 border border-gray-200 dark:border-gray-700 space-y-4">
+        <h2 class="text-base font-semibold text-gray-900 dark:text-white">Connection Key</h2>
+        <div class="flex gap-3">
           <button
-            onclick={() => { if (confirm('Permanently revoke and disconnect this client? This cannot be undone.')) $revokeMut.mutate(); }}
+            onclick={showKey}
+            class="flex items-center gap-2 px-4 py-2 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 rounded-lg text-sm hover:bg-gray-50 dark:hover:bg-gray-700"
+          >
+            <Key size={16} />
+            Show Key
+          </button>
+          <button
+            onclick={showQr}
+            class="flex items-center gap-2 px-4 py-2 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 rounded-lg text-sm hover:bg-gray-50 dark:hover:bg-gray-700"
+          >
+            <QrCode size={16} />
+            QR Code
+          </button>
+        </div>
+      </div>
+
+      <div class="bg-white dark:bg-gray-800 rounded-xl p-6 border border-gray-200 dark:border-gray-700 space-y-3">
+        <h2 class="text-base font-semibold text-gray-900 dark:text-white">Active Mask Override</h2>
+        <p class="text-sm text-gray-500 dark:text-gray-400">Force this client's traffic-mimicry mask, overriding its normal selection.</p>
+        <div class="flex gap-3">
+          <select
+            bind:value={selectedMask}
+            class="flex-1 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          >
+            <option value="" disabled selected>Select mask…</option>
+            {#each ($masksQuery.data ?? []) as mask (mask.id)}
+              <option value={mask.id}>{mask.id}{mask.generated ? ' (auto)' : ''}</option>
+            {/each}
+          </select>
+          <button
+            onclick={() => { if (selectedMask) $setMaskMut.mutate(selectedMask); }}
+            disabled={!selectedMask || $setMaskMut.isPending}
+            class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-sm font-medium"
+          >
+            {$setMaskMut.isPending ? 'Applying…' : 'Apply'}
+          </button>
+        </div>
+      </div>
+
+      <div class="bg-white dark:bg-gray-800 rounded-xl p-6 border border-gray-200 dark:border-gray-700 border-red-200 dark:border-red-900">
+        <h2 class="text-base font-semibold text-red-600 dark:text-red-400 mb-2">Danger Zone</h2>
+        <p class="text-sm text-gray-500 dark:text-gray-400 mb-4">Reset device binding — the next device to connect will be bound.</p>
+        <button
+          onclick={() => { if (confirm('Reset device binding?')) $resetMut.mutate(id); }}
+          disabled={$resetMut.isPending || $updateMut.isPending}
+          class="px-4 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white rounded-lg text-sm font-medium"
+        >
+          {$resetMut.isPending ? 'Resetting...' : 'Reset Device'}
+        </button>
+
+        <div class="mt-6 pt-6 border-t border-red-200 dark:border-red-900">
+          <p class="text-sm text-gray-500 dark:text-gray-400 mb-4">Revoke access permanently and disconnect active sessions on this server.</p>
+          <button
+            onclick={() => { if (confirm('Permanently revoke and disconnect this client? This cannot be undone.')) $revokeMut.mutate(id); }}
             disabled={$revokeMut.isPending}
             class="px-4 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white rounded-lg text-sm font-medium"
           >
             {$revokeMut.isPending ? 'Revoking...' : 'Revoke Client'}
           </button>
         </div>
-      {/if}
-    </div>
+      </div>
+    {/if}
   {/if}
 </div>
 

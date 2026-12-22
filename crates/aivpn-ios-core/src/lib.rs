@@ -22,6 +22,26 @@ use ios_tunnel::{
     HANDSHAKE_FAIL_STREAK, MASK_FEEDBACK_SENT, RECORDING_FEEDBACK_SEQ, REGIONAL_HINTS_SEQ,
 };
 
+/// Подготовка и вызов C ABI выполняются на одном потоке расширения.
+/// Попытка одноразовая, даже если открытие транспорта прерывает смена сети.
+pub struct Attempt {
+    pub factory: std::sync::Arc<dyn aivpn_common::transport::TransportFactory>,
+    pub config: aivpn_common::transport::TransportConfig,
+    pub alternate: bool,
+    pub healthy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+thread_local! { static ATTEMPT:std::cell::RefCell<Option<Attempt>> = const {std::cell::RefCell::new(None)}; }
+pub fn set_attempt(plan: Option<Attempt>) {
+    ATTEMPT.with(|slot| *slot.borrow_mut() = plan);
+}
+fn take_attempt() -> Option<Attempt> {
+    ATTEMPT.with(|slot| slot.take())
+}
+fn stop_token() -> &'static tokio::sync::watch::Sender<()> {
+    static STOP: std::sync::OnceLock<tokio::sync::watch::Sender<()>> = std::sync::OnceLock::new();
+    STOP.get_or_init(|| tokio::sync::watch::channel(()).0)
+}
+
 fn optional_buffer_valid(pointer: *const u8, length: libc::c_int, expected: libc::c_int) -> bool {
     (pointer.is_null() && length == 0) || (!pointer.is_null() && length == expected)
 }
@@ -315,6 +335,7 @@ pub unsafe extern "C" fn aivpn_run_tunnel(
 #[no_mangle]
 pub extern "C" fn aivpn_stop_tunnel() {
     stop_active_tunnel();
+    stop_token().send_replace(());
 }
 
 /// Clear a stop that arrived while no session was active (STOP_PENDING), so an
@@ -437,14 +458,19 @@ pub extern "C" fn aivpn_cert_was_rejected() -> libc::c_int {
 /// retrying (see `aivpn_get_handshake_reject_reason` for why).
 #[no_mangle]
 pub extern "C" fn aivpn_handshake_was_rejected() -> libc::c_int {
-    crate::ios_tunnel::HANDSHAKE_REJECTED.load(Ordering::Relaxed) as libc::c_int
+    crate::ios_tunnel::HANDSHAKE_REJECTED.load(Ordering::Acquire) as libc::c_int
 }
 
-/// Reason code for the most recent `HandshakeReject` (only meaningful when
-/// `aivpn_handshake_was_rejected` returns non-zero). `0` = unspecified,
-/// `1` = one-time key already used, `2` = client expired, `3` = client
-/// disabled — matches `ControlPayload::HandshakeReject`'s `reason` field in
-/// aivpn-common's protocol.rs.
+#[no_mangle]
+pub extern "C" fn aivpn_access_retry_seconds() -> libc::c_int {
+    if crate::ios_tunnel::ACCESS_PAUSED.load(Ordering::Relaxed) {
+        aivpn_common::protocol::ACCESS_RETRY_SECONDS as libc::c_int
+    } else {
+        0
+    }
+}
+
+/// Код окончательного отказа. Временная блокировка передается отдельно.
 #[no_mangle]
 pub extern "C" fn aivpn_get_handshake_reject_reason() -> libc::c_int {
     crate::ios_tunnel::HANDSHAKE_REJECT_REASON.load(Ordering::Relaxed) as libc::c_int

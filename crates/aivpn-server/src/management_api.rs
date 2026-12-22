@@ -55,7 +55,7 @@ fn write_direct_file(
     use std::os::unix::fs::OpenOptionsExt;
     let guard = pending.map(PendingConfigManager::lock_mutation);
     if let (Some(manager), Some(guard)) = (pending, guard.as_ref()) {
-        if manager.has_pending_for_path_locked(path, guard) {
+        if guard.stopping || manager.has_pending_for_path_locked(path, guard) {
             return Err(PendingWriteConflict.into());
         }
     }
@@ -190,6 +190,7 @@ pub struct ServeConfig {
 
 #[derive(Clone)]
 struct ApiState {
+    gateway: std::sync::Weak<crate::gateway::Gateway>,
     db: Arc<ClientDatabase>,
     started_at: Instant,
     server_pub_key: Option<[u8; 32]>,
@@ -285,6 +286,7 @@ struct AddClientRequest {
     #[serde(default)]
     one_time: bool,
     expires_at: Option<DateTime<Utc>>,
+    qos: Option<crate::qos::ClientQos>,
     /// Elevate the newly created client's role. Setting `viewer`/`admin`
     /// requires the client to already be device-bound (fresh clients never
     /// are), so this normally fails with 409 — provision via one-time
@@ -431,7 +433,7 @@ async fn add_client(
         one_time: body.one_time,
         expires_at: body.expires_at,
         role: body.role,
-        qos: None,
+        qos: body.qos,
     };
     let result =
         tokio::task::spawn_blocking(move || mgmt_service::add_client(&state.mgmt_ctx(), args))
@@ -566,27 +568,20 @@ async fn reset_device(State(state): State<ApiState>, Path(id): Path<String>) -> 
     }
 }
 
-/// P1.3 admin revoke — `POST /api/v1/clients/:id/revoke`. Tombstones via
-/// `mgmt_service::revoke` (audited as `"ClientRevoke"`, distinct from the
-/// plain `DELETE`'s `"ClientRemove"`).
-///
-/// **Disconnect timing note:** unlike the in-tunnel `MgmtRequest` revoke
-/// path (`gateway.rs`), this REST handler does NOT immediately
-/// force-disconnect a live session for the client — `ApiState` carries no
-/// `Gateway`/`SessionManager`/`PoolDialer` handle (the REST management API
-/// is constructed independently of the gateway in `main.rs`). A live
-/// session is instead torn down by the gateway's existing periodic
-/// revocation sweep (~5s cadence), which now also sends
-/// `Shutdown{reason:4}` before dropping the session (P1.3), and peers
-/// converge on the tombstone via the next scheduled pool anti-entropy
-/// beacon rather than an immediate priority one. See `mgmt_service::revoke`'s
-/// doc comment for the full split of responsibility between this REST path
-/// and the in-tunnel path.
+/// Автономный API без запущенного шлюза может только записать отзыв в базу.
 async fn revoke_client(State(state): State<ApiState>, Path(id): Path<String>) -> impl IntoResponse {
-    let result =
-        tokio::task::spawn_blocking(move || mgmt_service::revoke(&state.mgmt_ctx(), &id)).await;
+    let gateway = state.gateway.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        mgmt_service::revoke(&state.mgmt_ctx(), &id).map(|()| id)
+    })
+    .await;
     match result {
-        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(id)) => {
+            if let Some(gateway) = gateway.upgrade() {
+                gateway.finish_revocation(&id).await;
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(Err(e)) => mgmt_error_response(&e),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, err("internal error")).into_response(),
     }
@@ -1674,6 +1669,7 @@ mod control_regression_tests {
         std::fs::create_dir(&mask_dir).unwrap();
         let signing = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
         ApiState {
+            gateway: std::sync::Weak::new(),
             db: Arc::new(db),
             started_at: Instant::now(),
             server_pub_key: None,
@@ -1752,6 +1748,138 @@ mod control_regression_tests {
             StatusCode::CONFLICT
         );
         assert_eq!(std::fs::read(path).unwrap(), b"{}");
+    }
+
+    #[tokio::test]
+    async fn rest_revocation_removes_only_the_requested_clients_session_before_reply() {
+        use crate::gateway::{Gateway, GatewayConfig};
+        let root = tempfile::tempdir().unwrap();
+        let mut state = state(root.path());
+        let client = state.db.add_client("revoked").unwrap();
+        let other = state.db.add_client("other").unwrap();
+        let mut mask = aivpn_common::mask::preset_masks::webrtc_zoom_v3();
+        crate::test_masks::sign(&mut mask, &ed25519_dalek::SigningKey::from_bytes(&[42; 32]));
+        std::fs::write(
+            state.mask_dir.join(format!("{}.json", mask.mask_id)),
+            serde_json::to_vec(&mask).unwrap(),
+        )
+        .unwrap();
+        let gateway = Arc::new(
+            Gateway::new(GatewayConfig {
+                enable_nat: false,
+                mask_signing_key: Some([42; 32]),
+                mask_dir: state.mask_dir.clone(),
+                network_config: crate::mgmt_service::test_support::test_network_config(),
+                client_db: Some(state.db.clone()),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        state.gateway = Arc::downgrade(&gateway);
+        let manager = gateway.session_manager();
+        let mut ids = Vec::new();
+        for (port, entry) in [(23455, &client), (23456, &other)] {
+            let session = manager
+                .create_session(
+                    format!("127.0.0.1:{port}").parse().unwrap(),
+                    aivpn_common::crypto::KeyPair::generate().public_key_bytes(),
+                    None,
+                    Some(entry.vpn_ip),
+                )
+                .unwrap();
+            let mut session = session.lock();
+            session.client_id = Some(entry.id.clone());
+            ids.push(session.session_id);
+        }
+        let path = format!("/api/v1/clients/{}/revoke", client.id);
+        assert_eq!(
+            request(router(state), "POST", &path, vec![]).await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(manager.get_session(&ids[0]).is_none());
+        assert!(manager.get_session(&ids[1]).is_some());
+    }
+
+    #[tokio::test]
+    async fn invalid_priority_cannot_modify_a_client() {
+        let root = tempfile::tempdir().unwrap();
+        let state = state(root.path());
+        let client = state.db.add_client("keep").unwrap();
+        let app = router(state.clone());
+        let body = br#"{"name":"new","qos":{"priority":3}}"#;
+        assert_eq!(
+            request(app.clone(), "POST", "/api/v1/clients", body.to_vec()).await,
+            StatusCode::BAD_REQUEST
+        );
+        let path = format!("/api/v1/clients/{}", client.id);
+        assert_eq!(
+            request(app, "PATCH", &path, body.to_vec()).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(state.db.find_by_name("new").is_none());
+        assert_eq!(state.db.find_by_id(&client.id).unwrap().name, "keep");
+    }
+
+    #[tokio::test]
+    async fn invalid_dscp_rejects_the_whole_client_write() {
+        let root = tempfile::tempdir().unwrap();
+        let state = state(root.path());
+        let client = state.db.add_client("keep").unwrap();
+        let app = router(state.clone());
+        let body = br#"{"name":"new","qos":{"dscp_class":64}}"#;
+        assert_eq!(
+            request(app.clone(), "POST", "/api/v1/clients", body.to_vec()).await,
+            StatusCode::BAD_REQUEST
+        );
+        let path = format!("/api/v1/clients/{}", client.id);
+        assert_eq!(
+            request(app, "PATCH", &path, body.to_vec()).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(state.db.find_by_name("new").is_none());
+        assert_eq!(state.db.find_by_id(&client.id).unwrap().name, "keep");
+    }
+
+    #[tokio::test]
+    async fn create_client_preserves_qos_in_the_database() {
+        let root = tempfile::tempdir().unwrap();
+        let state = state(root.path());
+        let qos = serde_json::json!({
+            "bandwidth_limit_up": 125000, "bandwidth_limit_down": 250000,
+            "priority": 2, "dscp_class": 16
+        });
+        let body = serde_json::to_vec(&serde_json::json!({"name":"alpha","qos":qos})).unwrap();
+        assert_eq!(
+            request(router(state), "POST", "/api/v1/clients", body).await,
+            StatusCode::CREATED
+        );
+        let db = ClientDatabase::load(
+            &root.path().join("clients.json"),
+            crate::mgmt_service::test_support::test_network_config(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(db.find_by_name("alpha").unwrap().qos).unwrap(),
+            qos
+        );
+    }
+
+    #[tokio::test]
+    async fn client_name_limit_counts_characters_and_rejects_blank_names() {
+        let root = tempfile::tempdir().unwrap();
+        let state = state(root.path());
+        for (name, status) in [
+            ("Я".repeat(64), StatusCode::CREATED),
+            ("Я".repeat(65), StatusCode::BAD_REQUEST),
+            (" \t ".into(), StatusCode::BAD_REQUEST),
+        ] {
+            let body = serde_json::to_vec(&serde_json::json!({"name": name})).unwrap();
+            assert_eq!(
+                request(router(state.clone()), "POST", "/api/v1/clients", body).await,
+                status
+            );
+        }
+        assert_eq!(state.db.list_clients().len(), 1);
     }
 
     #[tokio::test]
@@ -1977,6 +2105,13 @@ fn chown_group_only(path: &std::path::Path, gid: u32) -> std::io::Result<()> {
 }
 
 pub async fn serve(cfg: ServeConfig) {
+    serve_with_gateway(cfg, std::sync::Weak::new()).await;
+}
+
+pub(crate) async fn serve_with_gateway(
+    cfg: ServeConfig,
+    gateway: std::sync::Weak<crate::gateway::Gateway>,
+) {
     let Some(db) = cfg.db else {
         tracing::info!("Management API: no client database configured, skipping");
         return;
@@ -2096,6 +2231,7 @@ pub async fn serve(cfg: ServeConfig) {
     tracing::info!("Management API listening on unix:{}", path);
 
     let state = ApiState {
+        gateway,
         db,
         started_at: Instant::now(),
         server_pub_key: cfg.server_pub_key,
@@ -2119,9 +2255,14 @@ pub async fn serve(cfg: ServeConfig) {
         masked_exit_addr: cfg.masked_exit_addr,
     };
     let app = router(state);
+    let mut connections = tokio::task::JoinSet::new();
 
     loop {
-        let (stream, _) = match listener.accept().await {
+        let accepted = tokio::select! {
+            result = listener.accept() => result,
+            _ = connections.join_next(), if !connections.is_empty() => continue,
+        };
+        let (stream, _) = match accepted {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!("Management API: accept error: {}", e);
@@ -2132,7 +2273,7 @@ pub async fn serve(cfg: ServeConfig) {
             }
         };
         let svc = app.clone();
-        tokio::spawn(async move {
+        connections.spawn(async move {
             let io = TokioIo::new(stream);
             let hyper_svc = hyper::service::service_fn(move |req| svc.clone().oneshot(req));
             if let Err(e) = hyper::server::conn::http1::Builder::new()

@@ -40,9 +40,9 @@ crates/aivpn-common/     — общая крипто, протокол, маск
 crates/aivpn-server/     — VPN-шлюз и управляющий CLI (только Linux)
 crates/aivpn-client/     — кроссплатформенный клиент (Linux / macOS / Windows)
 crates/aivpn-android-core/ — JNI-мост для Android (Rust → Kotlin via C FFI)
-crates/aivpn-ios-core/   — iOS Rust staticlib (C FFI), линкуется в PacketTunnelProvider
+crates/aivpn-ios-core/   - библиотека Rust и C ABI для приложения iOS и PacketTunnelProvider
 crates/aivpn-windows/    — Windows GUI (egui/eframe 0.31, включает CLI и служебные режимы)
-crates/aivpn-linux/      — Linux GUI (iced 0.13, обёртка над subprocess aivpn-client)
+crates/aivpn-linux/      - Linux GUI (Iced 0.14), запускает свой исполняемый файл в режиме CLI
 platforms/android/       — Android Kotlin (MVVM: MainViewModel + RecyclerView)
 platforms/ios/           — iOS SwiftUI + NetworkExtension PacketTunnelProvider
 platforms/macos/         — macOS SwiftUI в строке меню + привилегированный демон
@@ -310,7 +310,17 @@ aivpn-server \
 
 Вывод содержит ключ подключения (`aivpn://…`) — передать клиенту.
 
-Другие команды управления: `--list-clients`, `--show-client`, `--remove-client`.
+Управлять клиентами можно командами `--list-clients`, `--show-client`, `--remove-client`, `--enable-client`, `--disable-client` и `--reset-device`.
+
+#### Приоритет трафика
+
+```bash
+aivpn-server --set-client-qos "Alice Phone" --priority 1 --clients-db /etc/aivpn/clients.json
+```
+
+Приоритет задается и в карточке клиента в веб-панели. Значения `1`, `0` и `2` соответствуют высокому, обычному и низкому приоритетам. При постоянной конкуренции в очереди TUN клиенты этих классов получают соответственно 4, 2 и 1 долю по байтам. Очереди отправки и приема независимы. Учитывается клиент целиком, включая IPv4 и IPv6. Свободная полоса доступна остальным клиентам. Лимиты скорости остаются в силе.
+
+Пока назначены только обычные приоритеты, сохраняется прежний порядок пакетов. При включении приоритетов трафик клиентов проходит через общий планировщик в пользовательском пространстве. Это может увеличить загрузку CPU при включенном ускорении ядра. При перегрузке длина очередей ограничена, лишние пакеты отбрасываются. Приоритет не гарантирует скорость на внешнем канале. Изменения применяются при очередной синхронизации с базой клиентов.
 
 ---
 
@@ -659,6 +669,10 @@ aivpn-server --add-client-one-time "Alice-Phone" \
 aivpn-server --reset-device "Alice-Phone" \
     --clients-db /etc/aivpn/clients.json
 ```
+
+При создании клиента через `--add-client` или `--add-client-one-time` можно указать роль `--role viewer` или `--role admin`. Для этого сразу передайте публичный ключ устройства через `--device-pubkey`. Без него создавайте обычного пользователя и назначайте роль в веб-панели после привязки устройства. Повторное добавление клиента с тем же именем не меняет его роль.
+
+В туннеле `viewer` может просматривать список клиентов, состояние сервера, пул и журнал. Выдавать ключи подключения и изменять настройки может только `admin`. Назначение ролей доступно через локальный API и веб-панель. Сброс привязки возвращает клиенту роль `user`.
 
 Хранение ключа устройства:
 

@@ -11,6 +11,20 @@ struct StoredData {
     selected: Option<usize>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ExtensionSettings {
+    pub id: String,
+    pub fields: Vec<(String, aivpn_common::ui_ext::FieldValue)>,
+}
+
+impl std::fmt::Debug for ExtensionSettings {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("ExtensionSettings")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ConnectionKey {
     pub name: String,
@@ -24,6 +38,8 @@ pub struct ConnectionKey {
     #[serde(default)]
     pub mtls_cert: Option<String>,
     pub exclude_routes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<ExtensionSettings>,
 }
 
 impl ConnectionKey {
@@ -49,11 +65,10 @@ impl ConnectionKey {
             .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
             .ok_or_else(|| "Не указан корректный адрес сервера".to_string())?
             .to_string();
-        let vpn_ip = json
-            .get("i")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let vpn_ip = aivpn_common::network_config::ClientNetworkConfig::from_profile(&json)
+            .map_err(|error| error.to_string())?
+            .map(|config| config.client_ip.to_string())
+            .unwrap_or_default();
         Ok(ConnectionKey {
             name: name.into(),
             key,
@@ -63,6 +78,7 @@ impl ConnectionKey {
             proxy_listen: None,
             mtls_cert: None,
             exclude_routes: Vec::new(),
+            extension: None,
         })
     }
 }
@@ -216,6 +232,18 @@ mod import_validation_tests {
         assert_eq!(storage.selected_key().unwrap().name, original.name);
         assert_eq!(std::fs::read(&blocked).unwrap(), b"existing file");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn imports_explicit_profile_address_instead_of_legacy_ip() {
+        let json = r#"{"s":"vpn.test:443","i":"10.0.0.2","n":{"client_ip":"10.7.3.9","server_vpn_ip":"10.7.0.1","prefix_len":20}}"#;
+        let encoded = base64::engine::general_purpose::URL_SAFE.encode(json);
+        assert_eq!(
+            ConnectionKey::from_key_string("profile", &encoded)
+                .unwrap()
+                .vpn_ip,
+            "10.7.3.9"
+        );
     }
 
     #[test]

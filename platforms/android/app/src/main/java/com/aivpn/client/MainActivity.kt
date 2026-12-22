@@ -479,7 +479,7 @@ class MainActivity : AppCompatActivity() {
             val privacy = getSharedPreferences(PrefsKeys.PREFS_NAME, MODE_PRIVATE)
             val privacyEnabled = listOf(PrefsKeys.PREF_POLYMORPHIC_ENABLED, PrefsKeys.PREF_SHARE_MASK_FEEDBACK, PrefsKeys.PREF_RECEIVE_MASK_HINTS).any { privacy.getBoolean(it, false) }
             row(R.drawable.ic_vpn_shield_check, R.string.mask_privacy, getString(if (privacyEnabled) R.string.auto_connect_state_on else R.string.auto_connect_state_off)) { onOptionsMenuItemSelected(MENU_MASK_PRIVACY) }
-            if (loadTransportDescriptor(this@MainActivity) != null) row(R.drawable.ic_vpn_route, R.string.transport_settings_title, "") { onOptionsMenuItemSelected(MENU_TRANSPORT_SETTINGS) }
+            if (packagedTransport != null || loadTransportDescriptor(this@MainActivity) != null) row(R.drawable.ic_vpn_route, R.string.transport_settings_title, "") { onOptionsMenuItemSelected(MENU_TRANSPORT_SETTINGS) }
         }
         group(R.string.ui_application_group) {
             row(R.drawable.ic_vpn_settings, R.string.ui_appearance, UiAppearance.themeSummary(this@MainActivity)) { UiAppearance.showThemeDialog(this@MainActivity) }
@@ -710,6 +710,7 @@ class MainActivity : AppCompatActivity() {
                     activeConnectionKey = profiles.firstOrNull()?.key ?: ""
                 }
                 SecureStorage.saveProfiles(this, profiles)
+                packagedTransport?.removeProfile(this, profile.id)
                 renderProfiles()
             }
             .setNegativeButton(getString(R.string.btn_cancel), null)

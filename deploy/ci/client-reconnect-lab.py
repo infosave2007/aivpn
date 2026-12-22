@@ -1,4 +1,6 @@
 """Внутренняя часть test-client-reconnect.sh. Запускается в отдельной сети."""
+import errno
+import http.client
 import json
 import os
 from pathlib import Path
@@ -80,7 +82,58 @@ def check_route_cleanup(bin_dir, inside, env, handshakes, output, processes, pin
     print('SIGKILL: обход сервера и split сняты, чужой маршрут и default сохранены', flush=True)
 
 
-def check(bin_dir, masks, routes_only=False):
+def check_access(processes, ping, handshakes, server, common):
+    def request(method, path, body=None, expected=200):
+        conn = http.client.HTTPConnection('localhost', timeout=5)
+        try:
+            conn.sock = socket.socket(socket.AF_UNIX)
+            conn.sock.settimeout(5)
+            conn.sock.connect('/run/management.sock')
+            conn.request(method, '/api/v1/' + path,
+                         None if body is None else json.dumps(body),
+                         {'Content-Type': 'application/json'})
+            response = conn.getresponse()
+            assert response.status == expected, (method, path, response.status)
+            response.read()
+        finally:
+            conn.close()
+
+    service, client = processes
+    client_id = json.loads(Path('clients.json').read_text())['clients'][0]['id']
+    path = 'clients/' + client_id
+    before = handshakes()
+    request('PATCH', path, {'enabled': False})
+    wait_until(lambda: 'client temporarily disabled' in Path('client.log').read_text(),
+               15, 'Нет уведомления о временной блокировке')
+    assert client.poll() is None and not ping()
+    request('PATCH', path, {'enabled': True})
+    time.sleep(2)
+    assert handshakes() == before and client.poll() is None
+    wait_until(lambda: handshakes() > before and ping(), 55, 'Доступ не восстановился')
+    print('Временное отключение и восстановление без перезапуска клиента', flush=True)
+    offset = Path('client.log').stat().st_size
+    request('POST', path + '/revoke', expected=204)
+    assert client.wait(timeout=10) == 0
+    log = Path('client.log').read_bytes()[offset:]
+    assert b'AIVPN-STATUS rejected revoked' in log and b'AIVPN-STATUS reconnecting' not in log
+    assert not ping()
+    print('Отзыв остановил повторы и передачу данных', flush=True)
+
+    config = Path('server.json')
+    original = config.read_bytes()
+    request('POST', 'config/apply', {'exit_node': '192.0.2.9:51820'})
+    trial = config.read_bytes()
+    assert trial != original
+    command(server, '--list-clients', *common, capture_output=True)
+    assert config.read_bytes() == trial
+    service.kill()
+    assert service.wait(timeout=5) < 0
+    command(server, '--list-clients', *common, capture_output=True)
+    assert config.read_bytes() == original and not Path('server.json.aivpn-trial').exists()
+    print('SIGKILL сервера во время пробы. Подтвержденный файл восстановлен', flush=True)
+
+
+def check(bin_dir, masks, routes_only=False, dns=False, access=False):
     links = json.loads(command('ip', '-j', 'link', capture_output=True).stdout)
     if [link['ifname'] for link in links] != ['lo'] or not Path('/etc/aivpn').is_dir():
         raise RuntimeError('Требуется одноразовый стенд test-client-reconnect.sh')
@@ -103,8 +156,16 @@ def check(bin_dir, masks, routes_only=False):
     key = Path('test.key')
     key.write_bytes(os.urandom(32))
     common = ['--key-file', str(key), '--clients-db', './clients.json']
-    if routes_only:
+    if access:
+        Path('server.json').write_text('{}')
+        common += ['--config', 'server.json']
+    elif routes_only:
         Path('server.json').write_text('{"enable_nat": false}')
+        common += ['--config', 'server.json']
+    elif dns:
+        Path('server.json').write_text(json.dumps({
+            'dns': {'upstream_doh': 'https://127.0.0.1:9999/dns-query'}
+        }))
         common += ['--config', 'server.json']
     enroll = command(server, '--add-client', 'stand', '--server-ip', '192.0.2.1:19443',
                      *common, capture_output=True)
@@ -114,11 +175,15 @@ def check(bin_dir, masks, routes_only=False):
     env = dict(os.environ, AIVPN_CONNECTION_KEY=profile[0].decode(), RUST_LOG='info')
     for name in ('AIVPN_DISABLE_NETCHANGE', 'AIVPN_TRANSPORT'):
         env.pop(name, None)
+    management = []
+    if access:
+        management = ['--management-socket', '/run/management.sock']
+        command(server, '--set-client-qos', 'stand', '--priority', '1', *common, capture_output=True)
     processes = []
     with open('server.log', 'w') as server_log, open('client.log', 'w') as client_log:
         try:
             processes.append(subprocess.Popen([server, '--listen', '192.0.2.1:19443',
-                             '--tun-name', 'srvvpn', '--mask-dir', str(masks), *common],
+                             '--tun-name', 'srvvpn', '--mask-dir', str(masks), *management, *common],
                              stdout=server_log, stderr=subprocess.STDOUT))
             def handshakes():
                 return Path('server.log').read_text().count('PFS ratchet complete for')
@@ -136,6 +201,20 @@ def check(bin_dir, masks, routes_only=False):
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
             wait_until(lambda: handshakes() >= 1 and ping(), 35, 'Нет начальной связи через VPN')
+            if access:
+                check_access(processes, ping, handshakes, server, common)
+                return
+            if dns:
+                # В этом пространстве имен нет других DNS-служб.
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                    try:
+                        probe.bind(('10.0.0.1', 53))
+                    except OSError as error:
+                        if error.errno != errno.EADDRINUSE:
+                            raise
+                    else:
+                        raise AssertionError('После запуска туннеля DNS-прокси не слушает порт 53')
+                print('DNS-прокси слушает VPN-адрес', flush=True)
             baseline = handshakes()
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
                 receiver.bind(('10.0.0.1', 9001))
@@ -167,6 +246,13 @@ def check(bin_dir, masks, routes_only=False):
             processes[1].terminate()
             assert processes[1].wait(timeout=10) == 0
             check_route_cleanup(bin_dir, inside, env, handshakes, client_log, processes, ping)
+            processes[0].terminate()
+            assert processes[0].wait(timeout=10) == 0, 'Сервер не завершился штатно'
+            stats = json.loads(Path('clients.json').read_text())['clients'][0]['stats']
+            assert stats['total_connections'] > 0 and stats['bytes_in'] > 0 and stats['bytes_out'] > 0, (
+                'После SIGTERM не сохранены счетчики короткой сессии'
+            )
+            print('При остановке сервера сохранены счетчики подключений и трафика')
         finally:
             for process in reversed(processes):
                 if process.poll() is None:
@@ -188,4 +274,5 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['upload']:
         upload()
     else:
-        check(Path(sys.argv[1]), Path(sys.argv[2]), routes_only=sys.argv[3:] == ['--routes-only'])
+        check(Path(sys.argv[1]), Path(sys.argv[2]), routes_only=sys.argv[3:] == ['--routes-only'],
+              dns=sys.argv[3:] == ['--dns'], access=sys.argv[3:] == ['--access'])

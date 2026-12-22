@@ -1,12 +1,14 @@
 <script lang="ts">
   import { createQuery, createMutation, useQueryClient } from '@tanstack/svelte-query';
   import { masks as masksApi } from '$lib/api';
+  import { authStore } from '$lib/stores/auth.svelte';
   import { RefreshCw, Shield, Upload, Trash2 } from 'lucide-svelte';
 
+  const isAdmin = $derived(authStore.user?.role === 'admin');
   const qc = useQueryClient();
   const query = createQuery({ queryKey: ['masks'], queryFn: () => masksApi.list() });
 
-  let fileInput: HTMLInputElement;
+  let fileInput = $state<HTMLInputElement>();
   let uploading = $state(false);
   let uploadError = $state('');
 
@@ -64,21 +66,23 @@
         <RefreshCw size={16} />
         Refresh
       </button>
-      <button
-        onclick={() => fileInput.click()}
-        disabled={uploading}
-        class="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-sm font-medium"
-      >
-        <Upload size={16} />
-        {uploading ? 'Uploading...' : 'Upload Mask'}
-      </button>
-      <input
-        bind:this={fileInput}
-        type="file"
-        accept=".json,application/json"
-        onchange={handleUpload}
-        class="hidden"
-      />
+      {#if isAdmin}
+        <button
+          onclick={() => fileInput?.click()}
+          disabled={uploading}
+          class="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-sm font-medium"
+        >
+          <Upload size={16} />
+          {uploading ? 'Uploading...' : 'Upload Mask'}
+        </button>
+        <input
+          bind:this={fileInput}
+          type="file"
+          accept=".json,application/json"
+          onchange={handleUpload}
+          class="hidden"
+        />
+      {/if}
     </div>
   </div>
 
@@ -101,7 +105,7 @@
             <th class="px-4 py-3 text-left font-medium">File</th>
             <th class="px-4 py-3 text-left font-medium">Size</th>
             <th class="px-4 py-3 text-left font-medium">Modified</th>
-            <th class="px-4 py-3 text-right font-medium">Actions</th>
+            {#if isAdmin}<th class="px-4 py-3 text-right font-medium">Actions</th>{/if}
           </tr>
         </thead>
         <tbody class="divide-y divide-gray-100 dark:divide-gray-700">
@@ -124,21 +128,23 @@
               <td class="px-4 py-3 text-gray-600 dark:text-gray-400">
                 {mask.modified ? new Date(mask.modified).toLocaleString() : '—'}
               </td>
-              <td class="px-4 py-3 text-right">
-                <button
-                  onclick={() => handleDelete(mask.id)}
-                  disabled={$deleteMut.isPending}
-                  class="p-1.5 text-gray-400 hover:text-red-600 dark:hover:text-red-400 rounded disabled:opacity-40"
-                  title="Delete mask"
-                >
-                  <Trash2 size={15} />
-                </button>
-              </td>
+              {#if isAdmin}
+                <td class="px-4 py-3 text-right">
+                  <button
+                    onclick={() => handleDelete(mask.id)}
+                    disabled={$deleteMut.isPending}
+                    class="p-1.5 text-gray-400 hover:text-red-600 dark:hover:text-red-400 rounded disabled:opacity-40"
+                    title="Delete mask"
+                  >
+                    <Trash2 size={15} />
+                  </button>
+                </td>
+              {/if}
             </tr>
           {/each}
           {#if $query.data.length === 0}
             <tr>
-              <td colspan="5" class="px-4 py-8 text-center text-gray-400">No masks found. Upload a mask JSON file to get started.</td>
+              <td colspan={isAdmin ? 5 : 4} class="px-4 py-8 text-center text-gray-400">No masks found.{#if isAdmin} Upload a mask JSON file to get started.{/if}</td>
             </tr>
           {/if}
         </tbody>

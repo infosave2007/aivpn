@@ -10,17 +10,11 @@
 //! rolls it back automatically. If confirmed, the change is permanent
 //! and the prior value is discarded.
 //!
-//! **Deliberately storage-agnostic and free of wall-clock reads.** This
-//! module never calls `Instant::now()` itself — every timing decision
-//! (`begin`, `is_expired`, `tick`) takes `now: Instant` as an explicit
-//! argument, so the pure expiry logic is fully deterministic under test.
-//! It also never performs file I/O: a `PendingConfig` only carries enough
-//! information (`target_path` + `prior` bytes) for the CALLER to perform
-//! the actual restore — see `mgmt_service::apply_heavy` (which persists
-//! the new value and registers the pending entry) and `gateway.rs`'s
-//! periodic sweep task (which calls `tick()` and, for every entry it gets
-//! back, writes `prior` back to `target_path` — or removes the file when
-//! `prior` is `None`, meaning it didn't exist before `begin()`).
+//! Менеджер удерживает блокировку от начала записи до регистрации отката.
+//! По таймауту и при штатной остановке он восстанавливает прежнее содержимое.
+
+mod journal;
+pub use journal::{recover_mask_trials, recover_trial};
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -47,6 +41,7 @@ pub struct PendingConfig {
     descriptor: String,
     expires_at: Instant,
     confirmed: bool,
+    trial: Option<journal::Trial>,
 }
 
 impl PendingConfig {
@@ -69,6 +64,7 @@ impl PendingConfig {
             descriptor,
             expires_at: now + timeout,
             confirmed: false,
+            trial: None,
         }
     }
 
@@ -124,21 +120,49 @@ pub struct PendingConfigManager {
     /// config apply with confirmation and timeout rollback. The map alone
     /// cannot protect the target file: REST and tunnel requests may mutate
     /// the same path concurrently, while the cleanup task can restore it.
-    mutation_lock: Mutex<()>,
+    mutation_lock: Mutex<MutationState>,
+}
+
+#[derive(Default)]
+pub(crate) struct MutationState {
+    pub(crate) stopping: bool,
 }
 
 impl PendingConfigManager {
     pub fn new() -> Self {
         Self {
             inner: DashMap::new(),
-            mutation_lock: Mutex::new(()),
+            mutation_lock: Mutex::default(),
         }
     }
 
     /// Acquire the transaction lock used by apply and rollback callers while
     /// they also touch a target file.
-    pub(crate) fn lock_mutation(&self) -> MutexGuard<'_, ()> {
+    pub(crate) fn lock_mutation(&self) -> MutexGuard<'_, MutationState> {
         self.mutation_lock.lock()
+    }
+
+    pub(crate) fn apply_locked(
+        &self,
+        mut pending: PendingConfig,
+        bytes: &[u8],
+        guard: &MutexGuard<'_, MutationState>,
+    ) -> std::io::Result<()> {
+        let active = self
+            .inner
+            .iter()
+            .find(|e| e.target_path == pending.target_path)
+            .map(|e| e.value().clone());
+        let original = active.as_ref().unwrap_or(&pending).rollback_value();
+        pending.trial = Some(journal::Trial::apply(
+            &pending.target_path,
+            original,
+            pending.rollback_value(),
+            bytes,
+            active.as_ref().and_then(|p| p.trial.as_ref()),
+        )?);
+        self.begin_locked(pending, guard);
+        Ok(())
     }
 
     /// Register a newly-applied heavy change.
@@ -164,7 +188,11 @@ impl PendingConfigManager {
 
     /// [`Self::begin`] for callers already holding the mutation lock across
     /// the target-file read/write transaction.
-    pub(crate) fn begin_locked(&self, mut pending: PendingConfig, _guard: &MutexGuard<'_, ()>) {
+    pub(crate) fn begin_locked(
+        &self,
+        mut pending: PendingConfig,
+        _guard: &MutexGuard<'_, MutationState>,
+    ) {
         // Deliberately NOT `if let Some(tok) = self.inner.iter().find(...) {
         // self.inner.remove(&tok) }` — under Rust 2021's temporary-lifetime
         // rules, a temporary created in an `if let` scrutinee (here,
@@ -205,10 +233,27 @@ impl PendingConfigManager {
     /// must not take an unrelated, still-pending `server.json` exit-node
     /// change live).
     pub fn confirm_and_take(&self, token: &str) -> Option<PendingConfig> {
-        let _guard = self.lock_mutation();
-        self.inner
-            .remove_if(token, |_, pending| !pending.is_expired(Instant::now()))
-            .map(|(_, pending)| pending)
+        self.try_confirm(token).ok().flatten()
+    }
+
+    pub(crate) fn try_confirm(&self, token: &str) -> std::io::Result<Option<PendingConfig>> {
+        let guard = self.lock_mutation();
+        if guard.stopping {
+            return Ok(None);
+        }
+        if let Some(entry) = self.inner.get(token) {
+            if entry.is_expired(Instant::now()) {
+                return Ok(None);
+            }
+            if let Some(trial) = &entry.trial {
+                trial.confirm(entry.target_path())?;
+            }
+        }
+        Ok(self.inner.remove(token).map(|(_, mut pending)| {
+            pending.trial = None;
+            pending.confirm();
+            pending
+        }))
     }
 
     /// Неудачный откат остается в очереди и повторяется на следующем проходе.
@@ -217,18 +262,42 @@ impl PendingConfigManager {
         now: Instant,
     ) -> Vec<(PendingConfig, std::io::Result<()>)> {
         let guard = self.lock_mutation();
-        self.tick_locked(now, &guard)
+        self.restore_locked(self.tick_locked(now, &guard), &guard)
+    }
+
+    /// После остановки подтвердить изменение уже нельзя. Закрываем прием
+    /// новых заявок и возвращаем файлы к последнему подтвержденному состоянию.
+    pub(crate) fn rollback_on_shutdown(&self) -> Vec<(PendingConfig, std::io::Result<()>)> {
+        let mut guard = self.lock_mutation();
+        guard.stopping = true;
+        let now = Instant::now();
+        for mut entry in self.inner.iter_mut() {
+            entry.expires_at = now;
+        }
+        self.restore_locked(self.tick_locked(now, &guard), &guard)
+    }
+
+    fn restore_locked(
+        &self,
+        entries: Vec<PendingConfig>,
+        _guard: &MutexGuard<'_, MutationState>,
+    ) -> Vec<(PendingConfig, std::io::Result<()>)> {
+        entries
             .into_iter()
             .map(|pending| {
-                let result = match pending.rollback_value() {
-                    Some(bytes) => {
-                        crate::client_db::write_bytes_atomic(pending.target_path(), bytes)
-                            .map_err(std::io::Error::other)
+                let result = if pending.trial.is_some() {
+                    journal::restore(pending.target_path())
+                } else {
+                    match pending.rollback_value() {
+                        Some(bytes) => {
+                            crate::client_db::write_bytes_atomic(pending.target_path(), bytes)
+                                .map_err(std::io::Error::other)
+                        }
+                        None => match std::fs::remove_file(pending.target_path()) {
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                            result => result,
+                        },
                     }
-                    None => match std::fs::remove_file(pending.target_path()) {
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                        result => result,
-                    },
                 };
                 if result.is_err() {
                     self.inner.insert(pending.token.clone(), pending.clone());
@@ -250,7 +319,7 @@ impl PendingConfigManager {
     pub(crate) fn has_pending_for_path_locked(
         &self,
         path: &Path,
-        _guard: &MutexGuard<'_, ()>,
+        _guard: &MutexGuard<'_, MutationState>,
     ) -> bool {
         self.inner.iter().any(|e| e.value().target_path == path)
     }
@@ -270,7 +339,7 @@ impl PendingConfigManager {
     pub(crate) fn tick_locked(
         &self,
         now: Instant,
-        _guard: &MutexGuard<'_, ()>,
+        _guard: &MutexGuard<'_, MutationState>,
     ) -> Vec<PendingConfig> {
         let expired_tokens: Vec<String> = self
             .inner

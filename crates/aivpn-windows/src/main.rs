@@ -1,5 +1,3 @@
-#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
-
 mod admin;
 #[cfg(windows)]
 mod admin_ops;
@@ -43,10 +41,12 @@ fn local_data_dir() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn main() {}
+pub fn launch() -> std::process::ExitCode {
+    std::process::ExitCode::SUCCESS
+}
 
 #[cfg(windows)]
-fn main() -> std::process::ExitCode {
+pub fn launch() -> std::process::ExitCode {
     if let Some(code) = aivpn_client::entry::dispatch(aivpn_client::entry::DefaultMode::Gui) {
         return code;
     }
@@ -197,6 +197,7 @@ struct AivpnApp {
     quitting: bool,
     /// Extra settings section declared by an optional descriptor file. `None`
     /// in a public build — then no extra UI is rendered at all.
+    editor: Option<aivpn_client::profile_editor::Draft>,
     ext_descriptor: Option<aivpn_common::ui_ext::Descriptor>,
     /// Live values of that section's fields, in declaration order.
     ext_values: Vec<(String, aivpn_common::ui_ext::FieldValue)>,
@@ -565,6 +566,7 @@ impl AivpnApp {
             recording_service: String::new(),
             window_visible: true,
             quitting: false,
+            editor: None,
             ext_descriptor: aivpn_common::ui_ext::load_default(),
             ext_values: Vec::new(),
             ext_transport: None,
@@ -813,6 +815,13 @@ impl AivpnApp {
         let share_mask_feedback = self.settings.share_mask_feedback;
         let receive_mask_hints = self.settings.receive_mask_hints;
         let country_code = self.settings.country_code.clone();
+        let saved = match aivpn_client::profile_editor::selected(&key) {
+            Ok(v) => v,
+            Err(e) => {
+                self.show_error(e);
+                return;
+            }
+        };
         if let Err(e) = self.vpn.connect(
             &key,
             full_tunnel,
@@ -834,7 +843,7 @@ impl AivpnApp {
             share_mask_feedback,
             receive_mask_hints,
             Some(country_code.as_str()),
-            self.ext_transport.as_ref(),
+            saved.as_ref().or(self.ext_transport.as_ref()),
         ) {
             self.show_error(e);
         }

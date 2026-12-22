@@ -5,6 +5,12 @@
 /// Локальная причина терминального отказа для CertRejected.
 /// Не меняет формат сообщения или коды HandshakeReject на проводе.
 pub const CERTIFICATE_REJECT_REASON: u8 = 4;
+/// Запись удалена. Старые клиенты уже останавливаются на HandshakeReject.
+pub const REVOKED_REJECT_REASON: u8 = 5;
+pub const DISABLED_REJECT_REASON: u8 = 3;
+/// У прежних серверов один код Shutdown для удаления и временной блокировки.
+pub const LEGACY_ACCESS_SHUTDOWN: u8 = 4;
+pub const ACCESS_RETRY_SECONDS: u64 = 30;
 
 use bytes::{BufMut, BytesMut};
 use rand::RngCore;
@@ -401,12 +407,9 @@ pub enum ControlPayload {
     Shutdown {
         reason: u8,
     },
-    /// Handshake-time authenticated reject. Sent ONLY to a peer that has
-    /// already proven knowledge of the PSK during the handshake (so probers
-    /// without the PSK still get silence — unobservability preserved). Tells
-    /// the client WHY it was refused so it can show a message and STOP the
-    /// reconnect loop instead of hammering forever. `reason`: 1=one-time key
-    /// already used, 2=expired, 3=disabled, 0=unspecified.
+    /// Подтвержденный отказ при подключении или в действующей сессии.
+    /// 1 - использованный ключ, 2 - истек срок, 3 - временно отключен,
+    /// 5 - доступ отозван, 0 - причина не указана.
     HandshakeReject {
         reason: u8,
     },
