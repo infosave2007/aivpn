@@ -7,9 +7,9 @@ PKG_RELEASE:=1
 # Архив тега содержит этот рецепт и не может хранить собственный хеш.
 # Источник закреплен на коммите выпуска, сделанном до изменения рецепта.
 PKG_SOURCE_URL:=https://codeload.github.com/infosave2007/aivpn/tar.gz
-PKG_SOURCE_URL_FILE:=927ed52ecf2b34ee7aa719fa5e4290377142d283
+PKG_SOURCE_URL_FILE:=13a2dadae8204790be58d76c0f81775eec3a6e33
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_SOURCE_URL_FILE).tar.gz
-PKG_HASH:=630255bcc2252f49f4f2b607cbc953e1aa1e8adc266f2e4faba796c95506a118
+PKG_HASH:=3445b9aa9c311a030a94c48ef2fd1662c35008702cb138eefe1adfeb0aecada3
 # Архив коммита распаковывается в каталог aivpn-<коммит>.
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_SOURCE_URL_FILE)
 
