@@ -1765,6 +1765,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn late_rtc_offer_does_not_replace_quic_before_the_mask_receipt() {
+        let fixture = authenticated_quic_fixture(false).await;
+        let peer = fixture.client.local_addr().unwrap();
+        let server = fixture.socket.raw.local_addr().unwrap();
+        let old = aivpn_common::mask::preset_masks::webrtc_zoom_v3();
+        let offer = MaskState {
+            offer_id: [3; 16],
+            answer: false,
+            mask_id: old.mask_id.clone(),
+            mask_version: old.version,
+            parameters: RtcMask::new(false, peer, server, server, Instant::now())
+                .unwrap()
+                .parameters(),
+        };
+        // The client already uses QUIC, but its receipt has not arrived yet.
+        {
+            let mut state = fixture.session.lock();
+            state.mask = Some(old.clone());
+            state.pending_mask = Some((fixture.mask.clone(), Instant::now()));
+        }
+        assert!(fixture
+            .socket
+            .accept_rtc_offer(&offer, &fixture.session, peer)
+            .is_err());
+        assert!(fixture.socket.context_valid(peer, &fixture.active));
+
+        // A change from QUIC to RTC still replaces the channel.
+        {
+            let mut state = fixture.session.lock();
+            state.mask = Some(fixture.mask.clone());
+            state.pending_mask = Some((old, Instant::now()));
+        }
+        fixture
+            .socket
+            .accept_rtc_offer(&offer, &fixture.session, peer)
+            .unwrap();
+        assert!(!fixture.socket.context_valid(peer, &fixture.active));
+        fixture.socket.use_plain_mask(peer);
+    }
+
+    #[tokio::test]
     async fn tls_admitted_generation_exceeds_5000_but_known_cid_still_has_a_finite_ceiling() {
         let fixture = authenticated_quic_fixture(false).await;
         let peer = fixture.client.local_addr().unwrap();
@@ -2040,6 +2081,18 @@ impl MaskSocket {
             {
                 return Err(Error::InvalidPacket(
                     "Сессия или предложение RTC уже изменились",
+                ));
+            }
+            // The receipt for the new mask may still be on its way. Until it arrives,
+            // a late offer must not replace the QUIC channel of the same session.
+            if previous_quic.as_ref().is_some_and(|quic| {
+                quic.context
+                    .owner()
+                    .is_some_and(|current| current.ptr_eq(&owner))
+            }) && latest_session.rtc_offer_predates_quic(&offer.mask_id, offer.mask_version)
+            {
+                return Err(Error::InvalidPacket(
+                    "The RTC offer is older than the QUIC channel",
                 ));
             }
             let previous = match self.peers.entry(peer) {

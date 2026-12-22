@@ -1297,6 +1297,15 @@ impl Session {
             })
     }
 
+    /// The client starts a QUIC channel only after it has applied the pending mask,
+    /// so an offer for any other mask is older than that channel.
+    pub(crate) fn rtc_offer_predates_quic(&self, id: &str, version: u16) -> bool {
+        self.pending_mask.as_ref().is_some_and(|(mask, _)| {
+            aivpn_common::mask_io::needs_state(mask)
+                && (mask.mask_id != id || mask.version != version)
+        })
+    }
+
     pub fn confirm_mask_receipt(
         &mut self,
         receipt: aivpn_common::mask_transition::MaskReceipt,

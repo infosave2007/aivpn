@@ -374,6 +374,22 @@ async fn send_tolerant(
     tolerate_send_result(transport.send(data).await)
 }
 
+async fn send_queued_control(
+    transport: &dyn DatagramTransport,
+    payload: &ControlPayload,
+    enc: &mut impl PacketEncryptor,
+) -> Result<()> {
+    // The mask may change while an RTC offer waits in the queue. A late offer for
+    // the old mask would make the server replace the channel that now carries data.
+    if matches!(payload, ControlPayload::MaskState(state) if !transport.mask_state_current(state)) {
+        return Ok(());
+    }
+    for encrypted in enc.encrypt_control_packets(payload)? {
+        send_tolerant(transport, &encrypted, enc).await?;
+    }
+    Ok(())
+}
+
 struct KeepaliveSchedule {
     interval: time::Interval,
     current_ms: u64,
@@ -437,9 +453,7 @@ async fn send_data_with_control(
                 } else { std::future::pending().await }
             } => {
                 let payload = payload.ok_or_else(|| Error::Channel("control channel closed".into()))?;
-                for encrypted in enc.encrypt_control_packets(&payload)? {
-                    send_tolerant(transport, &encrypted, enc).await?;
-                }
+                send_queued_control(transport, &payload, enc).await?;
             }
             _ = keepalive.interval.tick() => keepalive.send(transport, enc, config).await?,
         }
@@ -544,9 +558,7 @@ pub async fn run_upload_loop(
             loop {
                 match crx.try_recv() {
                     Ok(payload) => {
-                        for encrypted in enc.encrypt_control_packets(&payload)? {
-                            send_tolerant(transport.as_ref(), &encrypted, enc).await?;
-                        }
+                        send_queued_control(transport.as_ref(), &payload, enc).await?;
                     }
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(mpsc::error::TryRecvError::Disconnected) => break,
@@ -691,9 +703,7 @@ pub async fn run_upload_loop(
                     // channel does ("TUN->UDP channel closed" above).
                     None => return Err(Error::Channel("control channel closed".into())),
                 };
-                for encrypted in enc.encrypt_control_packets(&payload)? {
-                    send_tolerant(transport.as_ref(), &encrypted, enc).await?;
-                }
+                send_queued_control(transport.as_ref(), &payload, enc).await?;
             }
         }
     }
@@ -1866,6 +1876,60 @@ mod tests {
         }
 
         fn on_data_sent(&mut self, _payload_len: usize) {}
+    }
+
+    #[tokio::test]
+    async fn queued_rtc_offer_is_not_sent_after_the_mask_changes() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = peer.local_addr().unwrap();
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        udp.connect(address).await.unwrap();
+        let rtc = crate::mask::preset_masks::webrtc_zoom_v3();
+        let mut plain = rtc.clone();
+        plain.mask_id = "plain".into();
+        plain.spoof_protocol = crate::mask::SpoofProtocol::None;
+        for (mask, controls) in [(&rtc, 2), (&plain, 1)] {
+            let transport = crate::mask_io::client(
+                crate::transport::udp_transport(udp.clone()),
+                &rtc,
+                address,
+                "localhost".into(),
+            )
+            .unwrap();
+            let offer = transport.mask_state_offer(&rtc).await.unwrap().unwrap();
+            let (_data_tx, mut data_rx) = mpsc::channel(4);
+            let (control_tx, mut control_rx) = mpsc::channel(4);
+            let rotate = ControlPayload::KeyRotate {
+                new_eph_pub: [9; 32],
+            };
+            control_tx
+                .send(ControlPayload::MaskState(offer))
+                .await
+                .unwrap();
+            control_tx.send(rotate).await.unwrap();
+            transport.set_mask_profile(mask);
+            let task = tokio::spawn(async move {
+                run_upload_loop(
+                    &mut data_rx,
+                    Some(&mut control_rx),
+                    &transport,
+                    &mut MarkerEncryptor { next_seq: 0 },
+                    &UploadConfig::default(),
+                    None,
+                )
+                .await
+            });
+            let mut sent = 0;
+            let mut buffer = [0; 2048];
+            while let Ok(length) =
+                time::timeout(Duration::from_millis(300), peer.recv(&mut buffer)).await
+            {
+                // Five bytes: the marker of MarkerEncryptor, not a packet of the RTC engine.
+                sent += usize::from(length.unwrap() == 5 && buffer[0] == 1);
+            }
+            assert_eq!(sent, controls);
+            task.abort();
+        }
     }
 
     /// Regression test for the control-channel busy-spin: when every control

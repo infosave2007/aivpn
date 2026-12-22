@@ -833,6 +833,13 @@ impl DatagramTransport for ClientMaskIo {
         wait.await
             .map_err(|_| Error::Session("Движок маски остановлен".into()))?
     }
+    fn mask_state_current(&self, state: &MaskState) -> bool {
+        let selected = self
+            .mask_key
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        selected.0 == state.mask_id && selected.1 == state.mask_version
+    }
     async fn accept_mask_state(&self, state: &MaskState) -> Result<()> {
         if !self.rtc.load(Ordering::Acquire) {
             return Err(Error::InvalidPacket("RTC-профиль не выбран"));
