@@ -1,11 +1,14 @@
 //! Правила ядра для DNS полного туннеля.
 //!
-//! Запросы к порту 53, которые уходят не в туннель и не на loopback, получает
-//! локальный релей клиента. Отдельные таблицы не меняют правила системы.
+//! Локальный релей клиента получает запросы к порту 53, которые уходят мимо
+//! туннеля, и запросы к серверам из настроек системы. Сервер за маршрутизатором
+//! оказывается за туннелем, где он не отвечает. Прочие запросы внутри туннеля
+//! идут без изменений. Отдельные таблицы не меняют правила системы.
 
 use crate::tunnel::Tunnel;
 use std::{
     io::{self, Read, Write},
+    net::{IpAddr, Ipv4Addr},
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -16,19 +19,44 @@ const CHAIN: &str = "AIVPN_DNS";
 /// Раньше правил NAT других программ на том же этапе, например Docker.
 const PRIORITY: &str = "-101";
 
+/// Больше серверов не бывает и в самых сложных настройках.
+const MAX_SERVERS: usize = 16;
+
+pub(super) struct Rules<'a> {
+    pub(super) tun: &'a str,
+    pub(super) ipv4: u16,
+    pub(super) ipv6: Option<u16>,
+    pub(super) mark: Option<u32>,
+    pub(super) servers: &'a [Ipv4Addr],
+    pub(super) system: &'a [IpAddr],
+}
+
+impl Rules<'_> {
+    /// Порт релея, серверы внутри VPN и серверы системы для семейства адресов.
+    fn family(&self, ipv6: bool) -> Option<(u16, Vec<String>, Vec<String>)> {
+        let port = if ipv6 { self.ipv6? } else { self.ipv4 };
+        let servers = if ipv6 { &[][..] } else { self.servers };
+        let system = self.system.iter().filter(|ip| ip.is_ipv6() == ipv6);
+        Some((
+            port,
+            servers.iter().map(ToString::to_string).collect(),
+            system.map(ToString::to_string).collect(),
+        ))
+    }
+}
+
 pub(super) struct Redirect {
     lease: Option<std::fs::File>,
     legacy: bool,
 }
 
 impl Redirect {
-    pub(super) fn install(
-        tun: &str,
-        ipv4: u16,
-        ipv6: Option<u16>,
-        mark: Option<u32>,
-    ) -> io::Result<Self> {
-        if ipv4 < 1024 || ipv6.is_some_and(|port| port < 1024) {
+    pub(super) fn install(rules: Rules<'_>) -> io::Result<Self> {
+        if rules.ipv4 < 1024
+            || rules.ipv6.is_some_and(|port| port < 1024)
+            || rules.servers.len() > MAX_SERVERS
+            || rules.system.len() > MAX_SERVERS
+        {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let lease = match super::session::open_lease(LEASE, BUSY) {
@@ -45,9 +73,9 @@ impl Redirect {
             lease,
             legacy: false,
         };
-        if let Err(first) = nft(&nft_rules(tun, ipv4, ipv6, mark)) {
+        if let Err(first) = nft(&nft_rules(&rules)) {
             redirect.legacy = true;
-            iptables_rules(tun, ipv4, ipv6, mark, &mut iptables)
+            iptables_rules(&rules, &mut iptables)
                 .map_err(|second| io::Error::other(format!("{first}; {second}")))?;
         }
         flush_resolved_cache();
@@ -91,23 +119,40 @@ fn nft_clear() -> String {
         .concat()
 }
 
-fn nft_rules(tun: &str, ipv4: u16, ipv6: Option<u16>, mark: Option<u32>) -> String {
-    let mut rules = nft_clear();
-    let mark = mark.map_or_else(String::new, |mark| format!("meta mark 0x{mark:x} accept\n"));
-    for (family, port) in [("ip", Some(ipv4)), ("ip6", ipv6)] {
-        let Some(port) = port else { continue };
-        rules.push_str(&format!(
+fn nft_rules(rules: &Rules<'_>) -> String {
+    let mut text = nft_clear();
+    let tun = rules.tun;
+    let mark = rules
+        .mark
+        .map_or_else(String::new, |mark| format!("meta mark 0x{mark:x} accept\n"));
+    for (family, ipv6) in [("ip", false), ("ip6", true)] {
+        let Some((port, servers, system)) = rules.family(ipv6) else {
+            continue;
+        };
+        text.push_str(&format!(
             "table {family} aivpn_dns {{\n\
              chain output {{\n\
              type nat hook output priority {PRIORITY}; policy accept;\n\
-             oifname {{ \"lo\", \"{tun}\" }} accept\n\
+             oifname \"lo\" accept\n\
              {mark}\
-             udp dport 53 redirect to :{port}\n\
-             tcp dport 53 redirect to :{port}\n\
-             }}\n}}\n"
+             oifname != \"{tun}\" udp dport 53 redirect to :{port}\n\
+             oifname != \"{tun}\" tcp dport 53 redirect to :{port}\n"
         ));
+        if !servers.is_empty() {
+            let servers = servers.join(", ");
+            text.push_str(&format!("{family} daddr {{ {servers} }} accept\n"));
+        }
+        if !system.is_empty() {
+            let system = system.join(", ");
+            for protocol in ["udp", "tcp"] {
+                text.push_str(&format!(
+                    "{family} daddr {{ {system} }} {protocol} dport 53 redirect to :{port}\n"
+                ));
+            }
+        }
+        text.push_str("}\n}\n");
     }
-    rules
+    text
 }
 
 /// Пакет правил применяется целиком или не меняет ничего.
@@ -146,44 +191,53 @@ fn iptables(program: &str, args: &[&str]) -> bool {
 }
 
 fn iptables_rules(
-    tun: &str,
-    ipv4: u16,
-    ipv6: Option<u16>,
-    mark: Option<u32>,
+    rules: &Rules<'_>,
     run: &mut impl FnMut(&str, &[&str]) -> bool,
 ) -> io::Result<()> {
     iptables_clear(run);
-    let mark = mark.map(|mark| format!("0x{mark:x}"));
-    for (program, port) in [("iptables", Some(ipv4)), ("ip6tables", ipv6)] {
-        let Some(port) = port.map(|port| port.to_string()) else {
+    let mark = rules.mark.map(|mark| format!("0x{mark:x}"));
+    for (program, ipv6) in [("iptables", false), ("ip6tables", true)] {
+        let Some((port, servers, system)) = rules.family(ipv6) else {
             continue;
         };
-        let mut commands: Vec<Vec<&str>> = vec![
-            vec!["-N", CHAIN],
-            vec!["-A", CHAIN, "-o", "lo", "-j", "RETURN"],
-            vec!["-A", CHAIN, "-o", tun, "-j", "RETURN"],
-        ];
+        let port = port.to_string();
+        let redirect = |target: &[&'static str], address: &str| {
+            ["udp", "tcp"].map(|protocol| {
+                let mut command = vec!["-A".to_owned(), CHAIN.into()];
+                command.extend(target.iter().map(ToString::to_string));
+                command.push(address.into());
+                command.extend(
+                    [
+                        "-p",
+                        protocol,
+                        "--dport",
+                        "53",
+                        "-j",
+                        "REDIRECT",
+                        "--to-ports",
+                        &port,
+                    ]
+                    .map(String::from),
+                );
+                command
+            })
+        };
+        let accept = |condition: &[&str]| {
+            let mut command = vec!["-A", CHAIN];
+            command.extend(condition);
+            command.extend(["-j", "RETURN"]);
+            command.into_iter().map(String::from).collect::<Vec<_>>()
+        };
+        let mut commands = vec![vec!["-N".to_owned(), CHAIN.into()], accept(&["-o", "lo"])];
         if let Some(mark) = mark.as_deref() {
-            commands.push(vec![
-                "-A", CHAIN, "-m", "mark", "--mark", mark, "-j", "RETURN",
-            ]);
+            commands.push(accept(&["-m", "mark", "--mark", mark]));
         }
-        for protocol in ["udp", "tcp"] {
-            commands.push(vec![
-                "-A",
-                CHAIN,
-                "-p",
-                protocol,
-                "--dport",
-                "53",
-                "-j",
-                "REDIRECT",
-                "--to-ports",
-                &port,
-            ]);
-        }
-        commands.push(vec!["-I", "OUTPUT", "1", "-j", CHAIN]);
+        commands.extend(redirect(&["!", "-o"], rules.tun));
+        commands.extend(servers.iter().map(|server| accept(&["-d", server])));
+        commands.extend(system.iter().flat_map(|server| redirect(&["-d"], server)));
+        commands.push(["-I", "OUTPUT", "1", "-j", CHAIN].map(String::from).into());
         for command in commands {
+            let command: Vec<&str> = command.iter().map(String::as_str).collect();
             if !run(program, &command) {
                 iptables_clear(run);
                 return Err(io::Error::other(format!(
@@ -232,25 +286,71 @@ fn flush_resolved_cache() {
 mod tests {
     use super::*;
 
+    fn rules<'a>(servers: &'a [Ipv4Addr], system: &'a [IpAddr]) -> Rules<'a> {
+        Rules {
+            tun: "tun7",
+            ipv4: 40001,
+            ipv6: Some(40002),
+            mark: Some(0x8000_03e8),
+            servers,
+            system,
+        }
+    }
+
     #[test]
-    fn rules_leave_the_tunnel_loopback_and_transport_alone() {
-        let rules = nft_rules("tun7", 40001, Some(40002), Some(0x8000_03e8));
+    fn rules_take_system_queries_and_leave_other_tunnel_traffic_alone() {
+        let servers = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(10, 0, 0, 1)];
+        let system: [IpAddr; 2] = [
+            "10.8.0.53".parse().unwrap(),
+            "2001:db8::53".parse().unwrap(),
+        ];
+        let text = nft_rules(&rules(&servers, &system));
         for expected in [
             "delete table ip aivpn_dns\n",
             "delete table ip6 aivpn_dns\n",
-            "oifname { \"lo\", \"tun7\" } accept\nmeta mark 0x800003e8 accept\nudp dport 53 redirect to :40001\n",
-            "tcp dport 53 redirect to :40002\n",
+            "oifname \"lo\" accept\nmeta mark 0x800003e8 accept\noifname != \"tun7\" udp dport 53 redirect to :40001\n",
+            // Запросы самого релея не должны вернуться к нему.
+            "ip daddr { 1.1.1.1, 10.0.0.1 } accept\nip daddr { 10.8.0.53 } udp dport 53 redirect to :40001\n",
+            "ip6 daddr { 2001:db8::53 } tcp dport 53 redirect to :40002\n",
         ] {
-            assert!(rules.contains(expected), "{expected}\n{rules}");
+            assert!(text.contains(expected), "{expected}\n{text}");
         }
-        let rules = nft_rules("tun7", 40001, None, None);
-        assert!(!rules.contains("table ip6 aivpn_dns {") && !rules.contains("mark"));
+        let text = nft_rules(&Rules {
+            ipv6: None,
+            mark: None,
+            ..rules(&[], &[])
+        });
+        assert!(!text.contains("table ip6 aivpn_dns {") && !text.contains("mark"));
+        assert!(!text.contains("daddr"));
+
+        let mut commands = Vec::new();
+        iptables_rules(&rules(&servers, &system), &mut |program, args| {
+            commands.push(format!("{program} {}", args.join(" ")));
+            true
+        })
+        .unwrap();
+        let position = |command: &str| {
+            commands
+                .iter()
+                .position(|known| known == command)
+                .unwrap_or_else(|| panic!("{command}\n{commands:#?}"))
+        };
+        position("iptables -A AIVPN_DNS ! -o tun7 -p udp --dport 53 -j REDIRECT --to-ports 40001");
+        position(
+            "ip6tables -A AIVPN_DNS -d 2001:db8::53 -p tcp --dport 53 -j REDIRECT --to-ports 40002",
+        );
+        assert!(
+            position("iptables -A AIVPN_DNS -d 10.0.0.1 -j RETURN")
+                < position(
+                    "iptables -A AIVPN_DNS -d 10.8.0.53 -p udp --dport 53 -j REDIRECT --to-ports 40001"
+                )
+        );
     }
 
     #[test]
     fn failed_iptables_setup_removes_every_added_rule() {
         let mut present = Vec::new();
-        let result = iptables_rules("tun7", 40001, Some(40002), None, &mut |program, args| {
+        let result = iptables_rules(&rules(&[], &[]), &mut |program, args| {
             // ip6tables без поддержки NAT отклоняет перенаправление.
             if program == "ip6tables" && args.contains(&"REDIRECT") {
                 return false;
