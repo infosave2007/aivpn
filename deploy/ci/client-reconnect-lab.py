@@ -203,8 +203,14 @@ def check_full_tunnel_dns(bin_dir, inside, env, output, processes):
     assert 'DNS goes through the VPN: 1.1.1.1, 8.8.8.8, 10.0.0.1' in log(), log()
     expect(VPN_ANSWER, 'Полный туннель: DNS провайдера не получает запросов, отвечает запасной сервер VPN')
     assert silent and all(peer.startswith('10.0.0.') for peer in vpn + silent), (vpn, silent)
+    # То же делает `killall -9 aivpn-client`. Помощник остается и убирает правила.
+    named = [int(path.name) for path in Path('/proc').iterdir() if path.name.isdigit()
+             and (path / 'comm').read_text().strip() == 'aivpn-client']
+    assert client.pid in named, named
+    for pid in named:
+        os.kill(pid, signal.SIGKILL)
     stop(client, signal.SIGKILL)
-    expect(LAN_ANSWER, 'SIGKILL клиента: прежний DNS снова работает')
+    expect(LAN_ANSWER, 'SIGKILL по имени клиента: прежний DNS снова работает')
 
     client, _ = connect('--kill-switch', '--tunnel-dns', '8.8.8.8')
     expect(VPN_ANSWER, 'Kill switch пропускает DNS через VPN')

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
     net::Ipv4Addr,
+    os::unix::process::CommandExt,
     process::{Child, ChildStdin, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -143,9 +144,40 @@ impl Drop for Resolver {
     }
 }
 
+/// Снимает запрет, даже если принудительно завершены сразу все процессы AIVPN.
+/// Иначе порт 53 остался бы закрытым до следующего подключения.
+struct Watchdog {
+    child: Child,
+}
+
+impl Watchdog {
+    fn start() -> io::Result<Self> {
+        let script = format!("trap '' HUP INT TERM; read -r _; {PFCTL} -a {ANCHOR} -F rules");
+        // Ввод закрывается вместе с этим процессом, и read возвращает управление.
+        let child = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env_clear()
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(Self { child })
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        // Следующая установка не должна встретить запоздалую очистку.
+        let _ = self.child.wait();
+    }
+}
+
 struct LeakBlock {
     /// Ссылка на включенный PF. Другие программы держат свои.
     token: Option<String>,
+    _watchdog: Watchdog,
 }
 
 impl LeakBlock {
@@ -167,7 +199,10 @@ impl LeakBlock {
             }
             run(PFCTL, &["-f", "/etc/pf.conf"], "")?;
         }
-        let mut block = Self { token: None };
+        let mut block = Self {
+            token: None,
+            _watchdog: Watchdog::start()?,
+        };
         run(PFCTL, &["-a", ANCHOR, "-f", "-"], &Self::rules(interface))?;
         let enabled = run(PFCTL, &["-E"], "")?;
         block.token = enabled

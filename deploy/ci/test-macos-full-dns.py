@@ -208,15 +208,20 @@ def check(client):
     assert registered() and blocked_rules() == 6, run('pfctl', '-a', ANCHOR, '-s', 'rules', check=False)
     guard.process.send_signal(signal.SIGKILL)
     guard.process.wait(timeout=5)
-    time.sleep(1)
+    time.sleep(2)
     assert not registered(), 'Запись DNS пережила свой процесс'
+    assert not blocked_rules() and answers(physical), 'Запрет DNS пережил свой процесс'
+    step('После SIGKILL всех процессов прежний DNS снова работает')
+
+    run('pfctl', '-a', ANCHOR, '-f', '-', input='block return out quick proto udp to any port 53\n')
+    assert blocked_rules()
     guard = Guard(client)
     assert not blocked_rules()
     guard.dns(tunnel.name, SERVERS)
     guard.dns(tunnel.name, [])
     assert not registered() and not blocked_rules() and answers(physical)
     guard.crash_client()
-    step('Следы SIGKILL убраны следующим запуском')
+    step('Следы прошлого запуска убраны, отключение возвращает прежний DNS')
 
 
 if __name__ == '__main__':

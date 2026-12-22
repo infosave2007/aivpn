@@ -6,6 +6,9 @@ mod session;
 
 pub fn run(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> std::process::ExitCode {
     let arguments: Vec<_> = arguments.into_iter().collect();
+    // С отдельным именем процесс переживает `killall -9 aivpn-client` и убирает
+    // за клиентом TUN, маршруты и правила DNS.
+    unsafe { libc::prctl(libc::PR_SET_NAME, b"aivpn-nethelper\0".as_ptr()) };
     let result = match arguments.as_slice() {
         [mode] if mode == "--tun-session" => session::serve(),
         [mode] if mode == "--privileged-tun-session" => session::serve_privileged(),
