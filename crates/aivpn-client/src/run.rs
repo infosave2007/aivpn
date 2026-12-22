@@ -200,6 +200,13 @@ pub struct ClientArgs {
     #[arg(long, value_name = "HOST:PORT", default_value = "1.1.1.1:53")]
     pub dns_upstream: String,
 
+    /// DNS servers used through the VPN in full tunnel mode: IPv4 addresses
+    /// separated by commas, or "system" to leave the system DNS unchanged.
+    /// Default: 1.1.1.1, 8.8.8.8 and the VPN gateway.
+    #[cfg(windows)]
+    #[arg(long, value_name = "IP[,IP]|system")]
+    pub tunnel_dns: Option<String>,
+
     /// Предпочитаемая база маски (например, webrtc_zoom_v3, quic_https_v2).
     /// Выбирается из проверенного bootstrap; если ее нет, запрашивается после PFS.
     /// Неизвестное имя отклоняется до подключения.
@@ -1490,6 +1497,20 @@ async fn run_inner(
     // aggregates per region and drops feedback without one).
     let feedback_share_enabled = args.share_mask_feedback && country_code.is_some();
 
+    #[cfg(windows)]
+    let tunnel_dns = match args
+        .tunnel_dns
+        .as_deref()
+        .map(aivpn_client::tunnel::parse_tunnel_dns)
+        .transpose()
+    {
+        Ok(servers) => servers,
+        Err(error) => {
+            error!("--tunnel-dns: {error}");
+            return;
+        }
+    };
+
     if args.dns_proxy.is_some()
         && (proxy_listen.is_some() || !cfg!(any(target_os = "linux", target_os = "macos")))
     {
@@ -1877,6 +1898,10 @@ async fn run_inner(
             full_tunnel,
         );
         apply_split_routes(&mut tun_config, &args, file_config.as_ref());
+        #[cfg(windows)]
+        {
+            tun_config.tunnel_dns.clone_from(&tunnel_dns);
+        }
         tun_config.kill_switch = args.kill_switch
             || file_config
                 .as_ref()

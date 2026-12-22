@@ -45,9 +45,37 @@ fn read_client_statuses(mut input: impl std::io::BufRead, mut receive: impl FnMu
     }
 }
 
+/// Прежние версии хранили в этом поле адрес локального DNS-прокси с портом.
+/// На Windows он не поддерживался, поэтому такое значение равно пустому.
+fn tunnel_dns_argument(value: Option<&str>) -> Result<Option<&str>, String> {
+    let Some(value) = value
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.parse::<std::net::SocketAddr>().is_err())
+    else {
+        return Ok(None);
+    };
+    aivpn_client::tunnel::parse_tunnel_dns(value)
+        .map_err(|error| format!("Invalid DNS servers for the VPN: {error}"))?;
+    Ok(Some(value))
+}
+
 #[cfg(test)]
 mod connection_status_tests {
     use super::*;
+
+    #[test]
+    fn dns_setting_accepts_servers_and_ignores_the_old_proxy_address() {
+        for (value, expected) in [
+            (None, None),
+            (Some(""), None),
+            (Some(" 127.0.0.1:5353 "), None),
+            (Some("system"), Some("system")),
+            (Some(" 9.9.9.9, 1.1.1.1 "), Some("9.9.9.9, 1.1.1.1")),
+        ] {
+            assert_eq!(tunnel_dns_argument(value), Ok(expected), "{value:?}");
+        }
+        assert!(tunnel_dns_argument(Some("dns.example")).is_err());
+    }
 
     #[test]
     fn localized_tool_output_does_not_close_the_status_pipe() {
@@ -517,7 +545,7 @@ impl VpnManager {
         include_routes: &[String],
         kill_switch: bool,
         adaptive_level: u8,
-        dns_proxy: Option<&str>,
+        tunnel_dns: Option<&str>,
         preferred_mask: Option<&str>,
         bootstrap_cdn_url: Option<&str>,
         bootstrap_telegram_token: Option<&str>,
@@ -551,13 +579,9 @@ impl VpnManager {
             ));
         }
 
-        // Validate dns_proxy before any state mutations so a bad address doesn't silently
+        // Validate tunnel_dns before any state mutations so a bad address doesn't silently
         // wipe last_error and delete stats files when no connection is actually attempted.
-        if let Some(addr) = dns_proxy {
-            if !addr.is_empty() && addr.parse::<std::net::SocketAddr>().is_err() {
-                return Err(format!("Invalid dns-proxy address: {addr}"));
-            }
-        }
+        let tunnel_dns = tunnel_dns_argument(tunnel_dns)?;
 
         // HIGH: mask_id is server-sourced — it arrives via the client-written
         // mask_catalog.json (populated from the server's mask catalog push) and
@@ -651,10 +675,8 @@ impl VpnManager {
             cmd.arg("--adaptive-level").arg(adaptive_level.to_string());
         }
 
-        if let Some(addr) = dns_proxy {
-            if !addr.is_empty() {
-                cmd.arg("--dns-proxy").arg(addr);
-            }
+        if let Some(servers) = tunnel_dns {
+            cmd.arg("--tunnel-dns").arg(servers);
         }
 
         // Polymorphic per-session mask variant takes precedence over the plain

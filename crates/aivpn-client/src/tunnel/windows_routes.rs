@@ -95,7 +95,7 @@ fn invalid_prefix() -> io::Error {
     )
 }
 
-fn status(code: u32) -> io::Result<()> {
+pub(super) fn status(code: u32) -> io::Result<()> {
     if code == 0 {
         Ok(())
     } else {
@@ -153,7 +153,7 @@ pub(super) fn interface_index(name: &str) -> io::Result<u32> {
     Ok(index)
 }
 
-fn interface_luid(index: u32) -> io::Result<NET_LUID_LH> {
+pub(super) fn interface_luid(index: u32) -> io::Result<NET_LUID_LH> {
     let mut luid = NET_LUID_LH::default();
     status(unsafe { ConvertInterfaceIndexToLuid(index, &mut luid) })?;
     Ok(luid)

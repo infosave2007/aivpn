@@ -18,6 +18,8 @@ use aivpn_common::network_config::{ClientNetworkConfig, VpnNetworkConfig, LEGACY
 mod windows_split_tests;
 
 #[cfg(target_os = "windows")]
+mod windows_dns;
+#[cfg(target_os = "windows")]
 mod windows_routes;
 
 // Real worst-case outer overhead per packet:
@@ -111,9 +113,40 @@ async fn tunnel_socket_requires_a_real_interface() {
     );
 }
 
+/// DNS полного туннеля Windows. Запросы выходят в сеть через VPN сервер.
+pub const DEFAULT_TUNNEL_DNS: [std::net::Ipv4Addr; 2] = [
+    std::net::Ipv4Addr::new(1, 1, 1, 1),
+    std::net::Ipv4Addr::new(8, 8, 8, 8),
+];
+
+/// Разбирает `--tunnel-dns`: адреса IPv4 через запятую или `system`, чтобы не
+/// менять DNS системы.
+pub fn parse_tunnel_dns(text: &str) -> std::result::Result<Vec<std::net::Ipv4Addr>, String> {
+    if text.trim().eq_ignore_ascii_case("system") {
+        return Ok(Vec::new());
+    }
+    let servers = text
+        .split(',')
+        .map(|part| {
+            let part = part.trim();
+            part.parse::<std::net::Ipv4Addr>()
+                .ok()
+                .filter(|ip| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
+                .ok_or_else(|| format!("'{part}' is not an IPv4 address of a DNS server"))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if servers.len() > 4 {
+        return Err("at most 4 DNS servers are supported".into());
+    }
+    Ok(servers)
+}
+
 /// Tunnel configuration
 #[derive(Debug, Clone)]
 pub struct TunnelConfig {
+    /// DNS серверы полного туннеля Windows. `None` выбирает серверы по
+    /// умолчанию, пустой список оставляет системный DNS без изменений.
+    pub tunnel_dns: Option<Vec<std::net::Ipv4Addr>>,
     pub tun_name: String,
     pub tun_addr: String,
     pub server_vpn_ip: String,
@@ -138,6 +171,7 @@ impl Default for TunnelConfig {
     fn default() -> Self {
         use rand::Rng;
         Self {
+            tunnel_dns: None,
             tun_name: format!("tun{:04x}", rand::thread_rng().gen::<u16>()),
             tun_addr: "10.0.0.2".to_string(),
             server_vpn_ip: LEGACY_SERVER_VPN_IP.to_string(),
@@ -166,6 +200,7 @@ impl TunnelConfig {
             .mtu
             .min(aivpn_common::network_config::MAX_MASK_TUN_MTU);
         Self {
+            tunnel_dns: None,
             tun_name,
             tun_addr: network_config.client_ip.to_string(),
             server_vpn_ip: network_config.server_vpn_ip.to_string(),
@@ -269,6 +304,8 @@ pub struct Tunnel {
     #[allow(dead_code)]
     wintun_if_index: Option<String>,
     #[cfg(target_os = "windows")]
+    windows_dns: Option<windows_dns::TunnelDns>,
+    #[cfg(target_os = "windows")]
     owned_windows_split_routes: windows_routes::OwnedSplitRoutes,
     #[cfg(target_os = "windows")]
     owned_windows_tunnel_routes: windows_routes::OwnedSplitRoutes,
@@ -358,6 +395,8 @@ impl Tunnel {
             full_tunnel_routes_active: false,
             server_ip: None,
             wintun_if_index: None,
+            #[cfg(target_os = "windows")]
+            windows_dns: None,
             #[cfg(target_os = "windows")]
             owned_windows_split_routes: windows_routes::OwnedSplitRoutes::default(),
             #[cfg(target_os = "windows")]
@@ -606,6 +645,11 @@ impl Tunnel {
                 network.prefix_len,
             )?;
             self.configure_windows()?;
+            if self.windows_dns_servers().is_empty() {
+                if let Err(error) = windows_dns::TunnelDns::reset(index) {
+                    warn!("Не удалось сбросить DNS адаптера Wintun: {error}");
+                }
+            }
         }
 
         self.configure_ipv6()?;
@@ -1270,13 +1314,54 @@ impl Tunnel {
         Ok(())
     }
 
+    /// Пустой список: полный туннель выключен или DNS оставлен системе.
+    #[cfg(target_os = "windows")]
+    fn windows_dns_servers(&self) -> Vec<std::net::Ipv4Addr> {
+        if !self.config.full_tunnel {
+            return Vec::new();
+        }
+        self.config.tunnel_dns.clone().unwrap_or_else(|| {
+            let mut servers = DEFAULT_TUNNEL_DNS.to_vec();
+            // Сервер с block_plain_dns отвечает только на адресе шлюза VPN.
+            servers.extend(self.config.configured_server_vpn_ip().ok());
+            servers
+        })
+    }
+
+    /// Ошибка не прерывает подключение: туннель работает, а DNS остается
+    /// прежним. Это видно в журнале.
+    #[cfg(target_os = "windows")]
+    fn configure_windows_dns(&mut self, index: u32) {
+        let servers = self.windows_dns_servers();
+        if servers.is_empty() {
+            return;
+        }
+        let list = servers
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let result = match self.windows_dns.as_mut() {
+            Some(active) => active.set_servers(servers),
+            None => windows_dns::TunnelDns::apply(index, servers).map(|active| {
+                self.windows_dns = Some(active);
+                info!("DNS goes through the VPN: {list}");
+            }),
+        };
+        if let Err(error) = result {
+            warn!("DNS stays with the system and may bypass the VPN: {error}");
+        }
+    }
+
     #[cfg(target_os = "windows")]
     fn configure_windows_full_routes(&mut self) -> Result<()> {
         let index = self
             .windows_interface_index()?
             .parse::<u32>()
             .map_err(io::Error::other)?;
-        self.configure_windows_tunnel_routes(index)
+        self.configure_windows_tunnel_routes(index)?;
+        self.configure_windows_dns(index);
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]
@@ -1298,7 +1383,7 @@ impl Tunnel {
     fn configure_windows_point_to_point(&self, family: &str) -> Result<()> {
         // Адреса этого Wintun назначает сервер. DAD на виртуальном канале
         // оставляет их tentative и дает 10065 уже после подтверждения VPN.
-        Self::run_windows_netsh(&[
+        let mut args = vec![
             "interface",
             family,
             "set",
@@ -1306,7 +1391,12 @@ impl Tunnel {
             self.windows_interface_index()?,
             "dadtransmits=0",
             "store=active",
-        ])
+        ];
+        // Windows сначала спрашивает DNS адаптера с наименьшей метрикой.
+        if !self.windows_dns_servers().is_empty() {
+            args.push("metric=1");
+        }
+        Self::run_windows_netsh(&args)
     }
 
     #[cfg(target_os = "windows")]
@@ -1671,6 +1761,7 @@ impl Tunnel {
     /// Disable full-tunnel mode on Windows
     #[cfg(target_os = "windows")]
     fn disable_full_tunnel(&mut self) {
+        drop(self.windows_dns.take());
         if let Err(error) = self.owned_windows_tunnel_routes.clear_full_ipv4() {
             warn!("Не удалось удалить собственные маршруты полного туннеля: {error}");
         }
@@ -2444,6 +2535,28 @@ impl Drop for Tunnel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tunnel_dns_accepts_addresses_or_the_system_choice() {
+        let ip = |text: &str| text.parse::<std::net::Ipv4Addr>().unwrap();
+        assert_eq!(parse_tunnel_dns("system"), Ok(Vec::new()));
+        assert_eq!(parse_tunnel_dns(" System "), Ok(Vec::new()));
+        assert_eq!(
+            parse_tunnel_dns("9.9.9.9, 10.0.0.53"),
+            Ok(vec![ip("9.9.9.9"), ip("10.0.0.53")])
+        );
+        for invalid in [
+            "",
+            "1.1.1.1,",
+            "127.0.0.1:5353",
+            "dns.example",
+            "0.0.0.0",
+            "2606:4700:4700::1111",
+            "1.1.1.1,1.0.0.1,8.8.8.8,8.8.4.4,9.9.9.9",
+        ] {
+            assert!(parse_tunnel_dns(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
