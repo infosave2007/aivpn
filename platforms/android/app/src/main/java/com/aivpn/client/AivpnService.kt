@@ -753,6 +753,9 @@ class AivpnService : VpnService() {
                         // Non-manual terminal exit (today: fatal config). This used
                         // to be silent — no status post, no tile refresh, no event —
                         // leaving the UI frozen at "Connected" while the service died.
+                        // The system stays bound to the service while the TUN is open,
+                        // so stopSelf() alone would leave all app traffic in a dead tunnel.
+                        closeTunnel()
                         notifyTerminalStop(
                             lastStatusText.ifEmpty { getString(R.string.status_disconnected) })
                         stopForeground(STOP_FOREGROUND_REMOVE)
