@@ -120,7 +120,8 @@ pub const DEFAULT_TUNNEL_DNS: [std::net::Ipv4Addr; 2] = [
 ];
 
 /// Разбирает `--tunnel-dns`: адреса IPv4 через запятую или `system`, чтобы не
-/// менять DNS системы.
+/// менять DNS системы. Резолвер самого компьютера доступен только в Windows, где
+/// серверы опрашивает система, а не адресованные в туннель запросы.
 pub fn parse_tunnel_dns(text: &str) -> std::result::Result<Vec<std::net::Ipv4Addr>, String> {
     if text.trim().eq_ignore_ascii_case("system") {
         return Ok(Vec::new());
@@ -133,6 +134,14 @@ pub fn parse_tunnel_dns(text: &str) -> std::result::Result<Vec<std::net::Ipv4Add
                 .ok()
                 .filter(|ip| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
                 .ok_or_else(|| format!("'{part}' is not an IPv4 address of a DNS server"))
+                .and_then(|ip| {
+                    if ip.is_loopback() && !cfg!(windows) {
+                        return Err(format!(
+                            "{ip} is this computer, use \"system\" to keep a local resolver"
+                        ));
+                    }
+                    Ok(ip)
+                })
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if servers.len() > 4 {
@@ -2610,6 +2619,7 @@ mod tests {
         ] {
             assert!(parse_tunnel_dns(invalid).is_err(), "{invalid}");
         }
+        assert_eq!(parse_tunnel_dns("127.0.0.1").is_ok(), cfg!(windows));
     }
 
     #[cfg(target_os = "windows")]

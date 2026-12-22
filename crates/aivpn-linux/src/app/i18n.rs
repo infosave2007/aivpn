@@ -45,7 +45,7 @@ pub(super) fn t<'a>(lang: &str, key: &'a str) -> &'a str {
             "Нельзя снять блокировку, пока запущен другой клиент."
         }
         "Start on login" => "Автозапуск",
-        "DNS proxy" => "DNS прокси",
+        "DNS inside the VPN" => "DNS внутри VPN",
         "Exclude routes" => "Исключить маршруты",
         "Include routes only" => "Только эти маршруты",
         "SOCKS5 proxy" => "SOCKS5 прокси",

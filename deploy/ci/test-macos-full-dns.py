@@ -39,14 +39,14 @@ def checksum(data):
 class Tunnel:
     """utun с сервером DNS на другом конце. В silent он принимает и молчит."""
 
-    def __init__(self):
+    def __init__(self, address='10.99.0.2', peer='10.99.0.1', servers=SERVERS):
         self.device = socket.socket(socket.PF_SYSTEM, socket.SOCK_DGRAM, socket.SYSPROTO_CONTROL)
         self.device.connect('com.apple.net.utun_control')
         self.name = self.device.getsockopt(socket.SYSPROTO_CONTROL, 2, 32).rstrip(b'\0').decode()
         self.silent = False
         self.queries = []
-        run('ifconfig', self.name, '10.99.0.2', '10.99.0.1', 'up')
-        for server in SERVERS:
+        run('ifconfig', self.name, address, peer, 'up')
+        for server in servers:
             run('route', '-n', 'add', '-host', server, '-interface', self.name)
         threading.Thread(target=self.serve, daemon=True).start()
 
@@ -80,6 +80,26 @@ class Tunnel:
 
     def saw(self, name):
         return [server for query, server in self.queries if query.lower() == name.lower()]
+
+
+class OtherVpn:
+    """Другая VPN со своим общим сервером DNS, как Tailscale."""
+
+    def __init__(self):
+        self.tunnel = Tunnel('10.97.0.2', '10.97.0.1', ['10.97.0.53'])
+        self.tunnel.silent = True
+        self.scutil = subprocess.Popen(['scutil'], text=True, stdin=subprocess.PIPE,
+                                       stdout=subprocess.DEVNULL)
+        self.scutil.stdin.write('d.init\nd.add ServerAddresses * 10.97.0.53\n'
+                                'd.add SupplementalMatchDomains * ""\n'
+                                'd.add SupplementalMatchOrders * # 101400\n'
+                                'add State:/Network/Service/other-vpn/DNS temporary\n')
+        self.scutil.stdin.flush()
+        time.sleep(1)
+
+    def close(self):
+        self.scutil.stdin.close()
+        self.scutil.wait(timeout=5)
 
 
 class Guard:
@@ -162,6 +182,13 @@ def check(client):
         step(f'Имя узнано через туннель у {tunnel.saw(name)[0]}')
         assert not answers(physical), 'DNS физической сети доступен мимо туннеля'
         step('Прямой запрос к DNS физической сети заблокирован')
+        other = OtherVpn()
+        name, started = fresh(), time.monotonic()
+        assert resolve(name) == ANSWER, run('scutil', '--dns')
+        elapsed = time.monotonic() - started
+        assert elapsed < 2 and not other.tunnel.saw(name), (elapsed, other.tunnel.queries)
+        other.close()
+        step(f'DNS другой VPN не мешает, имя узнано за {elapsed:.2f} с')
         tunnel.silent = True
         silent = resolve('www.iana.org')
         assert not re.match(r'\d+\.', silent), f'Ответ пришел мимо туннеля: {silent}'

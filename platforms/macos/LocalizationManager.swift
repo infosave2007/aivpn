@@ -265,12 +265,12 @@ class LocalizationManager: ObservableObject {
             "ru": "Путь к файлу клиентского сертификата для взаимной TLS-аутентификации. Оставьте пустым для отключения."
         ],
         "dns_proxy_placeholder": [
-            "en": "DNS proxy (e.g. 127.0.0.1:5300)",
-            "ru": "DNS-прокси (например 127.0.0.1:5300)"
+            "en": "DNS inside the VPN (1.1.1.1, 8.8.8.8)",
+            "ru": "DNS внутри VPN (1.1.1.1, 8.8.8.8)"
         ],
         "dns_proxy_help": [
-            "en": "Local address for DNS leak prevention proxy. Leave empty to disable. Point your resolver here after connecting.",
-            "ru": "Локальный адрес DNS-прокси для предотвращения утечек. Оставьте пустым для отключения. После подключения укажите этот адрес в настройках резолвера."
+            "en": "DNS servers for the full tunnel. Enter system to keep the macOS DNS. An address with a port, such as 127.0.0.1:5300, starts a local DNS proxy instead.",
+            "ru": "Серверы DNS для полного туннеля. Значение system не меняет DNS macOS. Адрес с портом, например 127.0.0.1:5300, запускает локальный DNS-прокси."
         ],
         "split_enabled": ["en": "Enable split tunneling", "ru": "Включить split"],
             "split_switch_note": ["en": "Off - all traffic uses VPN. Lists are retained.", "ru": "Выключено - весь трафик через VPN. Списки сохраняются."],

@@ -20,6 +20,11 @@ o = s:option(Flag, "kill_switch", translate("Kill switch"),
 o.default = "0"
 o.rmempty = false
 
+o = s:option(Value, "tunnel_dns", translate("DNS inside the VPN"),
+    translate("IPv4 addresses separated by commas. Enter system to keep the DNS servers of the router."))
+o.rmempty = true
+o.placeholder = "1.1.1.1,8.8.8.8"
+
 o = s:option(Value, "connection_key", translate("Connection Key"),
     translate("Paste your aivpn:// key. Leave empty if using explicit keys below."))
 o.password = true

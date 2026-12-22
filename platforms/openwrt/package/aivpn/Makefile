@@ -26,7 +26,7 @@ define Package/aivpn
   CATEGORY:=Network
   TITLE:=AIVPN censorship-resistant VPN client
   URL:=https://github.com/infosave2007/aivpn
-  DEPENDS:=+kmod-tun +ip-full +nftables-json
+  DEPENDS:=+kmod-tun +kmod-nft-nat +ip-full +nftables-json
 endef
 
 define Package/aivpn/description

@@ -969,7 +969,14 @@ mod tests {
                 assert!(commands.contains(&format!("{family} -A AIVPN_KS -j DROP")));
                 assert!(commands.contains(&format!("{family} -I OUTPUT 1 -j AIVPN_KS")));
             }
-            assert_eq!(commands.iter().filter(|c| c.contains(" -d ")).count(), 1);
+            // Кроме адреса сервера открыт только loopback с релеем DNS.
+            for allowed in [
+                "iptables -A AIVPN_KS -d 127.0.0.0/8 -j ACCEPT",
+                "ip6tables -A AIVPN_KS -d ::1 -j ACCEPT",
+            ] {
+                assert!(commands.iter().any(|c| c == allowed), "{allowed}");
+            }
+            assert_eq!(commands.iter().filter(|c| c.contains(" -d ")).count(), 3);
         }
     }
 

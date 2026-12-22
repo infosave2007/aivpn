@@ -983,9 +983,15 @@ Example Linux `policy.json`. Set your UID, application path and `PROFILE_ID`. Fo
 }
 ```
 
-### DNS in the Windows Full Tunnel
+### DNS in the Full Tunnel
 
-In full tunnel mode the Windows client uses 1.1.1.1 and 8.8.8.8 through the VPN. DNS queries (port 53) that would leave through another adapter are blocked until the VPN disconnects. The **DNS inside the VPN** field of the app or the `--tunnel-dns` option selects other servers, and the value `system` keeps the Windows DNS unchanged. Split tunneling does not change DNS.
+In full tunnel mode the desktop clients send DNS queries through the VPN to 1.1.1.1 and 8.8.8.8. The previous DNS comes back when the VPN disconnects, also after a crash of the client.
+
+- **Windows** - the servers are assigned to the VPN adapter. DNS queries (port 53) that would leave through another adapter are blocked.
+- **macOS** - the servers are registered for the time of the connection and do not appear in System Settings. DNS queries outside the tunnel are blocked.
+- **Linux and OpenWrt** - DNS queries that would leave outside the tunnel are redirected into it. The settings of systemd-resolved, NetworkManager, dnsmasq and `/etc/resolv.conf` stay as they are. This needs `nft` or `iptables`.
+
+The **DNS inside the VPN** field of the apps, the `--tunnel-dns` option or `option tunnel_dns` on OpenWrt selects other servers. The value `system` keeps the DNS of the system unchanged. Use it if you need names from a local or company DNS server. Split tunneling does not change DNS.
 
 ```bash
 aivpn-client -k "aivpn://..." --full-tunnel --tunnel-dns 9.9.9.9,149.112.112.112
@@ -993,7 +999,7 @@ aivpn-client -k "aivpn://..." --full-tunnel --tunnel-dns 9.9.9.9,149.112.112.112
 
 ### Local DNS Proxy
 
-Forward all DNS queries through the VPN tunnel (Linux):
+With split tunneling, a local proxy on Linux and macOS can forward DNS queries through the VPN. Point your resolver to its address:
 
 ```bash
 aivpn-client -k "aivpn://..." --dns-proxy 127.0.0.1:5300 --dns-upstream 1.1.1.1:53

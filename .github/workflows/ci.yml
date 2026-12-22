@@ -268,6 +268,7 @@ jobs:
       run: |
         bash platforms/macos/tests/session-log.sh
         bash platforms/macos/tests/connection-status.sh
+        bash platforms/macos/tests/dns-field.sh
 
     - name: macOS client route ownership tests
       run: cargo test --locked -p aivpn-client --lib macos_routes::tests

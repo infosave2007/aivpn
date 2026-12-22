@@ -291,8 +291,8 @@ impl super::App {
             .on_toggle(Message::ToggleAutostart);
 
         let dns_row = row![
-            text(t(lang, "DNS proxy")).size(14).width(130),
-            text_input("127.0.0.1:5300", &self.settings.dns_proxy)
+            text(t(lang, "DNS inside the VPN")).size(14).width(130),
+            text_input("1.1.1.1, 8.8.8.8 (system)", &self.settings.dns_proxy)
                 .on_input_maybe((!self.profiles_locked()).then_some(Message::DnsProxyChanged))
                 .width(Length::Fill),
         ]

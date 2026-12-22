@@ -3704,6 +3704,10 @@ impl App {
                 let stream = iced::stream::channel(
                     64,
                     move |mut sender: iced::futures::channel::mpsc::Sender<Message>| async move {
+                        if let Err(e) = vpn_manager::dns_option(&dns_proxy) {
+                            let _ = sender.try_send(Message::StatusReceived(VpnStatus::Error(e)));
+                            return;
+                        }
                         let binary = match find_client_binary() {
                             Ok(b) => b,
                             Err(e) => {

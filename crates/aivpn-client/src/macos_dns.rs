@@ -85,9 +85,10 @@ impl Resolver {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(" ");
-        // Пустой домен делает серверы общими для всех имен.
+        // Пустой домен делает серверы общими для всех имен. Порядок ставит их
+        // раньше других VPN, чьи серверы DNS из полного туннеля недоступны.
         format!(
-            "d.init\nd.add ServerAddresses * {servers}\nd.add SupplementalMatchDomains * \"\"\nadd {} temporary\n",
+            "d.init\nd.add ServerAddresses * {servers}\nd.add SupplementalMatchDomains * \"\"\nd.add SupplementalMatchOrders * # 1000\nadd {} temporary\n",
             Self::key(&settings.interface)
         )
     }
