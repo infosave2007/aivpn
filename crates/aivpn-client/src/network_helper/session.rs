@@ -236,6 +236,8 @@ fn run_request(
             ipv4,
             ipv6,
             mark,
+            servers,
+            system,
         } => {
             if !device.as_ref().is_some_and(|value| value.name == name)
                 || (!*privileged_owner && mark.is_some_and(|m| m != assigned_mark))
@@ -243,7 +245,14 @@ fn run_request(
                 return Err(invalid("DNS не принадлежит открытому TUN"));
             }
             *dns = None;
-            *dns = Some(super::dns::Redirect::install(&name, ipv4, ipv6, mark)?);
+            *dns = Some(super::dns::Redirect::install(super::dns::Rules {
+                tun: &name,
+                ipv4,
+                ipv6,
+                mark,
+                servers: &servers,
+                system: &system,
+            })?);
             Ok((Vec::new(), None))
         }
         Request::ClearDns {} => {

@@ -87,6 +87,10 @@ def check_route_cleanup(bin_dir, inside, env, handshakes, output, processes, pin
 
 LAN_DNS = {'v4': '192.0.2.1', 'v6': 'fd00:192::1'}
 LAN_ANSWER, VPN_ANSWER = '192.0.2.53', '10.53.53.53'
+# Сервер системы за маршрутизатором и посторонний сервер, известный только программе.
+ROUTED_DNS, OTHER_DNS, OTHER_ANSWER = '198.51.100.53', '203.0.113.53', '10.54.54.54'
+# В VPN стенда нет IPv6, без перенаправления туннель отбрасывает такие запросы.
+ROUTED_DNS6 = '2001:db8:53::53'
 
 
 def dns_answer(query, address):
@@ -151,8 +155,14 @@ def check_full_tunnel_dns(bin_dir, inside, env, output, processes):
     lan, vpn, silent = [], [], []
     command('ip', 'addr', 'add', LAN_DNS['v6'] + '/64', 'dev', 'server0', 'nodad')
     command(*inside, 'ip', 'addr', 'add', 'fd00:192::2/64', 'dev', 'client0', 'nodad')
-    for address in ('1.1.1.1', '8.8.8.8'):
+    for address in ('1.1.1.1', '8.8.8.8', ROUTED_DNS, OTHER_DNS):
         command('ip', 'addr', 'add', address + '/32', 'dev', 'lo')
+    command('ip', 'addr', 'add', ROUTED_DNS6 + '/128', 'dev', 'lo', 'nodad')
+    command(*inside, 'ip', '-6', 'route', 'add', 'default', 'via', LAN_DNS['v6'], 'dev', 'client0')
+    Path('/etc/resolv.conf').write_text(f'nameserver {ROUTED_DNS}\nnameserver {ROUTED_DNS6}\n')
+    dns_server(ROUTED_DNS6, LAN_ANSWER, lan)
+    dns_server(ROUTED_DNS, LAN_ANSWER, lan)
+    dns_server(OTHER_DNS, OTHER_ANSWER, [])
     for address in LAN_DNS.values():
         dns_server(address, LAN_ANSWER, lan)
     # Первый сервер по умолчанию молчит, как при блокировке DNS на VPN-сервере.
@@ -160,18 +170,21 @@ def check_full_tunnel_dns(bin_dir, inside, env, output, processes):
     dns_server('8.8.8.8', VPN_ANSWER, vpn)
     command(*inside, 'ip', 'route', 'add', 'default', 'via', '192.0.2.1', 'dev', 'client0')
 
-    def ask(family, protocol):
+    def ask(server, protocol):
         result = subprocess.run([*inside, sys.executable, __file__, 'dns-query',
-                                 LAN_DNS[family], protocol], capture_output=True, text=True)
+                                 server, protocol], capture_output=True, text=True)
         return result.stdout.strip() or result.stderr.strip().rpartition('\n')[2]
 
-    paths = [(family, protocol) for family in LAN_DNS for protocol in ('udp', 'tcp')]
+    paths = [(server, protocol) for server in (*LAN_DNS.values(), ROUTED_DNS)
+             for protocol in ('udp', 'tcp')]
 
     def expect(answer, description):
         lan.clear()
-        got = {path: ask(*path) for path in paths}
+        tunnel = [(ROUTED_DNS6, 'udp'), (ROUTED_DNS6, 'tcp')] if answer == VPN_ANSWER else []
+        got = {path: ask(*path) for path in paths + tunnel}
         assert set(got.values()) == {answer}, (description, got)
         assert (not lan) == (answer == VPN_ANSWER), (description, lan)
+        assert ask(OTHER_DNS, 'udp') == OTHER_ANSWER, description
         print(description, flush=True)
 
     def connect(*options):
@@ -195,6 +208,7 @@ def check_full_tunnel_dns(bin_dir, inside, env, output, processes):
         wait_until(lambda: 'aivpn_dns' not in tables(), 10, 'Правила DNS пережили клиент')
 
     expect(LAN_ANSWER, 'До подключения отвечает DNS провайдера')
+    assert ask(ROUTED_DNS6, 'udp') == LAN_ANSWER
     client, _ = connect('--tunnel-dns', 'system')
     expect(LAN_ANSWER, 'Без защиты DNS идет мимо полного туннеля')
     stop(client, signal.SIGTERM)
@@ -211,6 +225,7 @@ def check_full_tunnel_dns(bin_dir, inside, env, output, processes):
         os.kill(pid, signal.SIGKILL)
     stop(client, signal.SIGKILL)
     expect(LAN_ANSWER, 'SIGKILL по имени клиента: прежний DNS снова работает')
+    assert ask(ROUTED_DNS6, 'udp') == LAN_ANSWER
 
     client, _ = connect('--kill-switch', '--tunnel-dns', '8.8.8.8')
     expect(VPN_ANSWER, 'Kill switch пропускает DNS через VPN')

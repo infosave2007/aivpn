@@ -902,7 +902,7 @@ aivpn-server --export-bootstrap-descriptor --key-file /etc/aivpn/server.key --bo
 
 - **Windows**: サーバーは VPN アダプターに割り当てられます。別のアダプターから出る DNS クエリ (ポート 53) はブロックされます。
 - **macOS**: サーバーは接続中だけ登録され、システム設定には表示されません。トンネル外の DNS クエリはブロックされます。
-- **Linux と OpenWrt**: トンネルの外に出る DNS クエリはトンネルにリダイレクトされます。systemd-resolved、NetworkManager、dnsmasq、`/etc/resolv.conf` の設定は変わりません。`nft` または `iptables` が必要です。
+- **Linux と OpenWrt**: システム設定の DNS サーバーへのクエリと、トンネルの外に出る DNS クエリは、VPN 内の DNS サーバーにリダイレクトされます。systemd-resolved、NetworkManager、dnsmasq、`/etc/resolv.conf` の設定は変わりません。`nft` または `iptables` が必要です。
 
 別のサーバーは、アプリの **DNS inside the VPN** フィールド、`--tunnel-dns` オプション、または OpenWrt の `option tunnel_dns` で指定できます。値 `system` はシステムの DNS を変更しません。ローカルや社内の DNS サーバーの名前が必要な場合に使用してください。スプリットトンネルは DNS を変更しません。
 

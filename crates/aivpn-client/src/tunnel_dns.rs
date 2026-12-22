@@ -1,9 +1,9 @@
 //! DNS полного туннеля Linux.
 //!
 //! Резолвером системы управляют systemd-resolved, NetworkManager, resolvconf,
-//! dnsmasq или сам администратор, поэтому его настройки не меняются. Запросы,
-//! которые ядро отправило бы мимо туннеля, получает локальный релей и
-//! пересылает через VPN. Правила ядра принадлежат сетевому помощнику: он
+//! dnsmasq или сам администратор, поэтому его настройки не меняются. Запросы
+//! мимо туннеля и запросы к серверам из этих настроек получает локальный релей
+//! и пересылает через VPN. Правила ядра принадлежат сетевому помощнику: он
 //! снимает их вместе с TUN даже после аварийного завершения клиента.
 
 use crate::{
@@ -16,9 +16,38 @@ use crate::{
 };
 use std::{
     io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
 };
+
+/// Здесь резолверы Linux и OpenWrt хранят серверы, полученные от сети.
+const RESOLVER_FILES: [&str; 5] = [
+    "/etc/resolv.conf",
+    "/run/systemd/resolve/resolv.conf",
+    "/run/NetworkManager/no-stub-resolv.conf",
+    "/tmp/resolv.conf.d/resolv.conf.auto",
+    "/tmp/resolv.conf.auto",
+];
+
+/// Серверы системы, кроме локальных и тех, что уже выбраны для туннеля.
+fn system_servers(files: &[String], tunnel: &[Ipv4Addr]) -> Vec<IpAddr> {
+    let mut servers = Vec::new();
+    for line in files.iter().flat_map(|text| text.lines()) {
+        let mut words = line.split_whitespace();
+        let Some(ip) = (words.next() == Some("nameserver"))
+            .then(|| words.next()?.parse::<IpAddr>().ok())
+            .flatten()
+        else {
+            continue;
+        };
+        let known = matches!(ip, IpAddr::V4(ip) if tunnel.contains(&ip));
+        if !known && !ip.is_loopback() && !ip.is_unspecified() && !servers.contains(&ip) {
+            servers.push(ip);
+        }
+    }
+    servers.truncate(16);
+    servers
+}
 
 pub(crate) struct RedirectedDns {
     session: Arc<NetworkSession>,
@@ -61,11 +90,17 @@ impl RedirectedDns {
                 .find(|address| address.is_ipv6() == ipv6)
                 .map(SocketAddr::port)
         };
+        let files: Vec<String> = RESOLVER_FILES
+            .iter()
+            .filter_map(|path| std::fs::read_to_string(path).ok())
+            .collect();
         session.request(Request::Dns {
             name: tun.to_owned(),
             ipv4: port(false).ok_or(io::ErrorKind::AddrNotAvailable)?,
             ipv6: port(true),
             mark,
+            servers: servers.to_vec(),
+            system: system_servers(&files, servers),
         })?;
         Ok(Self {
             session,
@@ -102,4 +137,27 @@ fn supported_by_helper() -> io::Result<()> {
         "{} is an older version, install the same version as the client",
         network_session::IMAGE
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_servers_come_from_every_resolver_file() {
+        let files = [
+            "# comment\nnameserver 127.0.0.53\noptions edns0\n".to_owned(),
+            "nameserver 10.8.0.53 # office\nnameserver 1.1.1.1\nnameserver fe80::1%eth0\n\
+             nameserver 2001:db8::53\nnameserver 10.8.0.53\nnameserver\nnameserver bad\n"
+                .to_owned(),
+        ];
+        let expected: Vec<IpAddr> = ["10.8.0.53", "2001:db8::53"]
+            .iter()
+            .map(|ip| ip.parse().unwrap())
+            .collect();
+        assert_eq!(
+            system_servers(&files, &[Ipv4Addr::new(1, 1, 1, 1)]),
+            expected
+        );
+    }
 }

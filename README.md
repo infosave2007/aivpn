@@ -989,7 +989,7 @@ In full tunnel mode the desktop clients send DNS queries through the VPN to 1.1.
 
 - **Windows** - the servers are assigned to the VPN adapter. DNS queries (port 53) that would leave through another adapter are blocked.
 - **macOS** - the servers are registered for the time of the connection and do not appear in System Settings. DNS queries outside the tunnel are blocked.
-- **Linux and OpenWrt** - DNS queries that would leave outside the tunnel are redirected into it. The settings of systemd-resolved, NetworkManager, dnsmasq and `/etc/resolv.conf` stay as they are. This needs `nft` or `iptables`.
+- **Linux and OpenWrt** - DNS queries to the servers from the system settings and queries that would leave outside the tunnel are redirected to the DNS servers inside the VPN. The settings of systemd-resolved, NetworkManager, dnsmasq and `/etc/resolv.conf` stay as they are. This needs `nft` or `iptables`.
 
 The **DNS inside the VPN** field of the apps, the `--tunnel-dns` option or `option tunnel_dns` on OpenWrt selects other servers. The value `system` keeps the DNS of the system unchanged. Use it if you need names from a local or company DNS server. Split tunneling does not change DNS.
 
