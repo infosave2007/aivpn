@@ -167,6 +167,11 @@ pub trait DatagramTransport: Send + Sync {
         Ok(None)
     }
 
+    /// False when the mask has changed since this offer was prepared.
+    fn mask_state_current(&self, _state: &crate::mask_state::MaskState) -> bool {
+        true
+    }
+
     async fn accept_mask_state(&self, _state: &crate::mask_state::MaskState) -> Result<()> {
         Err(Error::InvalidPacket("Согласование маски не поддерживается"))
     }

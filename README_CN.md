@@ -94,7 +94,7 @@ deploy/ci/               — 由 Makefile 调用的 CI 门禁（见 `make help`�
 | 自适应模式（4 级） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 实时连接质量 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 分流隧道 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| DNS 代理 | ✅ | ✅ | ✅ | ✅ | 不适用* | ❌ |
+| DNS 代理 | ✅ | ✅ | ✅ 全隧道 | ✅ | 不适用* | ❌ |
 | Kill Switch | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | mTLS 证书 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | FEC（前向纠错） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -136,22 +136,27 @@ deploy/ci/               — 由 Makefile 调用的 CI 门禁（见 `make help`�
 JWT_SECRET=$(openssl rand -base64 48)
 TOTP_KEY=$(openssl rand -base64 32)
 
-# 2. 通过 Docker 运行（最简方式）
+# 2. 从本仓库构建镜像（未发布到任何镜像仓库）
+docker build -t aivpn-web:latest platforms/aivpn-web
+
+# 3. 运行
 docker run -d --name aivpn-web \
   -v /run/aivpn:/run/aivpn \
   -e JWT_SECRET="$JWT_SECRET" \
   -e TOTP_ENCRYPTION_KEY="$TOTP_KEY" \
   -e ORIGIN=https://vpn.example.com \
   -p 8080:8080 \
-  ghcr.io/infosave2007/aivpn-web:latest
+  aivpn-web:latest
 
-# 3. 从启动日志获取一次性管理员密码
+# 4. 从启动日志获取一次性管理员密码
 docker logs aivpn-web 2>&1 | grep -A4 "FIRST-TIME SETUP"
 
-# 4. 打开 https://vpn.example.com，使用用户名 "admin" 登录
+# 5. 打开 https://vpn.example.com，使用用户名 "admin" 登录
 ```
 
-或通过 `docker compose up -d aivpn-web`（密钥填写在 `platforms/aivpn-web/.env` 中）。
+构建最多占用 3 GB 内存。如果服务器内存较小，请在另一台计算机上使用 `--platform linux/amd64`（或 `linux/arm64`，与服务器一致）构建镜像并传输：`docker save aivpn-web:latest | ssh root@SERVER docker load`。
+
+或在仓库根目录与服务器一起启动：`docker compose -f docker-compose.yml -f platforms/aivpn-web/docker-compose.yml up -d`。请在 `docker-compose.yml` 旁的 `.env` 文件中设置 `AIVPN_WEB_JWT_SECRET` 和 `AIVPN_WEB_ORIGIN`。
 
 **运行（Bun，从源码）：**
 ```bash
@@ -336,8 +341,9 @@ ssh root@router 'chmod +x /opt/bin/aivpn-client && /opt/bin/aivpn-client -k "aiv
 /ip/address/add address=172.31.0.1/30 interface=veth-aivpn
 /container/mounts/add name=aivpn-tun src=/dev/net/tun dst=/dev/net/tun type=bind
 /container/envs/add list=aivpn-env name=AIVPN_KEY value="aivpn://..."
-/container/add remote-image=infosave2007/aivpn-mikrotik:latest interface=veth-aivpn start-on-boot=yes envlist=aivpn-env mounts=aivpn-tun
-/container/start [find remote-image~"aivpn-mikrotik"]
+# 请先构建 aivpn-mikrotik.tar 并上传到 disk1/，参见 platforms/mikrotik/README_CN.md
+/container/add file=disk1/aivpn-mikrotik.tar comment="AIVPN client" interface=veth-aivpn start-on-boot=yes envlist=aivpn-env mounts=aivpn-tun
+/container/start [find comment="AIVPN client"]
 /ip/route/add dst-address=0.0.0.0/0 gateway=172.31.0.2
 ```
 
@@ -653,7 +659,23 @@ aivpn-server --export-bootstrap-descriptor --key-file /etc/aivpn/server.key --bo
 
 **安全提示：** 如果服务器私钥被泄露，攻击者本就能够伪造有效的引导描述符（签名密钥是由私钥确定性派生的）。自动发布所用的凭据本身并不会增加这种伪造能力，但会让被攻破的服务器通过运营者真实、受信任的分发渠道将伪造描述符推送出去，从而波及全新用户，而不仅仅是已连接的用户——因此应对 `server.json` 中的这些凭据给予与其他任何机密同等的保护（文件权限 `0600`，仅运行 `aivpn-server` 的用户可读）。
 
+### 全隧道中的 DNS
+
+在全隧道模式下，桌面客户端通过 VPN 将 DNS 查询发送到 1.1.1.1 和 8.8.8.8。VPN 断开后会恢复原来的 DNS，客户端崩溃后也是如此。
+
+- **Windows**：服务器分配给 VPN 网卡，经其他网卡发出的 DNS 查询（端口 53）会被阻止。
+- **macOS**：服务器仅在连接期间注册，不会出现在系统设置中。隧道外的 DNS 查询会被阻止。
+- **Linux 和 OpenWrt**：原本会绕过隧道的 DNS 查询会被重定向到隧道。systemd-resolved、NetworkManager、dnsmasq 和 `/etc/resolv.conf` 的设置保持不变。需要 `nft` 或 `iptables`。
+
+可通过应用中的 **DNS inside the VPN** 字段、`--tunnel-dns` 选项或 OpenWrt 的 `option tunnel_dns` 指定其他服务器。值 `system` 表示保持系统的 DNS 不变，适用于需要本地或公司 DNS 服务器解析名称的情况。分流模式不会更改 DNS。
+
+```
+aivpn-client -k "aivpn://..." --full-tunnel --tunnel-dns 9.9.9.9,149.112.112.112
+```
+
 ### 本地 DNS 代理
+
+在分流模式下，Linux 和 macOS 上的本地代理可以通过 VPN 转发 DNS 查询。请将解析器指向该地址：
 
 ```
 aivpn-client -k "aivpn://..." --dns-proxy 127.0.0.1:5300 --dns-upstream 1.1.1.1:53

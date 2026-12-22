@@ -68,10 +68,10 @@ pub fn spawn_dns_proxy(cfg: DnsProxyConfig, gate: DnsProxyGate) -> DnsProxyHandl
     }))
 }
 async fn bind_proxy(cfg: DnsProxyConfig, gate: &DnsProxyGate) -> io::Result<relay::DnsRelayHandle> {
-    relay::bind_configured(&[cfg.listen_addr], cfg.upstream_addr, &gate.0, false).await
+    relay::bind_configured(&[cfg.listen_addr], &[cfg.upstream_addr], &gate.0, false).await
 }
 
-struct TunnelRoute(String);
+pub(crate) struct TunnelRoute(pub(crate) String);
 impl DnsSocketRoute for TunnelRoute {
     type Lease = ();
     async fn udp(&self, peer: SocketAddr) -> io::Result<RoutedSocket<UdpSocket, ()>> {

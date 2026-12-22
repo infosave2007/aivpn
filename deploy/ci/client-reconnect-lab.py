@@ -5,9 +5,12 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
 
 
@@ -82,6 +85,149 @@ def check_route_cleanup(bin_dir, inside, env, handshakes, output, processes, pin
     print('SIGKILL: обход сервера и split сняты, чужой маршрут и default сохранены', flush=True)
 
 
+LAN_DNS = {'v4': '192.0.2.1', 'v6': 'fd00:192::1'}
+LAN_ANSWER, VPN_ANSWER = '192.0.2.53', '10.53.53.53'
+
+
+def dns_answer(query, address):
+    """Ответ A с заданным адресом на запрос с одним вопросом."""
+    question = query[12:query.index(b'\0', 12) + 5]
+    return (query[:2] + b'\x81\x80' + struct.pack('>4H', 1, 1, 0, 0) + question
+            + b'\xc0\x0c' + struct.pack('>HHIH', 1, 1, 1, 4) + socket.inet_aton(address))
+
+
+def dns_server(address, answer, seen):
+    """Сервер DNS стенда. Без answer он принимает запросы и молчит."""
+    family = socket.AF_INET6 if ':' in address else socket.AF_INET
+    udp = socket.socket(family, socket.SOCK_DGRAM)
+    tcp = socket.socket(family, socket.SOCK_STREAM)
+    tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    for listener in (udp, tcp):
+        listener.bind((address, 53))
+    tcp.listen()
+
+    def datagrams():
+        while True:
+            query, peer = udp.recvfrom(2048)
+            seen.append(peer[0])
+            if answer:
+                udp.sendto(dns_answer(query, answer), peer)
+
+    def streams():
+        while True:
+            stream, peer = tcp.accept()
+            with stream:
+                size = struct.unpack('>H', stream.recv(2))[0]
+                query = stream.recv(size)
+                seen.append(peer[0])
+                if answer:
+                    reply = dns_answer(query, answer)
+                    stream.sendall(struct.pack('>H', len(reply)) + reply)
+
+    for loop in (datagrams, streams):
+        threading.Thread(target=loop, daemon=True).start()
+
+
+def dns_query(server, protocol):
+    """Запускается внутри пространства клиента и печатает адрес из ответа."""
+    family = socket.AF_INET6 if ':' in server else socket.AF_INET
+    query = (os.urandom(2) + b'\x01\x00' + struct.pack('>4H', 1, 0, 0, 0)
+             + b'\x05probe\x04test\0' + struct.pack('>HH', 1, 1))
+    with socket.socket(family, socket.SOCK_DGRAM if protocol == 'udp' else socket.SOCK_STREAM) as sock:
+        sock.settimeout(5)
+        sock.connect((server, 53))
+        if protocol == 'udp':
+            sock.send(query)
+            reply = sock.recv(2048)
+        else:
+            sock.sendall(struct.pack('>H', len(query)) + query)
+            size = struct.unpack('>H', sock.recv(2))[0]
+            reply = sock.recv(size)
+    assert reply[:2] == query[:2]
+    print(socket.inet_ntoa(reply[-4:]))
+
+
+def check_full_tunnel_dns(bin_dir, inside, env, output, processes):
+    lan, vpn, silent = [], [], []
+    command('ip', 'addr', 'add', LAN_DNS['v6'] + '/64', 'dev', 'server0', 'nodad')
+    command(*inside, 'ip', 'addr', 'add', 'fd00:192::2/64', 'dev', 'client0', 'nodad')
+    for address in ('1.1.1.1', '8.8.8.8'):
+        command('ip', 'addr', 'add', address + '/32', 'dev', 'lo')
+    for address in LAN_DNS.values():
+        dns_server(address, LAN_ANSWER, lan)
+    # Первый сервер по умолчанию молчит, как при блокировке DNS на VPN-сервере.
+    dns_server('1.1.1.1', None, silent)
+    dns_server('8.8.8.8', VPN_ANSWER, vpn)
+    command(*inside, 'ip', 'route', 'add', 'default', 'via', '192.0.2.1', 'dev', 'client0')
+
+    def ask(family, protocol):
+        result = subprocess.run([*inside, sys.executable, __file__, 'dns-query',
+                                 LAN_DNS[family], protocol], capture_output=True, text=True)
+        return result.stdout.strip() or result.stderr.strip().rpartition('\n')[2]
+
+    paths = [(family, protocol) for family in LAN_DNS for protocol in ('udp', 'tcp')]
+
+    def expect(answer, description):
+        lan.clear()
+        got = {path: ask(*path) for path in paths}
+        assert set(got.values()) == {answer}, (description, got)
+        assert (not lan) == (answer == VPN_ANSWER), (description, lan)
+        print(description, flush=True)
+
+    def connect(*options):
+        offset = Path('client.log').stat().st_size
+        client = subprocess.Popen([*inside, str(bin_dir / 'aivpn-client'), '--tun-name', 'clivpn',
+                                   '--full-tunnel', *options],
+                                  env=env, stdout=output, stderr=subprocess.STDOUT)
+        processes.append(client)
+
+        def log():
+            return Path('client.log').read_bytes()[offset:].decode(errors='replace')
+        wait_until(lambda: 'AIVPN-STATUS connected' in log(), 30, 'Нет полного туннеля')
+        return client, log
+
+    def tables():
+        return command(*inside, 'nft', 'list', 'tables', capture_output=True, text=True).stdout
+
+    def stop(client, sig):
+        client.send_signal(sig)
+        client.wait(timeout=10)
+        wait_until(lambda: 'aivpn_dns' not in tables(), 10, 'Правила DNS пережили клиент')
+
+    expect(LAN_ANSWER, 'До подключения отвечает DNS провайдера')
+    client, _ = connect('--tunnel-dns', 'system')
+    expect(LAN_ANSWER, 'Без защиты DNS идет мимо полного туннеля')
+    stop(client, signal.SIGTERM)
+
+    client, log = connect()
+    assert 'DNS goes through the VPN: 1.1.1.1, 8.8.8.8, 10.0.0.1' in log(), log()
+    expect(VPN_ANSWER, 'Полный туннель: DNS провайдера не получает запросов, отвечает запасной сервер VPN')
+    assert silent and all(peer.startswith('10.0.0.') for peer in vpn + silent), (vpn, silent)
+    # То же делает `killall -9 aivpn-client`. Помощник остается и убирает правила.
+    named = [int(path.name) for path in Path('/proc').iterdir() if path.name.isdigit()
+             and (path / 'comm').read_text().strip() == 'aivpn-client']
+    assert client.pid in named, named
+    for pid in named:
+        os.kill(pid, signal.SIGKILL)
+    stop(client, signal.SIGKILL)
+    expect(LAN_ANSWER, 'SIGKILL по имени клиента: прежний DNS снова работает')
+
+    client, _ = connect('--kill-switch', '--tunnel-dns', '8.8.8.8')
+    expect(VPN_ANSWER, 'Kill switch пропускает DNS через VPN')
+    helpers = [int(path.name) for path in Path('/proc').iterdir() if path.name.isdigit()
+               and b'__network-helper' in (path / 'cmdline').read_bytes()]
+    assert len(helpers) == 1, helpers
+    os.kill(helpers[0], signal.SIGKILL)
+    client.kill()
+    client.wait(timeout=10)
+    assert 'aivpn_dns' in tables(), 'Стенд не воспроизвел оставшиеся правила'
+    client, _ = connect('--tunnel-dns', '8.8.8.8')
+    command(*inside, 'nft', 'delete', 'table', 'inet', 'aivpn_ks')
+    expect(VPN_ANSWER, 'Правила после SIGKILL помощника заменены новым подключением')
+    stop(client, signal.SIGTERM)
+    expect(LAN_ANSWER, 'После отключения прежний DNS снова работает')
+
+
 def check_access(processes, ping, handshakes, server, common):
     def request(method, path, body=None, expected=200):
         conn = http.client.HTTPConnection('localhost', timeout=5)
@@ -133,7 +279,7 @@ def check_access(processes, ping, handshakes, server, common):
     print('SIGKILL сервера во время пробы. Подтвержденный файл восстановлен', flush=True)
 
 
-def check(bin_dir, masks, routes_only=False, dns=False, access=False):
+def check(bin_dir, masks, routes_only=False, dns=False, access=False, full_dns=False):
     links = json.loads(command('ip', '-j', 'link', capture_output=True).stdout)
     if [link['ifname'] for link in links] != ['lo'] or not Path('/etc/aivpn').is_dir():
         raise RuntimeError('Требуется одноразовый стенд test-client-reconnect.sh')
@@ -156,7 +302,7 @@ def check(bin_dir, masks, routes_only=False, dns=False, access=False):
     key = Path('test.key')
     key.write_bytes(os.urandom(32))
     common = ['--key-file', str(key), '--clients-db', './clients.json']
-    if access:
+    if access or full_dns:
         Path('server.json').write_text('{}')
         common += ['--config', 'server.json']
     elif routes_only:
@@ -190,6 +336,10 @@ def check(bin_dir, masks, routes_only=False, dns=False, access=False):
 
             if routes_only:
                 check_route_cleanup(bin_dir, inside, env, handshakes, client_log, processes)
+                return
+
+            if full_dns:
+                check_full_tunnel_dns(bin_dir, inside, env, client_log, processes)
                 return
 
             processes.append(subprocess.Popen([*inside, str(bin_dir / 'aivpn-client'),
@@ -266,13 +416,17 @@ def check(bin_dir, masks, routes_only=False, dns=False, access=False):
                 for line in Path(name).read_text().splitlines():
                     if any(mark in line for mark in ['TX without data RX', 'Native network-change',
                                                      'PFS ratchet complete for', 'Client run failed',
-                                                     'ERROR', 'Недопустимый адрес', 'Сетевой помощник']):
+                                                     'ERROR', 'Недопустимый адрес', 'Сетевой помощник',
+                                                     'DNS stays with the system']):
                         print(line)
 
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['upload']:
         upload()
+    elif sys.argv[1:2] == ['dns-query']:
+        dns_query(*sys.argv[2:])
     else:
         check(Path(sys.argv[1]), Path(sys.argv[2]), routes_only=sys.argv[3:] == ['--routes-only'],
-              dns=sys.argv[3:] == ['--dns'], access=sys.argv[3:] == ['--access'])
+              dns=sys.argv[3:] == ['--dns'], access=sys.argv[3:] == ['--access'],
+              full_dns=sys.argv[3:] == ['--full-dns'])

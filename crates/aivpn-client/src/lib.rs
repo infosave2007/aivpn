@@ -28,6 +28,8 @@ pub mod client;
 pub mod dns_proxy;
 pub mod kill_switch;
 #[cfg(target_os = "macos")]
+mod macos_dns;
+#[cfg(target_os = "macos")]
 mod macos_routes;
 pub mod mask_catalog;
 pub mod mask_feedback_log;
@@ -51,6 +53,8 @@ pub mod server_pool;
 #[cfg(feature = "ssh-install")]
 pub mod ssh_install_cmd;
 pub mod tunnel;
+#[cfg(target_os = "linux")]
+mod tunnel_dns;
 
 /// Потеря окна, читающего статусы, не должна завершать VPN-сессию.
 fn report_status(status: std::fmt::Arguments<'_>) {

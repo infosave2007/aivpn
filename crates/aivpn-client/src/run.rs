@@ -191,14 +191,22 @@ pub struct ClientArgs {
     #[arg(long, value_name = "N")]
     pub adaptive_level: Option<u8>,
 
-    /// Start a local DNS proxy on this address to prevent DNS leaks (e.g. 127.0.0.1:5300).
-    /// Point /etc/resolv.conf at this address after connecting.
+    /// Start a local DNS proxy on this address (e.g. 127.0.0.1:5300) that sends
+    /// queries through the VPN. Useful with split tunneling: the full tunnel
+    /// handles the system DNS on its own, see --tunnel-dns.
     #[arg(long, value_name = "HOST:PORT")]
     pub dns_proxy: Option<String>,
 
     /// Upstream DNS resolver used by --dns-proxy (default: 1.1.1.1:53).
     #[arg(long, value_name = "HOST:PORT", default_value = "1.1.1.1:53")]
     pub dns_upstream: String,
+
+    /// DNS servers used through the VPN in full tunnel mode: IPv4 addresses
+    /// separated by commas, or "system" to leave the system DNS unchanged.
+    /// Default: 1.1.1.1, 8.8.8.8 and the VPN gateway.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[arg(long, value_name = "IP[,IP]|system")]
+    pub tunnel_dns: Option<String>,
 
     /// Предпочитаемая база маски (например, webrtc_zoom_v3, quic_https_v2).
     /// Выбирается из проверенного bootstrap; если ее нет, запрашивается после PFS.
@@ -393,6 +401,17 @@ fn configured_split_enabled(args: &ClientArgs, config: Option<&ClientFileConfig>
     args.split_enabled
         .or_else(|| config.and_then(|config| config.split_enabled))
         .unwrap_or(true)
+}
+
+/// `--dns-proxy` уже выбирает сервер DNS, полный туннель использует его же.
+/// Сервер на другом порту система опросить не может, тогда ее DNS не меняется.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn proxied_tunnel_dns(upstream: &str) -> Option<Vec<std::net::Ipv4Addr>> {
+    match upstream.parse() {
+        Ok(std::net::SocketAddr::V4(address)) if address.port() == 53 => Some(vec![*address.ip()]),
+        Ok(_) => Some(Vec::new()),
+        Err(_) => None,
+    }
 }
 
 fn apply_split_routes(
@@ -1490,6 +1509,21 @@ async fn run_inner(
     // aggregates per region and drops feedback without one).
     let feedback_share_enabled = args.share_mask_feedback && country_code.is_some();
 
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    let tunnel_dns = match args
+        .tunnel_dns
+        .as_deref()
+        .map(aivpn_client::tunnel::parse_tunnel_dns)
+        .transpose()
+    {
+        Ok(None) if args.dns_proxy.is_some() => proxied_tunnel_dns(&args.dns_upstream),
+        Ok(servers) => servers,
+        Err(error) => {
+            error!("--tunnel-dns: {error}");
+            return;
+        }
+    };
+
     if args.dns_proxy.is_some()
         && (proxy_listen.is_some() || !cfg!(any(target_os = "linux", target_os = "macos")))
     {
@@ -1877,6 +1911,10 @@ async fn run_inner(
             full_tunnel,
         );
         apply_split_routes(&mut tun_config, &args, file_config.as_ref());
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        {
+            tun_config.tunnel_dns.clone_from(&tunnel_dns);
+        }
         tun_config.kill_switch = args.kill_switch
             || file_config
                 .as_ref()
@@ -2217,6 +2255,16 @@ fn transport_registry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn proxy_upstream_becomes_the_dns_server_of_the_full_tunnel() {
+        let quad9 = std::net::Ipv4Addr::new(9, 9, 9, 9);
+        assert_eq!(proxied_tunnel_dns("9.9.9.9:53"), Some(vec![quad9]));
+        assert_eq!(proxied_tunnel_dns("10.0.0.1:5353"), Some(Vec::new()));
+        assert_eq!(proxied_tunnel_dns("[2001:db8::1]:53"), Some(Vec::new()));
+        assert_eq!(proxied_tunnel_dns("dns.example"), None);
+    }
 
     #[test]
     fn split_switch_preserves_saved_routes_and_cli_overrides_file() {

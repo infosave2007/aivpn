@@ -137,7 +137,7 @@ Linux では、IPv6 アドレスが割り当てられていないフルトンネ
 | アダプティブモード (4 レベル) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | ライブ品質スコア | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | スプリットトンネル | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| DNS プロキシ | ✅ | ✅ | ✅ | ✅ | N/A* | ❌ |
+| DNS プロキシ | ✅ | ✅ | ✅ フルトンネル | ✅ | N/A* | ❌ |
 | キルスイッチ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | mTLS 証明書 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | FEC (前方誤り訂正) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -188,22 +188,27 @@ macOS では、キルスイッチは VPN 外への新しい接続をブロック
 JWT_SECRET=$(openssl rand -base64 48)
 TOTP_KEY=$(openssl rand -base64 32)
 
-# 2. Run with Docker (simplest)
+# 2. Build the image from this repository (it is not published in a registry)
+docker build -t aivpn-web:latest platforms/aivpn-web
+
+# 3. Run it
 docker run -d --name aivpn-web \
   -v /run/aivpn:/run/aivpn \
   -e JWT_SECRET="$JWT_SECRET" \
   -e TOTP_ENCRYPTION_KEY="$TOTP_KEY" \
   -e ORIGIN=https://vpn.example.com \
   -p 8080:8080 \
-  ghcr.io/infosave2007/aivpn-web:latest
+  aivpn-web:latest
 
-# 3. Get the one-time admin password from the startup log
+# 4. Get the one-time admin password from the startup log
 docker logs aivpn-web 2>&1 | grep -A4 "FIRST-TIME SETUP"
 
-# 4. Open https://vpn.example.com and log in with username "admin"
+# 5. Open https://vpn.example.com and log in with username "admin"
 ```
 
-または `docker compose up -d aivpn-web` でも起動できます (シークレットは `platforms/aivpn-web/.env` に記述します)。
+ビルドは最大 3 GB のメモリを使用します。小規模なサーバーの場合は、別のコンピューターで `--platform linux/amd64` (またはサーバーに合わせて `linux/arm64`) を指定してイメージをビルドし、転送してください: `docker save aivpn-web:latest | ssh root@SERVER docker load`。
+
+または、リポジトリのルートからサーバーと一緒に起動します: `docker compose -f docker-compose.yml -f platforms/aivpn-web/docker-compose.yml up -d`。`AIVPN_WEB_JWT_SECRET` と `AIVPN_WEB_ORIGIN` は `docker-compose.yml` と同じ場所の `.env` に設定してください。
 
 **実行 (Bun、ソースから):**
 ```bash
@@ -350,7 +355,7 @@ sudo ./aivpn-client -k "aivpn://..."
 
 ### クライアント — Windows
 
-Windows GUI には Fluent Desktop とコンパクトな Fluent レイアウトがあります。デフォルトは Desktop で、切り替えは Settings セクションにあります。レイアウトとカラーテーマは接続設定とは別に保存されます。外観を変更しても VPN セッション、カウンター、タイマー、フォームの入力内容は保持されます。プロファイルやネットワーク設定を手動で変更する前に VPN を切断してください。include/exclude と SOCKS5 は選択中のプロファイルに属し、DNS プロキシはクライアント全体の設定のままです。
+Windows GUI には Fluent Desktop とコンパクトな Fluent レイアウトがあります。デフォルトは Desktop で、切り替えは Settings セクションにあります。レイアウトとカラーテーマは接続設定とは別に保存されます。外観を変更しても VPN セッション、カウンター、タイマー、フォームの入力内容は保持されます。プロファイルやネットワーク設定を手動で変更する前に VPN を切断してください。include/exclude と SOCKS5 は選択中のプロファイルに属し、VPN 内の DNS はクライアント全体の設定です。
 
 **インストーラー (推奨):** `aivpn-windows-installer.exe` をダウンロードして管理者として実行し、スタートメニューから **AIVPN** を起動します。
 
@@ -400,9 +405,10 @@ ssh root@router 'chmod +x /opt/bin/aivpn-client && /opt/bin/aivpn-client -k "aiv
 /ip/address/add address=172.31.0.1/30 interface=veth-aivpn
 /container/mounts/add name=aivpn-tun src=/dev/net/tun dst=/dev/net/tun type=bind
 /container/envs/add list=aivpn-env name=AIVPN_KEY value="aivpn://..."
-/container/add remote-image=infosave2007/aivpn-mikrotik:latest \
+# Build aivpn-mikrotik.tar first and upload it to disk1/, see platforms/mikrotik/README.md
+/container/add file=disk1/aivpn-mikrotik.tar comment="AIVPN client" \
     interface=veth-aivpn start-on-boot=yes envlist=aivpn-env mounts=aivpn-tun
-/container/start [find remote-image~"aivpn-mikrotik"]
+/container/start [find comment="AIVPN client"]
 /ip/route/add dst-address=0.0.0.0/0 gateway=172.31.0.2
 ```
 
@@ -890,9 +896,23 @@ aivpn-server --export-bootstrap-descriptor --key-file /etc/aivpn/server.key --bo
 
 **セキュリティに関する注意:** サーバーの秘密鍵が漏洩した場合、攻撃者はすでに有効なブートストラップディスクリプターを偽造できます (署名鍵は秘密鍵から決定論的に導出されるため)。自動公開の認証情報がその偽造能力を追加するわけではありませんが、侵害されたサーバーがオペレーターの正規の信頼された配布チャネルを通じて偽造ディスクリプターをプッシュし、すでに接続済みのユーザーだけでなくまったく新しいユーザーにまで届けることを可能にしてしまいます。`server.json` 内のこれらの認証情報は、他のあらゆるシークレットと同様に慎重に扱ってください (ファイルモード `0600`、`aivpn-server` を実行するユーザーのみ読み取り可能)。
 
+### フルトンネルの DNS
+
+フルトンネルモードのデスクトップクライアントは、DNS クエリを VPN 経由で 1.1.1.1 と 8.8.8.8 に送信します。VPN を切断すると元の DNS に戻ります。クライアントがクラッシュした場合も同じです。
+
+- **Windows**: サーバーは VPN アダプターに割り当てられます。別のアダプターから出る DNS クエリ (ポート 53) はブロックされます。
+- **macOS**: サーバーは接続中だけ登録され、システム設定には表示されません。トンネル外の DNS クエリはブロックされます。
+- **Linux と OpenWrt**: トンネルの外に出る DNS クエリはトンネルにリダイレクトされます。systemd-resolved、NetworkManager、dnsmasq、`/etc/resolv.conf` の設定は変わりません。`nft` または `iptables` が必要です。
+
+別のサーバーは、アプリの **DNS inside the VPN** フィールド、`--tunnel-dns` オプション、または OpenWrt の `option tunnel_dns` で指定できます。値 `system` はシステムの DNS を変更しません。ローカルや社内の DNS サーバーの名前が必要な場合に使用してください。スプリットトンネルは DNS を変更しません。
+
+```bash
+aivpn-client -k "aivpn://..." --full-tunnel --tunnel-dns 9.9.9.9,149.112.112.112
+```
+
 ### ローカル DNS プロキシ
 
-すべての DNS クエリを VPN トンネル経由で転送します (Linux):
+スプリットトンネルでは、Linux と macOS のローカルプロキシが DNS クエリを VPN 経由で転送できます。リゾルバーにこのアドレスを指定してください:
 
 ```bash
 aivpn-client -k "aivpn://..." --dns-proxy 127.0.0.1:5300 --dns-upstream 1.1.1.1:53

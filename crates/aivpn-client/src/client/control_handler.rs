@@ -916,6 +916,12 @@ impl super::AivpnClient {
                 // поднимает локальный туннель еще до ответа сервера. Повторный
                 // ServerHello или ratchet не создают новое событие connected.
                 self.send_mask_state_offer().await?;
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if self.config.proxy_listen.is_none() && !self.config.control_only {
+                    if let Some(tunnel) = self.tunnel.legacy_mut() {
+                        tunnel.start_dns().await;
+                    }
+                }
                 if !self.ever_connected.swap(true, Ordering::Relaxed) {
                     if let Some(factory) = self
                         .config

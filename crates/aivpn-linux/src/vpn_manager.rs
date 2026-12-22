@@ -267,6 +267,21 @@ pub struct ClientLaunchParams {
 /// worker stream closure — same flags, same env-vs-argv choices (the
 /// connection key and the bootstrap Telegram token go via env, never argv,
 /// since `/proc/<pid>/cmdline` is world-readable on Linux), same order.
+/// Поле DNS задает серверы внутри VPN или слово `system`. Адрес с портом из
+/// прежних версий по-прежнему запускает локальный DNS-прокси.
+pub fn dns_option(value: &str) -> Result<Option<(&'static str, &str)>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.parse::<std::net::SocketAddr>().is_ok() {
+        return Ok(Some(("--dns-proxy", value)));
+    }
+    aivpn_client::tunnel::parse_tunnel_dns(value)
+        .map_err(|error| format!("Invalid DNS servers for the VPN: {error}"))?;
+    Ok(Some(("--tunnel-dns", value)))
+}
+
 pub fn build_client_command(
     binary: &std::path::Path,
     key: &str,
@@ -304,8 +319,8 @@ pub fn build_client_command(
     if params.adaptive_level > 0 {
         cmd.args(["--adaptive-level", &params.adaptive_level.to_string()]);
     }
-    if !params.dns_proxy.is_empty() {
-        cmd.args(["--dns-proxy", &params.dns_proxy]);
+    if let Ok(Some((option, value))) = dns_option(&params.dns_proxy) {
+        cmd.args([option, value]);
     }
     for route in &params.exclude_routes {
         cmd.args(["--exclude-routes", route]);
@@ -399,6 +414,23 @@ pub use parse_status_line as parse_output_line;
 #[cfg(test)]
 mod output_status_tests {
     use super::*;
+
+    #[test]
+    fn dns_field_selects_servers_or_the_saved_proxy() {
+        for (value, expected) in [
+            (" ", None),
+            ("system", Some(("--tunnel-dns", "system"))),
+            (
+                " 9.9.9.9, 1.1.1.1 ",
+                Some(("--tunnel-dns", "9.9.9.9, 1.1.1.1")),
+            ),
+            ("127.0.0.1:5300", Some(("--dns-proxy", "127.0.0.1:5300"))),
+        ] {
+            assert_eq!(dns_option(value), Ok(expected), "{value:?}");
+        }
+        assert!(dns_option("dns.example").is_err());
+        assert!(dns_option("127.0.0.1").is_err());
+    }
 
     #[test]
     fn local_setup_logs_do_not_confirm_a_server_connection() {

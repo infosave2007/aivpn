@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.3.4] - 2026-12-21
+## [1.3.4] - 2026-12-22
 
 ### Added
 
@@ -13,6 +13,12 @@
 - **Android split tunneling** - if none of the selected apps are available, the client stops setup and explains how to fix the list. The saved selection survives. When some apps are available, the tunnel stays restricted to them.
 - **Android traffic during a network change** - switching between Wi-Fi and mobile data no longer replaces the VPN interface, so app traffic does not reach the physical network for a moment and open connections survive the switch. The interface is rebuilt when Android has dropped the VPN address, the settings changed or an established session stopped responding. In that case the old interface stays open until the system has moved the routes. Android itself still needs a moment for that move, so enable "Block connections without VPN" in the system settings for a strict kill switch.
 - **Android after a final refusal** - when the server revokes the key or the saved settings cannot be used, the app closes the VPN interface. Before, it reported a stopped VPN but kept the interface open, which left the phone without internet access.
+- **Download speed on Android and iOS** - the client no longer discards packets that the mask has already acknowledged. The tunnel and the mask share one thread on mobile systems, so a burst of packets overflowed the queue between them and app connections slowed down. The client now leaves the burst in the socket buffer until the tunnel catches up.
+- **No data after a mask change** - a late WebRTC offer for the old mask could replace the QUIC channel that the client had just opened. The app then showed a connection without any traffic for about 30 seconds. The client no longer sends such an offer, and the server ignores it.
+- **DNS in the full tunnel on Windows, Linux and macOS** - DNS queries go through the VPN. Before, the system kept asking the resolver of the internet provider or the home router, so it could see which sites were opened. The clients now use 1.1.1.1 and 8.8.8.8 through the tunnel and stop DNS queries that would leave outside it. Windows and macOS block them, and Linux and OpenWrt redirect them into the tunnel. The previous DNS comes back after disconnecting, even after a crash. The DNS field of the apps now selects these servers, and `system` keeps the DNS of the system. On Windows this field made the client refuse to connect. The CLI option is `--tunnel-dns` (#109).
+- **DNS with the kill switch on Linux and macOS** - the kill switch blocked the local DNS server of the network, so names did not resolve in the full tunnel. DNS now goes through the VPN.
+- **Server start with an older configuration** - a `server.json` created from the example of version 1.2.0 or older contains empty `pool` and `site_to_site` sections. The server stopped with "pool requires a nonzero sync_key and node_id". Empty sections now mean that the feature is off, and a partly filled `pool` section still reports the error (#99).
+- **Docker instructions** - the web panel and MikroTik examples no longer refer to images that were never published. `make web-docker` builds the panel again (#109, #67).
 - **Windows** - background commands for routes, DNS, interface setup and the kill switch no longer open console windows. Cleanup preserves the process marker of a newer connection.
 - **Profiles and network changes** - desktop clients consistently use the explicit network assignment in connection keys. Mobile clients validate addresses and prefixes on import. Desktop clients distinguish changes to the physical network from unrelated interface events.
 - **Server DNS and shutdown** - the DNS proxy waits for the tunnel address before binding. DNS cleanup preserves unrelated firewall rules. The server saves counters for short sessions and flushes traffic statistics on SIGTERM.

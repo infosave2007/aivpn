@@ -80,6 +80,14 @@ pub enum Request {
         mark: Option<u32>,
     },
     ClearFirewall {},
+    /// Перенаправляет DNS мимо туннеля на локальный релей клиента.
+    Dns {
+        name: String,
+        ipv4: u16,
+        ipv6: Option<u16>,
+        mark: Option<u32>,
+    },
+    ClearDns {},
     Transport {
         mark: Option<u32>,
     },

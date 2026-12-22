@@ -106,6 +106,7 @@ jobs:
         done
         bash deploy/ci/test-client-reconnect.sh "$PWD/target/debug" --dns
         bash deploy/ci/test-client-reconnect.sh "$PWD/target/debug" --access
+        bash deploy/ci/test-client-reconnect.sh "$PWD/target/debug" --full-dns
 
     - name: Run tests
       run: cargo test --locked --workspace --exclude aivpn-windows --features "aivpn-server/management-api,aivpn-server/metrics,aivpn-server/dns,aivpn-server/passive-distribution,aivpn-server/neural,aivpn-client/client-dpi-gate,aivpn-client/app-routing,aivpn-linux/app-routing" --verbose
@@ -220,6 +221,16 @@ jobs:
     - name: Windows leased bypass routes in the system table
       run: cargo test --locked -p aivpn-client --features app-routing --lib tunnel::windows_routes::tests::leased_bypass_counts_down_in_the_system_table_and_is_refreshed -- --ignored --exact
 
+    - name: Windows DNS inside the full tunnel
+      shell: bash
+      env:
+        AIVPN_NATIVE_DNS_TEST: "1"
+      run: |
+        mkdir -p target/wintun
+        ./deploy/ci/fetch-wintun.sh target/wintun/wintun.dll
+        export PATH="$PWD/target/wintun:$PATH"
+        cargo test --locked -p aivpn-client --features app-routing --lib tunnel::windows_dns::tests::full_tunnel_sends_names_through_the_vpn_and_blocks_other_resolvers -- --ignored --exact --nocapture
+
   ios-swift:
     runs-on: macos-15
     steps:
@@ -257,9 +268,15 @@ jobs:
       run: |
         bash platforms/macos/tests/session-log.sh
         bash platforms/macos/tests/connection-status.sh
+        bash platforms/macos/tests/dns-field.sh
 
     - name: macOS client route ownership tests
       run: cargo test --locked -p aivpn-client --lib macos_routes::tests
+
+    - name: macOS DNS inside the full tunnel
+      run: |
+        cargo build --locked -p aivpn-client
+        sudo python3 deploy/ci/test-macos-full-dns.py target/debug/aivpn-client
 
     - name: macOS client path tests
       run: python3 deploy/ci/test-macos-client-paths.py

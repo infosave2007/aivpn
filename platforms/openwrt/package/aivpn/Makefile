@@ -7,9 +7,9 @@ PKG_RELEASE:=1
 # Архив тега содержит этот рецепт и не может хранить собственный хеш.
 # Источник закреплен на коммите выпуска, сделанном до изменения рецепта.
 PKG_SOURCE_URL:=https://codeload.github.com/infosave2007/aivpn/tar.gz
-PKG_SOURCE_URL_FILE:=f3b736d1980040fb12840e531a337760cf624221
+PKG_SOURCE_URL_FILE:=927ed52ecf2b34ee7aa719fa5e4290377142d283
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_SOURCE_URL_FILE).tar.gz
-PKG_HASH:=6597de45ef1898e103ea03b096da713595b03e6f88ec667ea12fc08707a319ca
+PKG_HASH:=630255bcc2252f49f4f2b607cbc953e1aa1e8adc266f2e4faba796c95506a118
 # Архив коммита распаковывается в каталог aivpn-<коммит>.
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_SOURCE_URL_FILE)
 
@@ -26,7 +26,7 @@ define Package/aivpn
   CATEGORY:=Network
   TITLE:=AIVPN censorship-resistant VPN client
   URL:=https://github.com/infosave2007/aivpn
-  DEPENDS:=+kmod-tun +ip-full +nftables-json
+  DEPENDS:=+kmod-tun +kmod-nft-nat +ip-full +nftables-json
 endef
 
 define Package/aivpn/description

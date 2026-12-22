@@ -513,14 +513,19 @@ impl crate::AivpnApp {
             ui.separator();
             ui.label(text(
                 lang,
-                "DNS-прокси - общий параметр клиента",
-                "DNS proxy - shared client setting",
+                "DNS внутри VPN - общий параметр клиента",
+                "DNS inside the VPN - shared client setting",
             ));
             ui.add(
                 egui::TextEdit::singleline(&mut draft.dns)
                     .desired_width(f32::INFINITY)
-                    .hint_text("127.0.0.1:5353"),
+                    .hint_text("1.1.1.1, 8.8.8.8"),
             );
+            ui.weak(text(
+                lang,
+                "Для полного туннеля. Значение system не меняет DNS Windows.",
+                "For the full tunnel. Enter system to keep the Windows DNS.",
+            ));
         });
         let save = ui
             .add_enabled(editable, egui::Button::new(t(lang, "save")))

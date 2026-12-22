@@ -49,6 +49,15 @@ pub struct SiteToSiteConfig {
     pub peers: Vec<SitePeerConfig>,
 }
 
+impl SiteToSiteConfig {
+    /// Незаполненная заготовка из примера server.json выпусков до 1.3.0.
+    pub fn is_unset(&self) -> bool {
+        self.peers.is_empty()
+            && self.local_subnets.is_empty()
+            && crate::pool_sync::blank(self.local_name.as_deref())
+    }
+}
+
 /// Запомнить конфиг, не запуская транспорт.
 pub fn init_config_only(config: &SiteToSiteConfig, tun_name: &str) -> Result<(), String> {
     if !private_iface_name(tun_name) {
@@ -576,6 +585,22 @@ mod tests {
             remote_subnets: subnets.iter().map(|item| (*item).to_string()).collect(),
             node_id: node_id.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn placeholder_from_older_example_is_unset() {
+        // Блок из deploy/config/server.json.example выпуска 1.2.0.
+        let cfg: SiteToSiteConfig =
+            serde_json::from_str(r#"{"local_subnets":[],"peers":[]}"#).unwrap();
+        assert!(cfg.is_unset());
+        for filled in [
+            r#"{"local_name":"hq"}"#,
+            r#"{"local_subnets":["192.168.1.0/24"]}"#,
+        ] {
+            let cfg: SiteToSiteConfig = serde_json::from_str(filled).unwrap();
+            assert!(!cfg.is_unset(), "{filled}");
+        }
+        assert!(!two_peer_config().is_unset());
     }
 
     fn two_peer_config() -> SiteToSiteConfig {

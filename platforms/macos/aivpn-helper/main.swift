@@ -255,6 +255,18 @@ func consoleUserHomeDirectory() -> String? {
 }
 
 /// Start aivpn-client with the given configuration using posix_spawn
+/// IPv4 addresses separated by commas, or "system". The client checks them again.
+func tunnelDnsArgument(_ value: String) -> String? {
+    if value.lowercased() == "system" { return "system" }
+    let servers = value.split(separator: ",", omittingEmptySubsequences: false)
+        .map { $0.trimmingCharacters(in: .whitespaces) }
+    let valid = servers.allSatisfy { server in
+        var address = in_addr()
+        return inet_pton(AF_INET, server, &address) == 1 && !server.hasPrefix("127.")
+    }
+    return valid && servers.count <= 4 ? servers.joined(separator: ",") : nil
+}
+
 func startClient(key: String, fullTunnel: Bool, binaryPath: String?, mtlsCertPath: String? = nil, excludeRoutes: String? = nil, adaptiveLevel: Int = 0, dnsProxy: String? = nil, killSwitch: Bool = false, preferredMask: String? = nil, polymorphicBase: String? = nil, shareMaskFeedback: Bool = false, receiveMaskHints: Bool = false, countryCode: String? = nil, bootstrapCdnUrl: String? = nil, bootstrapTelegramToken: String? = nil, bootstrapTelegramChat: String? = nil, bootstrapGithub: String? = nil, serverSigningKey: String? = nil, splitEnabled: Bool = true, profileData: Data? = nil) -> HelperResponse {
     killExistingClient()
 
@@ -358,7 +370,17 @@ func startClient(key: String, fullTunnel: Bool, binaryPath: String?, mtlsCertPat
     if killSwitch {
         args.append("--kill-switch")
     }
-    if let proxy = dnsProxy, !proxy.isEmpty {
+    let dnsField = (dnsProxy ?? "").trimmingCharacters(in: .whitespaces)
+    if !dnsField.isEmpty, !dnsField.contains(":") {
+        // Servers used inside the VPN, or "system" to keep the macOS DNS.
+        guard let servers = tunnelDnsArgument(dnsField) else {
+            log("ERROR: invalid tunnel DNS '\(dnsField)' — rejected")
+            return HelperResponse(status: "error", message: "Invalid DNS servers for the VPN")
+        }
+        args.append("--tunnel-dns")
+        args.append(servers)
+    } else if !dnsField.isEmpty {
+        let proxy = dnsField
         // Validate HOST:PORT — character whitelist + port range 1–65535.
         let proxyCharset = CharacterSet(charactersIn: "0123456789abcdefABCDEF:.[]-")
         guard proxy.unicodeScalars.allSatisfy({ proxyCharset.contains($0) }),

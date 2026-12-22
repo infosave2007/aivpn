@@ -26,6 +26,14 @@ use crate::transport::{DatagramTransport, TransportKind};
 pub const MAX_QUIC_INNER: usize = 1140;
 pub const QUIC_WIRE_BUDGET: usize = 1380;
 const QUEUE: usize = 64;
+/// Received packets waiting for the tunnel task.
+const RECEIVE_QUEUE: usize = 256;
+/// Free places the driver needs before it reads the socket: one datagram can carry
+/// several small packets.
+const RECEIVE_HEADROOM: usize = 64;
+/// Longest time a full queue may keep the driver from the socket. ACKs for our own
+/// packets arrive there too, so a stuck tunnel task must not stop them.
+const RECEIVE_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 static QUIC_RECEIVE_DROPS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
@@ -283,7 +291,7 @@ fn client_io(
         ));
     }
     let (tx, rx) = mpsc::channel(QUEUE);
-    let (received_tx, received_rx) = mpsc::channel(QUEUE);
+    let (received_tx, received_rx) = mpsc::channel(RECEIVE_QUEUE);
     let underlying = raw.clone();
     let samples = Arc::new(WireSamples::default());
     let driver_samples = samples.clone();
@@ -351,6 +359,7 @@ async fn drive_client(
     // копировать новые payload, пока предыдущий не принят движком.
     let mut pending_data: Option<PendingQuicSend> = None;
     let mut pending_control: Option<PendingQuicSend> = None;
+    let mut receive_paused_until: Option<tokio::time::Instant> = None;
     #[cfg(test)]
     let mut frozen_quic_time: Option<Instant> = None;
     macro_rules! quic_now {
@@ -385,7 +394,23 @@ async fn drive_client(
             .as_mut()
             .and_then(|previous| previous.deadline(Instant::now()));
         let deadline = deadline.into_iter().chain(grace_deadline).min();
+        // The mask acknowledges a packet as soon as it is read. Dropping it after that
+        // hides the loss from congestion control, so leave packets in the socket buffer
+        // while the tunnel task catches up. On mobile both tasks share one thread.
+        let paused_until = if received.capacity() < RECEIVE_HEADROOM {
+            Some(
+                *receive_paused_until
+                    .get_or_insert_with(|| tokio::time::Instant::now() + RECEIVE_PAUSE),
+            )
+        } else {
+            receive_paused_until = None;
+            None
+        }
+        .filter(|until| tokio::time::Instant::now() < *until);
         tokio::select! {
+            room = receive_room(&received, paused_until), if paused_until.is_some() => {
+                if !room { return Ok(()); }
+            },
             command = commands.recv() => match command {
                 Some(Command::Send(payload, mode, data, generation, response)) => {
                     let current_generation = mask_generation.load(Ordering::Acquire);
@@ -511,7 +536,7 @@ async fn drive_client(
             _ = mask_changed.notified() => {},
             _ = quic_send_cancelled(&mut pending_data) => {},
             _ = quic_send_cancelled(&mut pending_control) => {},
-            packet = raw.recv(&mut buffer) => {
+            packet = raw.recv(&mut buffer), if paused_until.is_none() => {
                 let length = match packet {
                     Ok(0) => {
                         // После shutdown UDP может немедленно возвращать ноль.
@@ -616,6 +641,18 @@ async fn drive_client(
             }
         }
     }
+}
+
+/// Waits for free places in the receive queue. Returns false when nobody reads it any more.
+async fn receive_room(
+    received: &mpsc::Sender<io::Result<Vec<u8>>>,
+    until: Option<tokio::time::Instant>,
+) -> bool {
+    let Some(until) = until else { return true };
+    !matches!(
+        tokio::time::timeout_at(until, received.reserve_many(RECEIVE_HEADROOM)).await,
+        Ok(Err(_))
+    )
 }
 
 fn transient(error: &io::Error) -> bool {
@@ -796,6 +833,13 @@ impl DatagramTransport for ClientMaskIo {
         wait.await
             .map_err(|_| Error::Session("Движок маски остановлен".into()))?
     }
+    fn mask_state_current(&self, state: &MaskState) -> bool {
+        let selected = self
+            .mask_key
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        selected.0 == state.mask_id && selected.1 == state.mask_version
+    }
     async fn accept_mask_state(&self, state: &MaskState) -> Result<()> {
         if !self.rtc.load(Ordering::Acquire) {
             return Err(Error::InvalidPacket("RTC-профиль не выбран"));
@@ -878,6 +922,74 @@ mod tests {
         });
         first_poll.await.unwrap();
         send
+    }
+
+    /// Socket with a backlog: every read is ready at once, as after a Wi-Fi burst.
+    struct BacklogTransport {
+        next: std::sync::atomic::AtomicUsize,
+        packets: usize,
+    }
+
+    #[async_trait]
+    impl DatagramTransport for BacklogTransport {
+        async fn send(&self, datagram: &[u8]) -> io::Result<usize> {
+            Ok(datagram.len())
+        }
+        async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
+            let index = self.next.load(Ordering::Relaxed);
+            if index == self.packets {
+                std::future::pending::<()>().await;
+            }
+            self.next.store(index + 1, Ordering::Relaxed);
+            buffer[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            Ok(8)
+        }
+        fn kind(&self) -> TransportKind {
+            TransportKind::Udp
+        }
+        fn max_datagram(&self) -> usize {
+            1500
+        }
+    }
+
+    fn backlog(packets: usize) -> (Arc<BacklogTransport>, Arc<ClientMaskIo>) {
+        let raw = Arc::new(BacklogTransport {
+            next: Default::default(),
+            packets,
+        });
+        let masked = client_io(
+            raw.clone(),
+            &crate::mask::preset_masks::quic_https_v2(),
+            "127.0.0.1:4433".parse().unwrap(),
+            "localhost".into(),
+        )
+        .unwrap();
+        (raw, masked)
+    }
+
+    // Mobile clients run the driver and the tunnel on one thread, like this test.
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_on_one_thread_is_delivered_without_loss() {
+        let packets = 20 * RECEIVE_QUEUE;
+        let (_raw, masked) = backlog(packets);
+        let mut buffer = [0; 1500];
+        for expected in 0..packets as u64 {
+            let length = tokio::time::timeout(RECEIVE_PAUSE, masked.recv(&mut buffer))
+                .await
+                .expect("packet lost")
+                .unwrap();
+            assert_eq!(buffer[..length], expected.to_be_bytes());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_tunnel_does_not_keep_the_socket_unread() {
+        let packets = 4 * RECEIVE_QUEUE;
+        let (raw, _masked) = backlog(packets);
+        tokio::time::sleep(RECEIVE_PAUSE / 2).await;
+        assert!(raw.next.load(Ordering::Relaxed) <= RECEIVE_QUEUE);
+        tokio::time::sleep(RECEIVE_PAUSE).await;
+        assert_eq!(raw.next.load(Ordering::Relaxed), packets);
     }
 
     struct QuicPeerTransport {

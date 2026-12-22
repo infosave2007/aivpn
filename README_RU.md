@@ -135,7 +135,7 @@ GBDT получает отобранные внешние кадры QUIC, RTC �
 | Адаптивный режим (4 уровня) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Качество соединения (live) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Split Tunnel | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| DNS Proxy | ✅ | ✅ | ✅ | ✅ | Н/Д* | ❌ |
+| DNS Proxy | ✅ | ✅ | ✅ полный туннель | ✅ | Н/Д* | ❌ |
 | Kill Switch | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | mTLS сертификат | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | FEC (помехоустойчивость) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -182,22 +182,27 @@ GBDT получает отобранные внешние кадры QUIC, RTC �
 JWT_SECRET=$(openssl rand -base64 48)
 TOTP_KEY=$(openssl rand -base64 32)
 
-# 2. Запустить через Docker (самый простой способ)
+# 2. Собрать образ из этого репозитория (в реестрах он не опубликован)
+docker build -t aivpn-web:latest platforms/aivpn-web
+
+# 3. Запустить
 docker run -d --name aivpn-web \
   -v /run/aivpn:/run/aivpn \
   -e JWT_SECRET="$JWT_SECRET" \
   -e TOTP_ENCRYPTION_KEY="$TOTP_KEY" \
   -e ORIGIN=https://vpn.example.com \
   -p 8080:8080 \
-  ghcr.io/infosave2007/aivpn-web:latest
+  aivpn-web:latest
 
-# 3. Получить одноразовый пароль администратора из лога запуска
+# 4. Получить одноразовый пароль администратора из лога запуска
 docker logs aivpn-web 2>&1 | grep -A4 "FIRST-TIME SETUP"
 
-# 4. Открыть https://vpn.example.com, войти с логином "admin"
+# 5. Открыть https://vpn.example.com, войти с логином "admin"
 ```
 
-Или через `docker compose up -d aivpn-web` (секреты указываются в `platforms/aivpn-web/.env`).
+Сборка занимает до 3 ГБ памяти. Для небольшого сервера соберите образ на другом компьютере с `--platform linux/amd64` (или `linux/arm64`, как на сервере) и перенесите его: `docker save aivpn-web:latest | ssh root@SERVER docker load`.
+
+Или рядом с сервером из корня репозитория: `docker compose -f docker-compose.yml -f platforms/aivpn-web/docker-compose.yml up -d`. Значения `AIVPN_WEB_JWT_SECRET` и `AIVPN_WEB_ORIGIN` задайте в файле `.env` рядом с `docker-compose.yml`.
 
 **Запуск (Bun, из исходников):**
 ```bash
@@ -392,9 +397,10 @@ ssh root@router 'chmod +x /opt/bin/aivpn-client && /opt/bin/aivpn-client -k "aiv
 /ip/address/add address=172.31.0.1/30 interface=veth-aivpn
 /container/mounts/add name=aivpn-tun src=/dev/net/tun dst=/dev/net/tun type=bind
 /container/envs/add list=aivpn-env name=AIVPN_KEY value="aivpn://..."
-/container/add remote-image=infosave2007/aivpn-mikrotik:latest \
+# Сначала соберите aivpn-mikrotik.tar и загрузите его в disk1/, см. platforms/mikrotik/README_RU.md
+/container/add file=disk1/aivpn-mikrotik.tar comment="AIVPN client" \
     interface=veth-aivpn start-on-boot=yes envlist=aivpn-env mounts=aivpn-tun
-/container/start [find remote-image~"aivpn-mikrotik"]
+/container/start [find comment="AIVPN client"]
 /ip/route/add dst-address=0.0.0.0/0 gateway=172.31.0.2
 ```
 
@@ -854,7 +860,23 @@ aivpn-client app-routing run /usr/bin/firefox --new-instance
 }
 ```
 
+### DNS в полном туннеле
+
+В режиме полного туннеля клиенты для компьютеров отправляют запросы DNS через VPN на 1.1.1.1 и 8.8.8.8. Прежний DNS возвращается при отключении VPN, в том числе после сбоя клиента.
+
+- **Windows**. Серверы назначаются адаптеру VPN. Запросы DNS (порт 53), которые ушли бы через другой адаптер, блокируются.
+- **macOS**. Серверы регистрируются на время подключения и не появляются в Системных настройках. Запросы DNS мимо туннеля блокируются.
+- **Linux и OpenWrt**. Запросы DNS, которые ушли бы мимо туннеля, перенаправляются в него. Настройки systemd-resolved, NetworkManager, dnsmasq и `/etc/resolv.conf` не меняются. Для этого нужен `nft` или `iptables`.
+
+Другие серверы задает поле **DNS внутри VPN** в приложениях, параметр `--tunnel-dns` или `option tunnel_dns` в OpenWrt. Значение `system` оставляет DNS системы без изменений. Оно пригодится, если нужны имена с локального или корпоративного сервера DNS. Раздельное туннелирование DNS не меняет.
+
+```bash
+aivpn-client -k "aivpn://..." --full-tunnel --tunnel-dns 9.9.9.9,149.112.112.112
+```
+
 ### Локальный DNS-прокси
+
+При раздельном туннелировании запросы DNS в Linux и macOS может пересылать через VPN локальный прокси. Укажите его адрес в настройках резолвера:
 
 ```bash
 aivpn-client -k "aivpn://..." --dns-proxy 127.0.0.1:5300 --dns-upstream 1.1.1.1:53
