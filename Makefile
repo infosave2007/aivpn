@@ -844,13 +844,13 @@ web:
 
 web-docker:
 	@echo "==> Building aivpn-web Docker image..."
-	docker build -t aivpn-web:latest -f platforms/aivpn-web/Dockerfile .
+	docker build -t aivpn-web:latest platforms/aivpn-web
 	@echo "→ aivpn-web:latest"
 	@echo ""
 	@echo "Run with:"
-	@echo "  docker run -d --name aivpn-web -p 3000:3000 \\"
-	@echo "    -v /run/aivpn/api.sock:/run/aivpn/api.sock \\"
-	@echo "    aivpn-web:latest"
+	@echo "  docker run -d --name aivpn-web -p 127.0.0.1:8080:8080 \\"
+	@echo "    -v /run/aivpn:/run/aivpn -e JWT_SECRET=... -e TOTP_ENCRYPTION_KEY=... \\"
+	@echo "    -e ORIGIN=https://vpn.example.com aivpn-web:latest"
 
 web-dev:
 	@set -e; \

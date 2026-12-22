@@ -137,7 +137,7 @@ Server-to-server client database synchronization uses `ControlPayload::PoolSync`
 | Adaptive Mode (4 levels) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Live Quality Score | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Split Tunnel | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| DNS Proxy | ✅ | ✅ | ✅ | ✅ | N/A* | ❌ |
+| DNS Proxy | ✅ | ✅ | ✅ full tunnel | ✅ | N/A* | ❌ |
 | Kill Switch | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | mTLS Certificate | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | FEC (forward error correction) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -188,22 +188,27 @@ On macOS, Kill Switch blocks new connections outside the VPN and preserves conne
 JWT_SECRET=$(openssl rand -base64 48)
 TOTP_KEY=$(openssl rand -base64 32)
 
-# 2. Run with Docker (simplest)
+# 2. Build the image from this repository (it is not published in a registry)
+docker build -t aivpn-web:latest platforms/aivpn-web
+
+# 3. Run it
 docker run -d --name aivpn-web \
   -v /run/aivpn:/run/aivpn \
   -e JWT_SECRET="$JWT_SECRET" \
   -e TOTP_ENCRYPTION_KEY="$TOTP_KEY" \
   -e ORIGIN=https://vpn.example.com \
   -p 8080:8080 \
-  ghcr.io/infosave2007/aivpn-web:latest
+  aivpn-web:latest
 
-# 3. Get the one-time admin password from the startup log
+# 4. Get the one-time admin password from the startup log
 docker logs aivpn-web 2>&1 | grep -A4 "FIRST-TIME SETUP"
 
-# 4. Open https://vpn.example.com and log in with username "admin"
+# 5. Open https://vpn.example.com and log in with username "admin"
 ```
 
-Or via `docker compose up -d aivpn-web` (secrets go in `platforms/aivpn-web/.env`).
+The build uses up to 3 GB of memory. For a small server, build the image on another computer with `--platform linux/amd64` (or `linux/arm64`, matching the server) and copy it: `docker save aivpn-web:latest | ssh root@SERVER docker load`.
+
+Or next to the server from the root of the repository: `docker compose -f docker-compose.yml -f platforms/aivpn-web/docker-compose.yml up -d`. Set `AIVPN_WEB_JWT_SECRET` and `AIVPN_WEB_ORIGIN` in the `.env` file beside `docker-compose.yml`.
 
 **Run (Bun, from source):**
 ```bash
@@ -360,7 +365,7 @@ sudo ./aivpn-client -k "aivpn://..."
 
 ### Client — Windows
 
-The Windows GUI offers Fluent Desktop and a compact Fluent layout. Desktop is the default; the switch is in the Settings section. The layout and color theme are stored separately from connection settings. Changing the appearance keeps the VPN session, counters, timer and form input. Disconnect the VPN before manually changing the profile or network settings. Include/exclude and SOCKS5 belong to the selected profile; the DNS proxy remains a global client setting.
+The Windows GUI offers Fluent Desktop and a compact Fluent layout. Desktop is the default; the switch is in the Settings section. The layout and color theme are stored separately from connection settings. Changing the appearance keeps the VPN session, counters, timer and form input. Disconnect the VPN before manually changing the profile or network settings. Include/exclude and SOCKS5 belong to the selected profile; DNS inside the VPN is a global client setting.
 
 **Installer (recommended):** download `aivpn-windows-installer.exe`, run as Administrator, launch **AIVPN** from the Start Menu.
 
@@ -410,9 +415,10 @@ ssh root@router 'chmod +x /opt/bin/aivpn-client && /opt/bin/aivpn-client -k "aiv
 /ip/address/add address=172.31.0.1/30 interface=veth-aivpn
 /container/mounts/add name=aivpn-tun src=/dev/net/tun dst=/dev/net/tun type=bind
 /container/envs/add list=aivpn-env name=AIVPN_KEY value="aivpn://..."
-/container/add remote-image=infosave2007/aivpn-mikrotik:latest \
+# Build aivpn-mikrotik.tar first and upload it to disk1/, see platforms/mikrotik/README.md
+/container/add file=disk1/aivpn-mikrotik.tar comment="AIVPN client" \
     interface=veth-aivpn start-on-boot=yes envlist=aivpn-env mounts=aivpn-tun
-/container/start [find remote-image~"aivpn-mikrotik"]
+/container/start [find comment="AIVPN client"]
 /ip/route/add dst-address=0.0.0.0/0 gateway=172.31.0.2
 ```
 
@@ -975,6 +981,14 @@ Example Linux `policy.json`. Set your UID, application path and `PROFILE_ID`. Fo
     }
   ]
 }
+```
+
+### DNS in the Windows Full Tunnel
+
+In full tunnel mode the Windows client uses 1.1.1.1 and 8.8.8.8 through the VPN. DNS queries (port 53) that would leave through another adapter are blocked until the VPN disconnects. The **DNS inside the VPN** field of the app or the `--tunnel-dns` option selects other servers, and the value `system` keeps the Windows DNS unchanged. Split tunneling does not change DNS.
+
+```bash
+aivpn-client -k "aivpn://..." --full-tunnel --tunnel-dns 9.9.9.9,149.112.112.112
 ```
 
 ### Local DNS Proxy
