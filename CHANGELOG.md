@@ -5,7 +5,7 @@
 ### Added
 
 - **Client traffic priority** - the server schedules both directions of the TUN queues by bytes when clients compete. High, normal and low priorities have weights of 4, 2 and 1. The web panel and `--set-client-qos` configure the same setting. Existing bandwidth limits still apply.
-- **Recovery of trial settings** - the server journals the previous exit node configuration and per-client mask overrides before applying a trial. An unconfirmed change rolls back on timeout, graceful shutdown or the next startup after a crash. A concurrent CLI command leaves a live trial alone.
+- **Recovery of trial settings** - the server journals the previous exit node configuration and per-client mask overrides before applying a trial. An unconfirmed change rolls back on timeout, graceful shutdown or the next startup after a crash. A concurrent CLI command leaves a live trial alone. A file edited outside the trial is kept and never blocks startup.
 
 ### Fixed
 

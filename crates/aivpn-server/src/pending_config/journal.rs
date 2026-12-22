@@ -20,6 +20,14 @@ fn sidecar(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Журнал пробы, которую отменила внешняя правка. Имя не совпадает с SUFFIX,
+/// поэтому при запуске он не обрабатывается.
+fn superseded(path: &Path) -> PathBuf {
+    let mut name = sidecar(path).into_os_string();
+    name.push(".superseded");
+    PathBuf::from(name)
+}
+
 #[derive(Debug)]
 struct Owner(File);
 
@@ -155,10 +163,18 @@ pub(super) fn restore(path: &Path) -> io::Result<()> {
     if current != original {
         let digest = current.as_deref().map(hash);
         if digest != Some(record.candidate) && digest != record.previous {
-            return Err(io::Error::other(format!(
-                "Файл {} изменен вне пробной настройки, автоматический откат остановлен",
-                path.display()
-            )));
+            // Файл уже заменил администратор или CLI. Его значение важнее пробы.
+            // Незакрытый журнал запрещал бы запуск сервера и новые настройки.
+            let kept = superseded(path);
+            fs::rename(&journal, &kept)?;
+            crate::client_db::fsync_parent(path)?;
+            // При восстановлении на старте tracing еще не настроен.
+            eprintln!(
+                "Файл {} изменен вне пробной настройки и оставлен без отката. Прежний журнал: {}",
+                path.display(),
+                kept.display()
+            );
+            return Ok(());
         }
         match original {
             Some(content) => write(path, &content)?,
@@ -269,17 +285,42 @@ mod tests {
     }
 
     #[test]
-    fn external_change_is_not_overwritten_or_confirmed() {
+    fn external_change_is_kept_and_does_not_block_startup() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.json");
+        fs::write(&path, "before").unwrap();
         let manager = PendingConfigManager::new();
         apply(&manager, &path, "trial");
         fs::write(&path, "external").unwrap();
         assert!(manager.try_confirm("trial").is_err());
         drop(manager);
-        assert!(recover_trial(&path).is_err());
+        assert!(recover_trial(&path).unwrap());
         assert_eq!(fs::read(&path).unwrap(), b"external");
-        assert!(sidecar(&path).exists());
+        assert!(!sidecar(&path).exists());
+        assert!(superseded(&path).exists());
+        assert!(!recover_trial(&path).unwrap());
+    }
+
+    #[test]
+    fn external_mask_change_ends_the_trial_without_blocking_new_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let overrides = dir.path().join(".overrides");
+        fs::create_dir(&overrides).unwrap();
+        let mask = overrides.join("client.mask");
+        let manager = PendingConfigManager::new();
+        apply(&manager, &mask, "trial");
+        fs::write(&mask, "from-cli").unwrap();
+        let late = Instant::now() + PENDING_CONFIG_TIMEOUT;
+        let swept = manager.rollback_expired(late);
+        assert_eq!(swept.len(), 1);
+        assert!(swept[0].1.is_ok());
+        assert!(manager.rollback_expired(late).is_empty());
+        assert_eq!(fs::read(&mask).unwrap(), b"from-cli");
+        drop(swept);
+        apply(&manager, &mask, "next");
+        assert!(manager.confirm("next"));
+        recover_mask_trials(dir.path()).unwrap();
+        assert_eq!(fs::read(&mask).unwrap(), b"next");
     }
 
     #[test]
