@@ -39,6 +39,106 @@ fn key_files(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
 }
 
 #[test]
+fn cli_qos_updates_keep_unrelated_limits_and_allow_explicit_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("clients.json");
+    let config = dir.path().join("server.json");
+    std::fs::write(
+        &config,
+        json!({"clients_db":db, "mask_dir":dir.path().join("masks")}).to_string(),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let output = command()
+            .current_dir(dir.path())
+            .arg("--config")
+            .arg(&config)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let data: Value = serde_json::from_slice(&std::fs::read(&db).unwrap()).unwrap();
+        data["clients"][0]["qos"].clone()
+    };
+    run(&["--add-client", "example"]);
+    run(&[
+        "--set-client-qos",
+        "example",
+        "--bw-down",
+        "5M",
+        "--priority",
+        "2",
+        "--dscp",
+        "AF11",
+    ]);
+    assert_eq!(
+        run(&["--set-client-qos", "example", "--bw-up", "512K"]),
+        json!({
+            "bandwidth_limit_up":512000, "bandwidth_limit_down":5000000, "priority":2, "dscp_class":10
+        })
+    );
+    assert_eq!(
+        run(&[
+            "--set-client-qos",
+            "example",
+            "--bw-up",
+            "0",
+            "--dscp",
+            "off"
+        ]),
+        json!({"bandwidth_limit_down":5000000, "priority":2})
+    );
+}
+
+#[test]
+fn both_enrollment_modes_commit_the_requested_role_or_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("clients.json");
+    let config = dir.path().join("server.json");
+    std::fs::write(
+        &config,
+        json!({"clients_db":db, "mask_dir":dir.path().join("masks")}).to_string(),
+    )
+    .unwrap();
+    let device = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+    for (flag, name, role) in [
+        ("--add-client", "ordinary", "admin"),
+        ("--add-client-one-time", "once", "viewer"),
+    ] {
+        let run = |client: &str, role: &str, bind: bool| {
+            let mut cmd = command();
+            cmd.current_dir(dir.path())
+                .arg("--config")
+                .arg(&config)
+                .args([flag, client, "--role", role]);
+            if bind {
+                cmd.args(["--device-pubkey", &device]);
+            }
+            cmd.output().unwrap().status.success()
+        };
+        assert!(run(name, role, true));
+        let before = std::fs::read(&db).unwrap();
+        let data: Value = serde_json::from_slice(&before).unwrap();
+        let client = data["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap();
+        assert_eq!(client["role"], role);
+        assert!(client["device_pubkey"].is_string());
+        assert_eq!(
+            client["one_time"].as_bool().unwrap_or(false),
+            flag == "--add-client-one-time"
+        );
+        assert!(!run("missing-device", role, false));
+        assert!(!run("bad-role", "unknown", true));
+        assert!(!run(name, "user", true));
+        assert!(std::fs::read(&db).unwrap() == before);
+    }
+}
+
+#[test]
 fn file_and_env_startup_apply_paths_before_database_and_key_reads() {
     let root = tempfile::tempdir().unwrap();
     let (key, signing) = key_files(root.path());

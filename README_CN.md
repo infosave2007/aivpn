@@ -34,9 +34,9 @@ crates/aivpn-common/     — 共享加密、协议、掩码配置（无 I/O）
 crates/aivpn-server/     — 仅 Linux VPN 网关和管理 CLI
 crates/aivpn-client/     — 跨平台 VPN 客户端（Linux / macOS / Windows）
 crates/aivpn-android-core/ — Android JNI 桥接（Rust → Kotlin via C FFI）
-crates/aivpn-ios-core/   — iOS Rust 静态库（C FFI），链接至 PacketTunnelProvider
+crates/aivpn-ios-core/   - iOS 应用与 PacketTunnelProvider 共用的 Rust 库和 C ABI
 crates/aivpn-windows/    — Windows GUI（egui/eframe 0.31，包含命令行和服务模式）
-crates/aivpn-linux/      — Linux GUI（iced 0.13，封装 aivpn-client 子进程）
+crates/aivpn-linux/      - Linux GUI（Iced 0.14），以 CLI 模式启动同一可执行文件
 platforms/android/       — Android Kotlin 应用（MVVM：MainViewModel + RecyclerView）
 platforms/ios/           — iOS SwiftUI 应用 + NetworkExtension PacketTunnelProvider
 platforms/macos/         — macOS SwiftUI 菜单栏应用 + 特权辅助守护程序

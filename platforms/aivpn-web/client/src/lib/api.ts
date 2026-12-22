@@ -149,7 +149,8 @@ async function apiVoid(path: string, options: RequestInit = {}): Promise<void> {
 export interface ClientQos {
   bandwidth_limit_up?: number;
   bandwidth_limit_down?: number;
-  dscp_class?: string;
+  dscp_class?: number;
+  priority?: number;
 }
 
 /** Per-client role in the pool/admin control-channel (NOT the web-panel login
@@ -167,7 +168,7 @@ export interface Client {
   vpn_ip: string;
   created_at: string;
   expires_at?: string | null;
-  qos?: ClientQos;
+  qos?: ClientQos | null;
   /** Optional for backward compatibility with older daemon builds that
    *  predate role assignment — treat a missing value as 'user' in the UI. */
   role?: ClientRole;
@@ -354,9 +355,7 @@ export const clients = {
   async delete(id: string): Promise<void> {
     await apiVoid(`/api/v1/clients/${id}`, { method: 'DELETE' });
   },
-  /** Admin-only: tombstone the client and force-disconnect any active
-   *  session. Distinct from delete() — the daemon retains a revocation
-   *  record instead of removing the client outright. Irreversible. */
+  /** После записи отзыва шлюз сразу закрывает активные сессии клиента. */
   async revoke(id: string): Promise<void> {
     await apiVoid(`/api/v1/clients/${id}/revoke`, { method: 'POST' });
   },

@@ -65,6 +65,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     // Pool re-home healing: the address the tunnel settings were applied with,
     // the parameters needed to rebuild them, and the watcher that polls the
     // Rust core for a server-assigned IP differing from the connection-key IP.
+    #if PROFILE_EDITOR
+    private var profileIdentity: String?
+    #endif
     private var appliedVpnIP: String = ""
     private var appliedNetwork: NetworkAssignment?
     private var applyingNetwork = false
@@ -245,7 +248,24 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         // one-line addition rather than a new FFI parameter.
         let maskVerifyMode = cfg["mask_verify_mode"] as? String ?? ""
 
-        guard let remoteAddress = DomainExclusions.remoteAddress(key.serverHost) else {
+        #if PROFILE_EDITOR
+        let plan: [String: Any]
+        do {
+            plan = try ProfileBridge.send("read", key: keyStr)
+        } catch {
+            completionHandler(makeError("Не удалось проверить сохраненный профиль"))
+            return
+        }
+        profileIdentity = plan["identity"] as? String
+        let hasProfile = profileIdentity != nil
+        let mode = (plan["options"] as? [String: Any])?["mode"] as? String
+        // Адрес документации используется только как метка NetworkExtension.
+        // Фактический адрес прямого соединения разрешает ядро при попытке.
+        let address = (mode == "alt" || mode == "auto") ? "192.0.2.1" : DomainExclusions.remoteAddress(key.serverHost)
+        #else
+        let address = DomainExclusions.remoteAddress(key.serverHost)
+        #endif
+        guard let remoteAddress = address else {
             completionHandler(makeError("Cannot resolve the VPN server address"))
             return
         }
@@ -448,7 +468,18 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 if persistedStreak > 0 {
                     aivpn_seed_handshake_fail_streak(UInt32(clamping: persistedStreak))
                 }
+                #if PROFILE_EDITOR
+                var firstAttempt = true
+                #endif
                 while true {
+                #if PROFILE_EDITOR
+                if hasProfile {
+                    do {
+                        _ = try ProfileBridge.send(firstAttempt ? "first" : "retry", key: keyStr)
+                        firstAttempt = false
+                    } catch { break }
+                }
+                #endif
                 let attemptStart = Date()
                 // Run the tunnel; withUnsafeBufferPointer closures end before zeroing.
                 sKeyArr.withUnsafeBufferPointer { sKeyPtr in
@@ -555,13 +586,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.appGroupDefaults?.set(Int(streak), forKey: self.failStreakKey)
                 // User/OS-initiated stop: exit the loop immediately, no retry.
                 if self.isStopped { break }
-                // Terminal authenticated refusal (HandshakeReject): the server
-                // has already verified this peer's PSK proof and refused for a
-                // reason retrying can never fix (one-time key already used /
-                // expired / disabled — see aivpn_get_handshake_reject_reason()).
-                // Stop the reconnect loop immediately, same as a user stop,
-                // instead of burning the backoff budget hammering a refusal
-                // that will repeat identically on every attempt.
+                // Окончательный отказ требует ручного подключения.
                 if aivpn_handshake_was_rejected() != 0 {
                     self.appGroupDefaults?.set(Int(aivpn_get_handshake_reject_reason()), forKey: "tunnel_handshake_reject_reason")
                     self.appGroupDefaults?.synchronize()
@@ -576,11 +601,13 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                    Date().timeIntervalSince(attemptStart) > 60 {
                     attempt = 0
                 }
+                let accessDelay = TimeInterval(aivpn_access_retry_seconds())
+                if accessDelay > 0 { attempt = 0 }
                 guard attempt < backoffSeconds.count else {
                     os_log(.error, "aivpn: tunnel session failed after %d attempts — giving up", Int32(attempt + 1))
                     break
                 }
-                let backoff = backoffSeconds[attempt]
+                let backoff = max(accessDelay, backoffSeconds[attempt])
                 attempt += 1
                 os_log(.info, "aivpn: tunnel session ended — reconnect attempt %d in %.0f s", Int32(attempt), backoff)
                 // Sleep in short slices so a user stop aborts the wait fast.
@@ -640,6 +667,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                         self.makeError("tunnel exited after connecting"))
                 }
             }
+            #if PROFILE_EDITOR
+            if hasProfile { thread.stackSize = 8 * 1024 * 1024 }
+            #endif
             thread.name = "aivpn-rust-tunnel"
             thread.qualityOfService = .userInitiated
             self.rustThread = thread
@@ -727,7 +757,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             // same session scope as the byte counters, so the app's stopwatch
             // and traffic stats stay in sync across UI relaunch/jetsam.
             let since = (NSNumber(value: aivpn_get_connected_since_ms())).int64Value
-            let resp: [String: Any] = [
+            var resp: [String: Any] = [
                 "upload":          up,
                 "download":        down,
                 "connected_since": since,
@@ -759,6 +789,12 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 // calling aivpn_get_role() locally.
                 "role":            Int(aivpn_get_role()),
             ]
+            #if PROFILE_EDITOR
+            if let identity = profileIdentity, since > 0, profileDirect() != 0 {
+                resp["profileIdentity"] = identity
+                resp["tunnelIP"] = appliedVpnIP
+            }
+            #endif
             completionHandler?(serialize(resp))
 
         case "benchmark":
@@ -1067,6 +1103,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                     self.pathConfirmation = nil
                     if self.pathChanges.confirm(candidate) {
                         os_log(.info, "aivpn: confirmed underlying network change - restarting session")
+                        #if PROFILE_EDITOR
+                        profileNetworkChanged()
+                        #endif
                         aivpn_stop_tunnel()
                     }
                 }

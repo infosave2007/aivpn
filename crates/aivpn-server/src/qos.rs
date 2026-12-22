@@ -1,6 +1,11 @@
 //! Per-client QoS — userspace token bucket rate limiting and DSCP marking.
 
+mod scheduler;
 use dashmap::DashMap;
+pub(crate) use scheduler::Scheduler;
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -14,7 +19,7 @@ pub struct ClientQos {
     /// DSCP value 0–63 applied to outgoing TUN packets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dscp_class: Option<u8>,
-    /// Priority hint: 0 = default, 1 = high, 2 = low.
+    /// Класс планировщика TUN. Обычный (0), высокий (1), низкий (2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<u8>,
 }
@@ -60,6 +65,8 @@ struct ClientBuckets {
 /// Thread-safe QoS enforcer, shared across gateway tasks.
 #[derive(Clone)]
 pub struct QosEnforcer {
+    enabled: Arc<AtomicBool>,
+    weights: Arc<parking_lot::RwLock<HashMap<Ipv4Addr, usize>>>,
     buckets: Arc<DashMap<String, parking_lot::Mutex<ClientBuckets>>>,
 }
 
@@ -67,6 +74,8 @@ impl QosEnforcer {
     pub fn new() -> Self {
         Self {
             buckets: Arc::new(DashMap::new()),
+            weights: Arc::default(),
+            enabled: Arc::default(),
         }
     }
 
@@ -117,7 +126,18 @@ impl QosEnforcer {
         let clients = db.list_clients();
         let mut live: std::collections::HashSet<&str> =
             std::collections::HashSet::with_capacity(clients.len());
+        let mut weights = HashMap::new();
         for client in &clients {
+            if client.enabled && client.expires_at.is_none_or(|t| t > chrono::Utc::now()) {
+                let weight = match client.qos.as_ref().and_then(|q| q.priority) {
+                    Some(1) => Some(4),
+                    Some(2) => Some(1),
+                    _ => None,
+                };
+                if let Some(weight) = weight {
+                    weights.insert(client.vpn_ip, weight);
+                }
+            }
             live.insert(client.id.as_str());
             match client.qos {
                 Some(ref qos) => self.set_client(&client.id, qos),
@@ -125,6 +145,18 @@ impl QosEnforcer {
             }
         }
         self.buckets.retain(|id, _| live.contains(id.as_str()));
+        let mut current = self.weights.write();
+        *current = weights;
+        self.enabled.store(!current.is_empty(), Ordering::Release);
+    }
+
+    pub(crate) fn priorities_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    fn weight(&self, ip: Option<Ipv4Addr>) -> usize {
+        ip.and_then(|ip| self.weights.read().get(&ip).copied())
+            .unwrap_or(2)
     }
 
     /// Returns `true` if the packet should be forwarded (upstream: client→server).
@@ -224,6 +256,10 @@ pub fn parse_bandwidth(s: &str) -> Option<u64> {
     };
     let rate = num.parse::<f64>().ok()? * mul as f64;
     if !rate.is_finite() || rate < 0.0 || rate >= u64::MAX as f64 {
+        return None;
+    }
+    // Ноль отключает ограничение. Не превращаем малый ненулевой лимит в безлимит.
+    if rate > 0.0 && rate < 1.0 {
         return None;
     }
     Some(rate as u64)
@@ -349,6 +385,7 @@ mod tests {
             &alice.id,
             ClientQos {
                 bandwidth_limit_up: Some(1_000_000),
+                priority: Some(1),
                 dscp_class: Some(46),
                 ..Default::default()
             },
@@ -357,6 +394,9 @@ mod tests {
 
         let enforcer = QosEnforcer::new();
         enforcer.sync_from_db(&db);
+        assert!(enforcer.priorities_enabled());
+        assert_eq!(enforcer.weight(Some(alice.vpn_ip)), 4);
+        assert_eq!(enforcer.weight(Some(bob.vpn_ip)), 2);
         assert_eq!(enforcer.get_dscp(&alice.id), Some(46));
         assert_eq!(enforcer.get_dscp(&bob.id), None);
 
@@ -371,12 +411,17 @@ mod tests {
         .unwrap();
         db.remove_client(&bob.id).unwrap();
         enforcer.sync_from_db(&db);
+        assert!(!enforcer.priorities_enabled());
+        assert_eq!(enforcer.weight(Some(alice.vpn_ip)), 2);
         assert_eq!(enforcer.get_dscp(&alice.id), None);
         assert!(enforcer.buckets.get(&bob.id).is_none());
     }
 
     #[test]
     fn parse_bandwidth_units() {
+        assert_eq!(parse_bandwidth("0.5"), None);
+        assert_eq!(parse_bandwidth("0"), Some(0));
+        assert_eq!(parse_bandwidth("0.5K"), Some(500));
         assert_eq!(parse_bandwidth("10M"), Some(10_000_000));
         assert_eq!(parse_bandwidth("500K"), Some(500_000));
         assert_eq!(parse_bandwidth("1G"), Some(1_000_000_000));

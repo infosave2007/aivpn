@@ -2,6 +2,11 @@ import XCTest
 @testable import DeviceIdentity
 
 final class DomainExclusionTests: XCTestCase {
+    func testInvalidDomainsDoNotConsumeLookupBudget() {
+        let names = (0..<64).map { "bad/\($0)" } + ["valid.example"]
+        XCTAssertEqual(DomainExclusions.routes(names) { _ in ["192.0.2.1"] }, ["192.0.2.1/32"])
+    }
+
     func testDomainValidationAndBothAddressFamilies() {
         XCTAssertTrue(DomainExclusions.validDomain("example.com"))
         for invalid in ["", ".example.com", "example..com", "https://example.com", "-bad.com", "bad-.com"] {

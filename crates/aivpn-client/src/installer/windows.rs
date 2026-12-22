@@ -9,7 +9,7 @@ use std::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
-    process::{Command, Stdio},
+    process::Stdio,
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -274,9 +274,8 @@ pub(super) fn install(action: &str, routing: bool, expected: Option<&str>) -> io
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>(),
     );
-    use std::os::windows::process::CommandExt;
     let shell = powershell()?;
-    let mut child = Command::new(&shell)
+    let mut child = crate::windows_command::without_console(&shell)
         .envs(environment()?)
         .current_dir(
             shell
@@ -292,7 +291,6 @@ pub(super) fn install(action: &str, routing: bool, expected: Option<&str>) -> io
             &encoded,
         ])
         .stdin(Stdio::piped())
-        .creation_flags(0x08000000)
         .spawn()?;
     let mut input = child
         .stdin

@@ -55,6 +55,9 @@ pub trait PlatformIo: Send + 'static {
     /// been requested (the run loop re-checks immediately before calling).
     fn notify_ready(&self, host: &str);
 
+    /// Один раз за сеанс, после первого проверенного входящего пакета.
+    fn verified_downlink(&self) {}
+
     /// Hand the app the latest recording-related control message from the
     /// server. Each platform stores it in its own static, with its own
     /// take-once / sequence-counter semantics.

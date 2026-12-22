@@ -56,7 +56,10 @@ fn main() {
     // and the icon if present.
     // Icon lives in the shared brand folder (single source of truth across all
     // clients): repo-root assets/brand/win/aivpn.ico, i.e. ../../ from this crate.
-    let icon_path = PathBuf::from("../../assets/brand/win/aivpn.ico")
+    let icon_path = PathBuf::from(file!())
+        .parent()
+        .unwrap()
+        .join("../../assets/brand/win/aivpn.ico")
         .canonicalize()
         .ok();
     // Escape backslashes in paths for the RC file format (Windows paths contain '\')

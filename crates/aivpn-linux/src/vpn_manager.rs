@@ -275,6 +275,9 @@ pub fn build_client_command(
     let mut cmd = tokio::process::Command::new(binary);
     cmd.arg("cli");
     cmd.env_remove("AIVPN_ADMIN_LISTEN");
+    // У каждого профиля свои настройки. Окружение GUI не должно подменять выбор.
+    cmd.env_remove("AIVPN_TRANSPORT");
+    cmd.env_remove("AIVPN_TRANSPORT_PARAMS");
     // Ensure the VPN client is killed if this GUI process exits
     // (e.g. Quit from the tray). Without this, dropping the Child
     // on shutdown leaves aivpn-client orphaned with the tunnel up.
@@ -381,6 +384,7 @@ pub fn parse_status_line(l: &str) -> Option<VpnStatus> {
                 "one_time_used" => "server: one-time key already used",
                 "expired" => "server: client expired",
                 "disabled" => "server: client disabled",
+                "revoked" => "server: access revoked",
                 "certificate" => "server: mTLS certificate rejected",
                 _ => "server: connection refused",
             };

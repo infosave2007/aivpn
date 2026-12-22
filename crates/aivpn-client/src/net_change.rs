@@ -2,6 +2,8 @@
 //! Локальный адрес определяется без отправки пакетов. Запасной интерфейс,
 //! обновление DHCP и создание TUN сами по себе не требуют новой сессии.
 
+pub(crate) mod physical;
+
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -69,12 +71,20 @@ impl EndpointRoute {
 
 /// connect у UDP-сокета выбирает маршрут, но не отправляет датаграмму.
 pub(crate) fn source_address(peer: SocketAddr) -> Option<IpAddr> {
+    route_source(peer, |_| Some(()))
+}
+
+fn route_source(
+    peer: SocketAddr,
+    prepare: impl FnOnce(&std::net::UdpSocket) -> Option<()>,
+) -> Option<IpAddr> {
     let bind = if peer.is_ipv4() {
         "0.0.0.0:0"
     } else {
         "[::]:0"
     };
     let socket = std::net::UdpSocket::bind(bind).ok()?;
+    prepare(&socket)?;
     socket.connect(peer).ok()?;
     Some(socket.local_addr().ok()?.ip())
 }
@@ -249,6 +259,10 @@ mod linux_impl {
     /// spawned once by `spawn()`, while the TUN itself is recreated — under a
     /// fresh random name, hence a fresh index — on every reconnect.
     static OWN_TUN_IFINDEX: AtomicU32 = AtomicU32::new(0);
+
+    pub(super) fn own_ifindex() -> u32 {
+        OWN_TUN_IFINDEX.load(Ordering::Relaxed)
+    }
 
     pub fn set_own_tun_ifindex(ifindex: u32) {
         OWN_TUN_IFINDEX.store(ifindex, Ordering::Relaxed);

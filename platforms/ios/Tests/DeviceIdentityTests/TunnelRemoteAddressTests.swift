@@ -22,7 +22,7 @@ final class TunnelRemoteAddressTests: XCTestCase {
     }
 
     func testLocalAndAbsoluteHostnamesKeepTheirResolverSemantics() {
-        for host in ["vpn", "vpn.example.com."] {
+        for host in ["vpn", "vpn.example.com.", "VPN.Example.COM", "Gateway.EXAMPLE."] {
             XCTAssertEqual(DomainExclusions.remoteAddress(host, resolver: { requested in
                 XCTAssertEqual(requested, host)
                 return ["203.0.113.9"]

@@ -1496,8 +1496,7 @@ impl super::Gateway {
         // scheduled anti-entropy tick. See `force_disconnect_client`
         // / `trigger_priority_pool_beacon`'s doc comments.
         if let Some(client_id) = revoke_id.filter(|_| status == 204) {
-            self.force_disconnect_client(&client_id).await;
-            self.trigger_priority_pool_beacon();
+            self.finish_revocation(&client_id).await;
         }
 
         let resp = ControlPayload::MgmtResponse {
@@ -1685,7 +1684,6 @@ impl super::Gateway {
                     hash_addr(&client_addr),
                     reason
                 );
-                self.flush_session_traffic(session);
                 // Close session and stop active recording if any
                 let session_id = session.lock().session_id;
                 self.remove_session_and_state(&session_id);

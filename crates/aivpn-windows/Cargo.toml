@@ -1,4 +1,5 @@
 [package]
+autobins = false
 name = "aivpn-windows"
 version.workspace = true
 edition.workspace = true
@@ -9,6 +10,9 @@ build = "build.rs"
 
 [[bin]]
 name = "aivpn"
+path = "src/bin.rs"
+
+[lib]
 path = "src/main.rs"
 
 [features]

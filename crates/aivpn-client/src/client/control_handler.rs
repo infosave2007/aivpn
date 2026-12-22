@@ -917,6 +917,25 @@ impl super::AivpnClient {
                 // ServerHello или ratchet не создают новое событие connected.
                 self.send_mask_state_offer().await?;
                 if !self.ever_connected.swap(true, Ordering::Relaxed) {
+                    if let Some(factory) = self
+                        .config
+                        .transport
+                        .as_ref()
+                        .and_then(|cfg| self.transport_registry.get(cfg.name()))
+                    {
+                        factory.confirmed();
+                    } else if self.config.transport.is_none()
+                        && self.config.proxy_listen.is_none()
+                        && !self.config.control_only
+                    {
+                        if let Some(task) = self
+                            .direct_observer
+                            .as_ref()
+                            .and_then(|factory| factory.direct_session(self.tunnel.name()))
+                        {
+                            self.direct_task = Some(super::AbortOnDrop(tokio::spawn(task)));
+                        }
+                    }
                     if self.config.proxy_listen.is_none() && !self.config.control_only {
                         if let Some(gate) = &self.dns_proxy_gate {
                             gate.set_tunnel(self.tunnel.name());
@@ -936,6 +955,7 @@ impl super::AivpnClient {
             }
             ControlPayload::Shutdown { reason } => {
                 info!("Server requested shutdown (reason: {})", reason);
+                self.access_paused = reason == aivpn_common::protocol::LEGACY_ACCESS_SHUTDOWN;
                 self.disconnect().await;
                 return Err(Error::Session(format!("server shutdown: {}", reason)));
             }
@@ -1093,6 +1113,11 @@ impl super::AivpnClient {
                     ControlPayload::HandshakeReject { reason } => reason,
                     _ => aivpn_common::protocol::CERTIFICATE_REJECT_REASON,
                 };
+                if reason == aivpn_common::protocol::DISABLED_REJECT_REASON {
+                    self.access_paused = true;
+                    self.disconnect().await;
+                    return Err(Error::Session("client temporarily disabled".into()));
+                }
                 // Authenticated (PSK-proven) terminal refusal — see the
                 // doc comment on `ControlPayload::HandshakeReject` in
                 // aivpn-common. Log the reason, surface it on stdout as a

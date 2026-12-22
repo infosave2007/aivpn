@@ -21,6 +21,14 @@ final class NetworkAssignmentTests: XCTestCase {
     }
 
     func testInvalidNegotiatedSettingsAreRejected() {
+        for address in ["0:0:0:0:0:0:0:0", "0:0:0:0:0:0:0:1", "ff01::2"] {
+            XCTAssertFalse(NetworkAssignment(clientIp: "10.0.0.2", serverVpnIp: "10.0.0.1",
+                prefixLen: 24, mtu: 1280, ipv6Address: address, ipv6PrefixLen: 64).isValid)
+        }
+        for address in ["10.0.0.0", "10.0.0.255", "10.0.0.1", "10.1.0.2", "10.0.0.+2", "10.0.0.002"] {
+            XCTAssertFalse(NetworkAssignment(clientIp: address, serverVpnIp: "10.0.0.1",
+                prefixLen: 24, mtu: 1280, ipv6Address: nil, ipv6PrefixLen: nil).isValid, address)
+        }
         for assignment in [
             NetworkAssignment(clientIp: "10.0.0.2", serverVpnIp: "10.0.0.1", prefixLen: 24, mtu: 1346, ipv6Address: "not:ipv6", ipv6PrefixLen: 64),
             NetworkAssignment(clientIp: "10.0.0.2", serverVpnIp: "10.0.0.1", prefixLen: 0, mtu: 1346, ipv6Address: nil, ipv6PrefixLen: nil),

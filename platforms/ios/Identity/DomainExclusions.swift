@@ -27,13 +27,14 @@ enum DomainExclusions {
         let labels = value.split(separator: ".", omittingEmptySubsequences: false)
         return labels.count >= minimumLabels && labels.allSatisfy { label in
             !label.isEmpty && label.utf8.count <= 63 && label.first != "-" && label.last != "-" &&
-                label.utf8.allSatisfy { (48...57).contains($0) || (97...122).contains($0) || $0 == 45 }
+                label.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) ||
+                    (97...122).contains($0) || $0 == 45 }
         }
     }
 
     static func routes(_ domains: [String], timeout: TimeInterval = 5,
                        resolver: @escaping @Sendable (String) -> [String] = { resolve($0) }) -> [String] {
-        let names = Set(domains.map { $0.lowercased() }).sorted().prefix(64).filter { validDomain($0) }
+        let names = Array(Set(domains.map { $0.lowercased() }.filter(validDomain)).sorted().prefix(64))
         return addresses(names, timeout: timeout, resolver: resolver).compactMap { address in
             let cidr = "\(address)/\(address.contains(":") ? 128 : 32)"
             return CIDRRoute(cidr) == nil ? nil : cidr

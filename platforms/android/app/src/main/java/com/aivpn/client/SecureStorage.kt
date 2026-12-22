@@ -303,6 +303,10 @@ object SecureStorage {
     )
 
     fun saveProfiles(context: Context, profiles: List<ConnectionProfile>) {
+        saveString(context, "profiles", encodeProfiles(profiles))
+    }
+
+    internal fun encodeProfiles(profiles: List<ConnectionProfile>): String {
         val arr = JSONArray()
         for (p in profiles) {
             arr.put(JSONObject().apply {
@@ -320,7 +324,7 @@ object SecureStorage {
                 }
             })
         }
-        saveString(context, "profiles", arr.toString())
+        return arr.toString()
     }
 
     fun loadProfiles(context: Context): List<ConnectionProfile> {

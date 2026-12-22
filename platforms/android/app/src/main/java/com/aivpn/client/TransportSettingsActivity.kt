@@ -53,6 +53,10 @@ class TransportSettingsActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        packagedTransport?.let {
+            it.settings(this)
+            return
+        }
         val desc = loadTransportDescriptor(this)
         if (desc == null) {
             // Public build: nothing to configure — never show an empty screen.

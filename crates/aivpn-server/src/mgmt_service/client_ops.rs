@@ -20,9 +20,7 @@ pub struct AddClientArgs {
     pub one_time: bool,
     pub expires_at: Option<DateTime<Utc>>,
     pub role: ClientRole,
-    /// Not exposed over the REST wire today (kept `None` by
-    /// `management_api.rs`'s `add_client` handler to preserve the existing
-    /// `AddClientRequest` JSON shape) — available for the P1.2 tunnel path.
+    /// REST и управление через туннель сохраняют лимиты вместе с клиентом.
     pub qos: Option<crate::qos::ClientQos>,
 }
 
@@ -43,8 +41,23 @@ pub struct UpdateClientArgs {
 }
 
 fn client_name_valid(name: &str) -> Result<(), MgmtError> {
-    if name.is_empty() || name.len() > 64 {
-        return Err(MgmtError::BadRequest("name must be 1–64 characters".into()));
+    if name.trim().is_empty() || name.chars().nth(64).is_some() {
+        return Err(MgmtError::BadRequest("name must be 1-64 characters".into()));
+    }
+    Ok(())
+}
+
+fn validate_qos(qos: Option<&crate::qos::ClientQos>) -> Result<(), MgmtError> {
+    if qos.and_then(|q| q.priority).is_some_and(|p| p > 2) {
+        return Err(MgmtError::BadRequest(
+            "priority must be in range 0-2".into(),
+        ));
+    }
+    if qos
+        .and_then(|q| q.dscp_class)
+        .is_some_and(|value| value > 63)
+    {
+        return Err(MgmtError::BadRequest("DSCP must be in range 0-63".into()));
     }
     Ok(())
 }
@@ -59,11 +72,13 @@ pub fn list_clients(ctx: &MgmtCtx) -> Vec<ClientView> {
 /// Создает клиента со всеми параметрами в одной записи базы.
 pub fn add_client(ctx: &MgmtCtx, args: AddClientArgs) -> Result<ClientView, MgmtError> {
     client_name_valid(&args.name)?;
+    validate_qos(args.qos.as_ref())?;
 
     let result = ctx.db.add_client_with_options(
         &args.name,
         crate::client_db::CreateClientOptions {
             one_time: args.one_time,
+            device_pubkey: None,
             expires_at: args.expires_at,
             role: args.role,
             qos: args.qos,
@@ -95,6 +110,7 @@ pub fn update_client(
     if let Some(ref name) = args.name {
         client_name_valid(name)?;
     }
+    validate_qos(args.qos.as_ref().and_then(Option::as_ref))?;
     let params = UpdateClientParams {
         name: args.name,
         enabled: args.enabled,
@@ -139,28 +155,8 @@ pub fn remove_client(ctx: &MgmtCtx, id: &str) -> Result<(), MgmtError> {
 /// is distinguishable from a plain `DELETE` in the audit trail and can carry
 /// its own side effects.
 ///
-/// **This function is the DB-tombstone + audit half only.** The two other
-/// admin-revoke side effects the design calls for — (a) immediately
-/// force-disconnecting any live session for `id` on this node, and (b)
-/// triggering a high-priority pool beacon so peers converge fast — need a
-/// `Gateway`/`SessionManager`/`PoolDialer` handle this axum-free,
-/// gateway-unaware module deliberately never holds (see the module-level
-/// doc comment). Callers that DO have one perform those side effects
-/// themselves right after a successful `revoke()` call:
-///   - the in-tunnel path: `gateway.rs`'s `MgmtRequest` handling, which
-///     calls `Gateway::force_disconnect_client` + a `PoolDialer::broadcast`
-///     priority beacon (both immediate — the gateway holds a live
-///     `SessionManager`/`PoolDialer`);
-///   - the REST path (`management_api.rs`): `ApiState` carries no
-///     `Gateway`/`SessionManager`/`PoolDialer` handle (it's constructed
-///     independently of the gateway in `main.rs`, wired only to
-///     `ClientDatabase`/`AuditLogger`/etc.), so a REST-triggered revoke
-///     relies on the gateway's existing periodic revocation sweep
-///     (`gateway.rs`, ~5s cleanup-task cadence) to tear down any live
-///     session — that sweep now also sends `Shutdown{reason:4}` before
-///     `remove_session` (P1.3), and on the next scheduled pool anti-entropy
-///     beacon/tick for peer convergence. Both still happen, just not
-///     synchronously with the REST call returning.
+/// Здесь меняется только база и журнал. После успешного отзыва шлюз
+/// отключает клиента и уведомляет пул через Gateway::finish_revocation.
 pub fn revoke(ctx: &MgmtCtx, id: &str) -> Result<(), MgmtError> {
     tombstone(ctx, id, "ClientRevoke")
 }

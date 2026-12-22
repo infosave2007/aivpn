@@ -521,17 +521,9 @@ fn client_config_for_attempt(
         options.polymorphic_mask.then_some(preferred).flatten(),
         &mask,
     );
-    let mut network: aivpn_common::network_config::ClientNetworkConfig =
-        if let Some(network) = value.get("n").filter(|network| !network.is_null()) {
-            serde_json::from_value(network.clone())
-                .map_err(|_| io::Error::other("Некорректные параметры сети профиля"))?
-        } else {
-            let client_ip = value["i"]
-                .as_str()
-                .and_then(|address| address.parse().ok())
-                .ok_or_else(|| io::Error::other("В профиле нет IPv4 клиента"))?;
-            aivpn_common::network_config::ClientNetworkConfig::from_legacy_address(client_ip)
-        };
+    let mut network = aivpn_common::network_config::ClientNetworkConfig::from_profile(value)
+        .map_err(|_| io::Error::other("Некорректные параметры сети профиля"))?
+        .ok_or_else(|| io::Error::other("В профиле нет IPv4 клиента"))?;
     network
         .validate()
         .map_err(|_| io::Error::other("Некорректные параметры сети профиля"))?;

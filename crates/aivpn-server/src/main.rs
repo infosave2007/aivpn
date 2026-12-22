@@ -225,6 +225,12 @@ async fn main() {
             continue;
         }
         // Повторное чтение под DB guard и config shared. Это и есть снимок.
+        if let Some(path) = config_for_lock.as_deref() {
+            aivpn_server::pending_config::recover_trial(Path::new(path)).unwrap_or_else(|error| {
+                eprintln!("Не удалось вернуть подтвержденную конфигурацию: {error}");
+                std::process::exit(1);
+            });
+        }
         let refreshed = load_effective();
         if refreshed.0.clients_db != database_path {
             drop(config_lock);
@@ -277,6 +283,14 @@ async fn main() {
                 eprintln!("Не удалось завершить прерванное восстановление: {error}");
                 std::process::exit(1);
             }
+        }
+        // CLI с отдельной базой может не иметь доступа к системным маскам.
+        // Восстанавливаем только каталог, для которого взяли блокировку.
+        if let Some(dir) = readable_masks {
+            aivpn_server::pending_config::recover_mask_trials(dir).unwrap_or_else(|error| {
+                eprintln!("Не удалось вернуть настройки клиентов: {error}");
+                std::process::exit(1);
+            });
         }
         break (
             refreshed.0,

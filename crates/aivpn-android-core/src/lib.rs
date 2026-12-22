@@ -448,7 +448,6 @@ pub extern "system" fn Java_com_aivpn_client_AivpnJni_runTunnel<'local>(
         Err(e) => return make_str(&mut env, &format!("global_ref: {e}")),
     };
 
-    // ── Run on a current-thread tokio runtime (we ARE an IO thread already) ──
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -457,36 +456,45 @@ pub extern "system" fn Java_com_aivpn_client_AivpnJni_runTunnel<'local>(
         Err(e) => return make_str(&mut env, &format!("tokio runtime: {e}")),
     };
 
-    // Catch any panic in the tunnel/decode path so it cannot unwind across the
-    // extern "system" JNI boundary and abort the entire Android app process — a
-    // single malformed control message must fail only this one connection.
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rt.block_on(run_tunnel_android(
-            vm,
-            vpn_global,
-            tun_fd,
-            host,
-            server_port as u16,
-            key_bytes,
-            psk,
-            mtls_cert,
-            DEFAULT_MDH_LEN,
-            adaptive_level.clamp(0, 3) as u8,
-            static_privkey,
-            preferred_mask,
-            server_signing_key,
-            mask_operator_pubkey,
-            mask_verify_mode,
-            polymorphic_base,
-            share_mask_feedback,
-            receive_mask_hints,
-            country_code,
-            prior_outcomes_json,
-            cached_descriptors_json,
-            transport_name,
-            transport_params_json,
-        ))
-    }));
+    // Android дает Java-потоку небольшой стек. Вложенное открытие транспорта
+    // и криптография должны выполняться на стеке известного размера.
+    let worker = std::thread::Builder::new()
+        .name("aivpn-tunnel".to_owned())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let result = rt.block_on(run_tunnel_android(
+                vm,
+                vpn_global,
+                tun_fd,
+                host,
+                server_port as u16,
+                key_bytes,
+                psk,
+                mtls_cert,
+                DEFAULT_MDH_LEN,
+                adaptive_level.clamp(0, 3) as u8,
+                static_privkey,
+                preferred_mask,
+                server_signing_key,
+                mask_operator_pubkey,
+                mask_verify_mode,
+                polymorphic_base,
+                share_mask_feedback,
+                receive_mask_hints,
+                country_code,
+                prior_outcomes_json,
+                cached_descriptors_json,
+                transport_name,
+                transport_params_json,
+            ));
+            // Системный DNS может завершиться позже отмененной попытки.
+            rt.shutdown_timeout(std::time::Duration::from_millis(100));
+            result
+        });
+    let outcome = match worker {
+        Ok(worker) => worker.join(),
+        Err(error) => Ok(Err(aivpn_common::Error::Io(error))),
+    };
 
     // Zero sensitive key material after use so it does not linger in heap memory.
     let mut key_bytes_z = key_bytes;
@@ -500,6 +508,20 @@ pub extern "system" fn Java_com_aivpn_client_AivpnJni_runTunnel<'local>(
 
     match outcome {
         Ok(Ok(())) => make_str(&mut env, ""),
+        Ok(Err(aivpn_common::Error::Io(ref e)))
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::AddrNotAvailable
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
+            ) =>
+        {
+            make_str(&mut env, &format!("PATH:{e}"))
+        }
         Ok(Err(e)) => make_str(&mut env, &e.to_string()),
         Err(_) => make_str(&mut env, "internal error: tunnel panicked (caught)"),
     }
@@ -510,9 +532,15 @@ pub extern "system" fn Java_com_aivpn_client_AivpnJni_runTunnel<'local>(
 // and the tunnel loop exits immediately.
 // ──────────────────────────────────────────────────────────
 
+fn stop_generation() -> &'static tokio::sync::watch::Sender<u64> {
+    static STOP: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+    STOP.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_aivpn_client_AivpnJni_stopTunnel(_env: JNIEnv, _class: JClass) {
     stop_active_tunnel();
+    stop_generation().send_modify(|n| *n = n.wrapping_add(1));
 }
 
 // clearPendingStop — called by the Kotlin restartJob right before launching a
@@ -556,6 +584,18 @@ pub extern "system" fn Java_com_aivpn_client_AivpnJni_getUploadBytes(
     _class: JClass,
 ) -> jlong {
     get_active_upload_bytes() as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aivpn_client_AivpnJni_hasVerifiedDownlink(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jni::sys::jboolean {
+    aivpn_common::mobile_tunnel::ACTIVE_SESSION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.verified_downlink.load(Ordering::Relaxed)) as jni::sys::jboolean
 }
 
 #[no_mangle]
@@ -611,15 +651,27 @@ pub extern "system" fn Java_com_aivpn_client_AivpnJni_certRejected(
     CERT_REJECTED.swap(false, Ordering::Relaxed) as jni::sys::jboolean
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_aivpn_client_AivpnJni_accessRetrySeconds(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    if android_tunnel::ACCESS_PAUSED.load(Ordering::Relaxed) {
+        aivpn_common::protocol::ACCESS_RETRY_SECONDS as jint
+    } else {
+        0
+    }
+}
+
 /// Терминальная причина: 0 - общий отказ, 1 - использованный разовый ключ,
-/// 2 - истекший клиент, 3 - отключенный клиент, 4 - отклоненный сертификат.
+/// 2 - истекший клиент, 4 - отклоненный сертификат, 5 - отзыв доступа.
 /// Чтение сбрасывает флаг; -1 означает отсутствие нового отказа.
 #[no_mangle]
 pub extern "system" fn Java_com_aivpn_client_AivpnJni_handshakeRejectReason(
     _env: JNIEnv,
     _class: JClass,
 ) -> jint {
-    if HANDSHAKE_REJECTED.swap(false, Ordering::Relaxed) {
+    if HANDSHAKE_REJECTED.swap(false, Ordering::Acquire) {
         HANDSHAKE_REJECT_REASON.load(Ordering::Relaxed) as jint
     } else {
         -1

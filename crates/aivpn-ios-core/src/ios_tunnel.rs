@@ -50,6 +50,7 @@ unsafe impl Send for SendCtx {}
 /// out over the C callback, and recording feedback lands in the static +
 /// sequence counter Swift polls.
 struct IosPlatform {
+    attempt: Option<crate::Attempt>,
     on_ready: Option<OnReadyFn>,
     ctx: SendCtx,
 }
@@ -60,6 +61,15 @@ impl PlatformIo for IosPlatform {
             aivpn_common::transport::default_config_path(),
         )
         .map(|runtime| runtime.upload_shaping)
+    }
+
+    fn verified_downlink(&self) {
+        if let Some(attempt) = &self.attempt {
+            attempt.healthy.store(true, Ordering::Release);
+            if attempt.alternate {
+                attempt.factory.confirmed();
+            }
+        }
     }
 
     fn notify_ready(&self, host: &str) {
@@ -115,8 +125,27 @@ pub async fn run_tunnel_ios(
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
 
+    let attempt = crate::take_attempt();
+    let mut stop = crate::stop_token().subscribe();
+    let transport = if let Some(plan) = attempt.as_ref().filter(|v| v.alternate) {
+        EVER_CONNECTED.store(false, Ordering::Relaxed);
+        if STOP_PENDING.load(Ordering::SeqCst) {
+            return Err(Error::Session("Stop requested".into()));
+        }
+        tokio::select! {
+            biased;
+            _ = stop.changed() => return Err(Error::Session("Stop requested".into())),
+            result = plan.factory.open(&plan.config,aivpn_common::transport::no_socket_guard())=> Some(result?),
+        }
+    } else {
+        None
+    };
     let result = run_tunnel_generic(
-        IosPlatform { on_ready, ctx },
+        IosPlatform {
+            on_ready,
+            ctx,
+            attempt,
+        },
         tun_fd,
         server_host,
         server_port,
@@ -136,8 +165,7 @@ pub async fn run_tunnel_ios(
         country_code,
         prior_outcomes_json,
         cached_descriptors_json,
-        // iOS does not wire an alternative transport yet — the seam is ready.
-        None,
+        transport,
     )
     .await;
 

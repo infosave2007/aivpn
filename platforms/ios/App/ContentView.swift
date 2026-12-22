@@ -675,6 +675,10 @@ struct ContentView: View {
 
             Divider().padding(.leading, 16)
 
+            #if PROFILE_EDITOR
+            BundleImport { key in vpn.addKey(name: "VPN", keyValue: key) }
+                .disabled(vpn.isConnected || vpn.isConnecting)
+            #endif
             if vpn.keys.isEmpty {
                 VStack(spacing: 8) {
                     Text(loc.t("no_keys_yet")).foregroundColor(.secondary)
@@ -794,6 +798,11 @@ struct ContentView: View {
             Divider().padding(.leading, 16)
 
             VStack(spacing: 0) {
+                #if PROFILE_EDITOR
+                if let profile = vpn.selectedKey {
+                    ProfileEditor(key: profile.keyValue).id(profile.id).padding(16)
+                }
+                #endif
                 Toggle(loc.t("full_tunnel"), isOn: $fullTunnel)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)

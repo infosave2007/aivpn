@@ -572,7 +572,7 @@ impl super::App {
             ].spacing(14).into(),
             UiPage::Settings => column![
                 self.section_title(self.tr("Настройки", "Settings")),
-                self.view_appearance_settings(), rule::horizontal(1), autostart_row,
+                self.view_profile_editor(), self.view_appearance_settings(), rule::horizontal(1), autostart_row,
                 text(self.tr("Запускает приложение при входе. VPN подключается вручную.", "Starts the app at login. Connect VPN manually.")).size(12).color(muted),
                 rule::horizontal(1), locked_notice, kill_switch_row, socks5_row,
             ].spacing(16).into(),
@@ -1773,6 +1773,56 @@ impl super::App {
         .align_y(iced::alignment::Vertical::Center)
         .padding(20)
         .into()
+    }
+
+    fn view_profile_editor(&self) -> Element<'_, Message> {
+        use iced::widget::{checkbox, pick_list, text, Space};
+        let Some(editor) = aivpn_client::profile_editor::installed() else {
+            return Space::new().height(0).into();
+        };
+        let mut col = column![button("Добавить профиль из комплекта").on_press(Message::EditorAdd)]
+            .spacing(8);
+        let Some(profile) = self.storage.selected_key() else {
+            return col.into();
+        };
+        col = col.push(
+            button(text(format!("{} / {}", editor.title(), profile.name)))
+                .on_press(Message::EditorOpen),
+        );
+        if let Some(draft) = self.editor.as_ref().filter(|d| d.matches(&profile.key)) {
+            let modes = editor.modes();
+            let s = &draft.settings;
+            col = col.push(text(&draft.notice).size(14)).push(pick_list(
+                modes,
+                modes.get(s.mode).copied(),
+                move |mode| Message::EditorMode(modes.iter().position(|v| *v == mode).unwrap_or(0)),
+            ));
+            if s.mode == 1 {
+                col = col.push(
+                    row![
+                        text(editor.attempts_label()),
+                        pick_list(vec![1u8, 2, 3], Some(s.attempts), Message::EditorAttempts)
+                    ]
+                    .spacing(8),
+                );
+            }
+            if s.external {
+                col = col.push(
+                    checkbox(s.updates)
+                        .label(editor.updates_label())
+                        .on_toggle(Message::EditorUpdates),
+                );
+            }
+            col = col.push(
+                row![
+                    button("Импорт комплекта").on_press(Message::EditorImport(false)),
+                    button("Обновить из файла").on_press(Message::EditorImport(true)),
+                    button("Сохранить").on_press(Message::EditorSave)
+                ]
+                .spacing(6),
+            );
+        }
+        col.into()
     }
 
     /// Render the extra settings section declared by the descriptor.

@@ -1,6 +1,6 @@
 #!/usr/bin/env swift
 // ═══════════════════════════════════════════════════════════════
-// AIVPN Privileged Helper Daemon v1.3.3
+// AIVPN Privileged Helper Daemon v1.3.4
 //
 // Manages aivpn-client process on behalf of the AIVPN GUI app.
 // Communicates via JSON over Unix domain socket.
@@ -21,7 +21,7 @@ let LOG_PATH = "/var/run/aivpn/client.log"
 let PID_PATH = "/var/run/aivpn/client.pid"
 let RECORDING_STATUS_PATH = "/var/run/aivpn/recording.status"
 let RECORDING_STATUS_FALLBACK_PATH = "/tmp/aivpn-recording.status"
-let HELPER_VERSION = "1.3.3"
+let HELPER_VERSION = "1.3.4"
 
 // Открываем каждый компонент относительно дескриптора родителя. Подмена
 // каталога или файла ссылкой не меняет уже открытый путь.
@@ -52,6 +52,7 @@ func openCertificate(_ path: String) -> Int32 {
 // MARK: - Protocol Types
 
 struct HelperRequest: Codable {
+    var profileData: Data?
     let action: String       // connect, disconnect, status, ping, log
     let key: String?         // connection key (for connect)
     let splitEnabled: Bool?
@@ -254,7 +255,7 @@ func consoleUserHomeDirectory() -> String? {
 }
 
 /// Start aivpn-client with the given configuration using posix_spawn
-func startClient(key: String, fullTunnel: Bool, binaryPath: String?, mtlsCertPath: String? = nil, excludeRoutes: String? = nil, adaptiveLevel: Int = 0, dnsProxy: String? = nil, killSwitch: Bool = false, preferredMask: String? = nil, polymorphicBase: String? = nil, shareMaskFeedback: Bool = false, receiveMaskHints: Bool = false, countryCode: String? = nil, bootstrapCdnUrl: String? = nil, bootstrapTelegramToken: String? = nil, bootstrapTelegramChat: String? = nil, bootstrapGithub: String? = nil, serverSigningKey: String? = nil, splitEnabled: Bool = true) -> HelperResponse {
+func startClient(key: String, fullTunnel: Bool, binaryPath: String?, mtlsCertPath: String? = nil, excludeRoutes: String? = nil, adaptiveLevel: Int = 0, dnsProxy: String? = nil, killSwitch: Bool = false, preferredMask: String? = nil, polymorphicBase: String? = nil, shareMaskFeedback: Bool = false, receiveMaskHints: Bool = false, countryCode: String? = nil, bootstrapCdnUrl: String? = nil, bootstrapTelegramToken: String? = nil, bootstrapTelegramChat: String? = nil, bootstrapGithub: String? = nil, serverSigningKey: String? = nil, splitEnabled: Bool = true, profileData: Data? = nil) -> HelperResponse {
     killExistingClient()
 
     // Resolve the requested path; fall back to default
@@ -477,6 +478,25 @@ func startClient(key: String, fullTunnel: Bool, binaryPath: String?, mtlsCertPat
         return HelperResponse(status: "error", message: "Internal spawn setup failure")
     }
 
+    #if PROFILE_EDITOR
+    // Временный файл без имени. Служба не открывает пути из запроса.
+    var input: UnsafeMutablePointer<FILE>?
+    defer { if let file = input { fclose(file) } }
+    if let payload = profileData {
+        input = tmpfile()
+        guard let file = input, !payload.isEmpty, payload.count <= 512 * 1024,
+              payload.withUnsafeBytes({ (bytes: UnsafeRawBufferPointer) in
+                  fwrite(bytes.baseAddress!, 1, bytes.count, file) == bytes.count
+              }), fflush(file) == 0, fseek(file, 0, SEEK_SET) == 0,
+              posix_spawn_file_actions_adddup2(&fileActions, fileno(file), STDIN_FILENO) == 0,
+              posix_spawn_file_actions_addclose(&fileActions, fileno(file)) == 0 else {
+            posix_spawn_file_actions_destroy(&fileActions)
+            return HelperResponse(status: "error", message: "Не удалось передать профиль")
+        }
+        args.insert("--profile-stdin", at: 1)
+    }
+    #endif
+
     // Клиент читает уже открытый файл, не разрешая пользовательский путь повторно.
     if certificateFd >= 0 {
         guard posix_spawn_file_actions_adddup2(&fileActions, certificateFd, 198) == 0 else {
@@ -508,7 +528,7 @@ func startClient(key: String, fullTunnel: Bool, binaryPath: String?, mtlsCertPat
     
     // Copy current environment, stripping variables we set explicitly below.
     let reservedEnvKeys = ["RUST_LOG", "AIVPN_CONNECTION_KEY", "AIVPN_BOOTSTRAP_TELEGRAM_TOKEN",
-                           "HOME"]
+                           "AIVPN_TRANSPORT", "AIVPN_TRANSPORT_PARAMS", "HOME"]
     let currentEnv = ProcessInfo.processInfo.environment
     for (envKey, value) in currentEnv where !reservedEnvKeys.contains(envKey) {
         envp.append(strdup("\(envKey)=\(value)"))
@@ -1210,7 +1230,18 @@ func handleConnection(_ clientFD: Int32) {
 
     let response: HelperResponse
     switch request.action {
-    case "connect":
+    case "connect", "connectProfile":
+        #if PROFILE_EDITOR
+        guard (request.action == "connectProfile") == (request.profileData != nil) else {
+            response = HelperResponse(status: "error", message: "Invalid profile")
+            break
+        }
+        #else
+        guard request.action == "connect", request.profileData == nil else {
+            response = HelperResponse(status: "error", message: "Unsupported profile")
+            break
+        }
+        #endif
         guard let key = request.key, !key.isEmpty else {
             response = HelperResponse(status: "error", message: "Missing connection key")
             break
@@ -1233,7 +1264,7 @@ func handleConnection(_ clientFD: Int32) {
                                bootstrapTelegramChat: request.bootstrapTelegramChat,
                                bootstrapGithub: request.bootstrapGithub,
                                serverSigningKey: request.serverSigningKey,
-                               splitEnabled: request.splitEnabled ?? true)
+                               splitEnabled: request.splitEnabled ?? true, profileData: request.profileData)
 
     case "admin":
         guard request.key == managedAdminSession, clientProcessAlive(),
