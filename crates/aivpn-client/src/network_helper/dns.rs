@@ -48,6 +48,7 @@ impl Rules<'_> {
 pub(super) struct Redirect {
     lease: Option<std::fs::File>,
     legacy: bool,
+    routes: Vec<[String; 3]>,
 }
 
 impl Redirect {
@@ -72,11 +73,20 @@ impl Redirect {
         let mut redirect = Self {
             lease,
             legacy: false,
+            routes: Vec::new(),
         };
         if let Err(first) = nft(&nft_rules(&rules)) {
             redirect.legacy = true;
             iptables_rules(&rules, &mut iptables)
                 .map_err(|second| io::Error::other(format!("{first}; {second}")))?;
+        }
+        // Без IPv6 в VPN полный туннель отбрасывает его до правил NAT. Маршрут к
+        // серверу DNS доводит запрос до них и исчезает вместе с TUN.
+        for server in rules.system.iter().filter(|ip| ip.is_ipv6()) {
+            let route = [format!("{server}/128"), "dev".into(), rules.tun.into()];
+            if ipv6_route("add", &route) {
+                redirect.routes.push(route);
+            }
         }
         flush_resolved_cache();
         Ok(redirect)
@@ -85,6 +95,9 @@ impl Redirect {
 
 impl Drop for Redirect {
     fn drop(&mut self) {
+        for route in &self.routes {
+            ipv6_route("del", route);
+        }
         if self.legacy {
             iptables_clear(&mut iptables);
         } else if let Err(error) = nft(&nft_clear()) {
@@ -178,6 +191,17 @@ fn nft(rules: &str) -> io::Result<()> {
         return Err(io::Error::other(format!("nft: {line}")));
     }
     written
+}
+
+fn ipv6_route(action: &str, route: &[String; 3]) -> bool {
+    Tunnel::net_admin_command("ip")
+        .args(["-6", "route", action])
+        .args(route)
+        .args(["proto", "242", "metric", "1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 fn iptables(program: &str, args: &[&str]) -> bool {
