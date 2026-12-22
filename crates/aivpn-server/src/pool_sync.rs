@@ -52,7 +52,25 @@ pub struct PoolSyncConfig {
     pub node_ip_partition: Option<u32>,
 }
 
+/// Поле не заполнено: отсутствует или содержит только пробелы.
+pub(crate) fn blank(value: Option<&str>) -> bool {
+    value.is_none_or(|text| text.trim().is_empty())
+}
+
 impl PoolSyncConfig {
+    /// Незаполненная заготовка. Пример server.json выпусков до 1.3.0 содержал
+    /// этот блок с пустыми полями, и одиночный сервер с ним должен запускаться.
+    /// Любое заполненное поле оставляет строгую проверку пула.
+    pub fn is_unset(&self) -> bool {
+        self.peers.iter().all(|peer| blank(Some(peer)))
+            && blank(self.node_id.as_deref())
+            && blank(self.sync_key.as_deref())
+            && blank(self.exit_node.as_deref())
+            && blank(self.node_identity_key.as_deref())
+            && self.exit_node_enabled != Some(true)
+            && self.node_ip_partition.is_none()
+    }
+
     /// Пустой transport и `"masked"` это рабочий режим. Все остальное, включая
     /// явный `"legacy"`, рабочим не является.
     pub fn transport_is_masked(&self) -> bool {
@@ -92,6 +110,28 @@ mod tests {
         assert!(cfg.validate_transport().is_ok());
         assert!(cfg.allow_auto_add());
         assert!(!cfg.require_node_enrollment());
+    }
+
+    #[test]
+    fn placeholder_from_older_example_is_unset() {
+        // Блок из deploy/config/server.json.example выпуска 1.2.0.
+        let example =
+            r#"{"node_id":"","peers":[],"sync_key":"","exit_node":null,"exit_node_enabled":false}"#;
+        let cfg: PoolSyncConfig = serde_json::from_str(example).unwrap();
+        assert!(cfg.is_unset());
+        assert!(PoolSyncConfig::default().is_unset());
+        for filled in [
+            r#"{"node_id":"node-a"}"#,
+            r#"{"sync_key":"AAAA"}"#,
+            r#"{"peers":["peer.example:443"]}"#,
+            r#"{"exit_node":"exit.example:443"}"#,
+            r#"{"exit_node_enabled":true}"#,
+            r#"{"node_identity_key":"/etc/aivpn/node.key"}"#,
+            r#"{"node_ip_partition":0}"#,
+        ] {
+            let cfg: PoolSyncConfig = serde_json::from_str(filled).unwrap();
+            assert!(!cfg.is_unset(), "{filled}");
+        }
     }
 
     #[test]

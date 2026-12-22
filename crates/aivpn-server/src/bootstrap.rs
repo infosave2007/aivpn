@@ -312,8 +312,15 @@ pub async fn run_server(
     // Pool sync — start listener + outbound tasks if pool is configured.
     // An EXPLICITLY passed --pool-config must hard-fail on read/parse errors:
     // silently falling back used to disable pool sync on a simple typo.
-    let pool_sync_config: Option<PoolSyncConfig> =
-        file_config.as_ref().and_then(|c| c.pool.clone());
+    let pool_sync_config: Option<PoolSyncConfig> = file_config
+        .as_ref()
+        .and_then(|c| c.pool.clone())
+        .filter(|pool| {
+            if pool.is_unset() {
+                info!("The pool section is empty, pool sync is off");
+            }
+            !pool.is_unset()
+        });
 
     // Wave B-IP: confine this node to a hard, disjoint VPN-IP partition so
     // independent adds on different pool nodes can never collide (see
@@ -373,8 +380,10 @@ pub async fn run_server(
     }
 
     // Extract values needed after GatewayConfig consumes its inputs
-    let s2s_config: Option<SiteToSiteConfig> =
-        file_config.as_ref().and_then(|c| c.site_to_site.clone());
+    let s2s_config: Option<SiteToSiteConfig> = file_config
+        .as_ref()
+        .and_then(|c| c.site_to_site.clone())
+        .filter(|site| !site.is_unset());
     #[cfg(not(feature = "dns"))]
     if file_config
         .as_ref()
