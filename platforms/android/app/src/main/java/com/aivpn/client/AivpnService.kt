@@ -23,6 +23,29 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.net.InetAddress
 
+/**
+ * A new TUN re-assigns the VPN address, but Android moves the routes with a short gap in
+ * which apps reach the internet directly. Rebuild it only when an established session
+ * stopped working: a failed handshake, a network change and suspended access say nothing
+ * about the interface.
+ */
+internal fun shouldRebuildTun(sessionEstablished: Boolean, networkChanged: Boolean, accessPaused: Boolean): Boolean =
+    sessionEstablished && !networkChanged && !accessPaused
+
+/** Whether every address in [expected] (numeric) is present in [assigned]. */
+internal fun hasAddresses(assigned: Collection<InetAddress>, expected: Collection<String>): Boolean {
+    // Compare raw bytes: link addresses carry a scope that numeric strings do not.
+    val present = assigned.map { it.address.toList() }.toSet()
+    return expected.all { InetAddress.getByName(it).address.toList() in present }
+}
+
+/** Polls [condition] until it holds. Returns false when [timeoutMs] runs out first. */
+internal suspend fun awaitCondition(timeoutMs: Long, condition: () -> Boolean): Boolean =
+    withTimeoutOrNull(timeoutMs) {
+        while (!condition()) delay(10)
+        true
+    } ?: false
+
 internal fun shouldSwitchUnderlyingNetwork(currentUsable: Boolean, wifiUpgrade: Boolean, captivePortal: Boolean): Boolean =
     !currentUsable || (wifiUpgrade && !captivePortal)
 
@@ -73,6 +96,7 @@ class AivpnService : VpnService() {
         private const val ADAPTIVE_TUN_MTU = 1200
         private const val LEGACY_PREFIX_LEN = 24
         private const val INITIAL_RETRY_DELAY_MS = 500L
+        private const val ROUTE_HANDOVER_TIMEOUT_MS = 1_500L
         private const val MAX_RETRY_DELAY_MS     = 8_000L
         // A session must have stayed up at least this long to count as
         // "genuinely established" for backoff purposes (mirrors desktop
@@ -605,9 +629,9 @@ class AivpnService : VpnService() {
                             throw CancellationException("VPN уже заменен новым подключением")
                         }
                         // runTunnel() returns normally on Rust rekey/network trigger — reconnect fast.
-                        // При смене сети Android должен заново назначить VPN-адрес.
-                        // До открытия нового TUN старый продолжает удерживать маршруты.
-                        if (networkTrigger) replaceTun = true
+                        // The TUN stays open across a network change, so no app traffic can
+                        // take the physical network. ensureVpnInterface() rebuilds it when
+                        // Android dropped the VPN address or the settings changed.
 
                         // Guard: if the tunnel exited normally in under 2 s without ever establishing
                         // a session (e.g. Rust returns "" immediately on a transient error), apply
@@ -657,9 +681,8 @@ class AivpnService : VpnService() {
                         if (pauseMs == 0L && !networkTrigger && e is TransportPathException) {
                             transportSession?.pathFailed(sessionEstablished)
                         }
-                        // При повторном подключении перевыставляем VPN-адрес.
-                        // Пакеты во время ожидания остаются в старом TUN.
-                        replaceTun = true
+                        // Packets sent while waiting stay in the old TUN.
+                        if (shouldRebuildTun(sessionEstablished, networkTrigger, pauseMs > 0L)) replaceTun = true
 
                         // Network-triggered reconnects and reconnects after a genuinely
                         // healthy established session use zero delay so the switch feels
@@ -1726,6 +1749,9 @@ class AivpnService : VpnService() {
         currentCoroutineContext().ensureActive()
         val excludedNames = excludedIPs.map { it.hostAddress ?: "" }.toSet()
         val selectedApps = if (splitEnabled) SecureStorage.loadAllowedApps(this).toSet() else emptySet()
+        val connectivity = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val routedBefore = routedVpnInterfaces(connectivity)
+        var superseded: ParcelFileDescriptor? = null
         synchronized(tunLock) {
             if (!current() || manualDisconnect || !isServiceActive || instance !== this) {
                 throw CancellationException("Настройка завершенного VPN отменена")
@@ -1744,7 +1770,8 @@ class AivpnService : VpnService() {
             if (previous != null) {
                 if (!replaceTun && currentTunMtu == tunMtu && currentTunAddress == tunAddress4 &&
                     currentTunIpv6 == savedIpv6 && currentTunIpv6Prefix == savedIpv6Prefix &&
-                    currentTunPrefix == tunPrefixLen && currentExcludedIPs == excludedNames && currentAllowedApps == allowedApps) {
+                    currentTunPrefix == tunPrefixLen && currentExcludedIPs == excludedNames && currentAllowedApps == allowedApps &&
+                    hasAddresses(tunInterfaceAddresses(), listOfNotNull(tunAddress4, savedIpv6))) {
                     return
                 }
                 Log.i(TAG, "Обновление интерфейса VPN")
@@ -1816,8 +1843,7 @@ class AivpnService : VpnService() {
                         "IPv6=${savedIpv6 ?: "disabled"}: ${e.message}",
                 )
             }
-            // establish() передал маршруты новому TUN. Теперь можно закрыть старый.
-            try { previous?.close() } catch (_: java.io.IOException) {}
+            superseded = previous
             replaceTun = false
             currentTunIpv6 = savedIpv6
             currentTunIpv6Prefix = savedIpv6Prefix
@@ -1827,7 +1853,51 @@ class AivpnService : VpnService() {
             currentTunMtu = tunMtu
             currentTunAddress = tunAddress4
         }
+        superseded?.let { closeAfterRouteHandover(it, connectivity, routedBefore) }
     }
+
+    /**
+     * establish() returns before the system moves the VPN routes to the new interface.
+     * Closing the old one right away removes its routes first, and until the move is
+     * done apps reach the internet through the physical network. Keep it open until the
+     * VPN network reports the new interface.
+     */
+    private suspend fun closeAfterRouteHandover(
+        old: ParcelFileDescriptor,
+        connectivity: ConnectivityManager,
+        routedBefore: Set<String>,
+    ) {
+        val opened = vpnInterface
+        try {
+            val moved = awaitCondition(ROUTE_HANDOVER_TIMEOUT_MS) {
+                // A disconnect closed the new interface: nothing left to hand over to.
+                vpnInterface !== opened || (routedVpnInterfaces(connectivity) - routedBefore).isNotEmpty()
+            }
+            if (!moved) Log.w(TAG, "VPN routes did not move to the new interface in time")
+        } finally {
+            try { old.close() } catch (_: java.io.IOException) {}
+        }
+    }
+
+    /** Addresses on TUN interfaces; empty when the system does not let the app list them. */
+    private fun tunInterfaceAddresses(): List<InetAddress> = try {
+        java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            .filter { it.name.startsWith("tun") }
+            .flatMap { it.inetAddresses.toList() }
+    } catch (e: java.net.SocketException) {
+        Log.w(TAG, "Cannot list interface addresses: ${e.message}")
+        emptyList()
+    }
+
+    /** Interfaces that the system currently uses for VPN networks. */
+    @Suppress("DEPRECATION")
+    private fun routedVpnInterfaces(connectivity: ConnectivityManager): Set<String> =
+        connectivity.allNetworks
+            .filter {
+                connectivity.getNetworkCapabilities(it)
+                    ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            }
+            .mapNotNullTo(mutableSetOf()) { connectivity.getLinkProperties(it)?.interfaceName }
 
     /** Адреса исключений обновляются при подключении через DNS физической сети. */
     private fun resolveDomainExclusions(): List<InetAddress> {
