@@ -54,6 +54,8 @@ fn tunnel_dns_argument(value: Option<&str>) -> Result<Option<&str>, String> {
     else {
         return Ok(None);
     };
+    // Вне Windows эта библиотека собирается только для проверок, без клиента.
+    #[cfg(windows)]
     aivpn_client::tunnel::parse_tunnel_dns(value)
         .map_err(|error| format!("Invalid DNS servers for the VPN: {error}"))?;
     Ok(Some(value))
@@ -74,6 +76,7 @@ mod connection_status_tests {
         ] {
             assert_eq!(tunnel_dns_argument(value), Ok(expected), "{value:?}");
         }
+        #[cfg(windows)]
         assert!(tunnel_dns_argument(Some("dns.example")).is_err());
     }
 
