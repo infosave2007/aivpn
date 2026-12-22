@@ -665,7 +665,7 @@ aivpn-server --export-bootstrap-descriptor --key-file /etc/aivpn/server.key --bo
 
 - **Windows**：服务器分配给 VPN 网卡，经其他网卡发出的 DNS 查询（端口 53）会被阻止。
 - **macOS**：服务器仅在连接期间注册，不会出现在系统设置中。隧道外的 DNS 查询会被阻止。
-- **Linux 和 OpenWrt**：原本会绕过隧道的 DNS 查询会被重定向到隧道。systemd-resolved、NetworkManager、dnsmasq 和 `/etc/resolv.conf` 的设置保持不变。需要 `nft` 或 `iptables`。
+- **Linux 和 OpenWrt**：发往系统设置中 DNS 服务器的查询，以及原本会绕过隧道的 DNS 查询，都会被重定向到 VPN 内的 DNS 服务器。systemd-resolved、NetworkManager、dnsmasq 和 `/etc/resolv.conf` 的设置保持不变。需要 `nft` 或 `iptables`。
 
 可通过应用中的 **DNS inside the VPN** 字段、`--tunnel-dns` 选项或 OpenWrt 的 `option tunnel_dns` 指定其他服务器。值 `system` 表示保持系统的 DNS 不变，适用于需要本地或公司 DNS 服务器解析名称的情况。分流模式不会更改 DNS。
 

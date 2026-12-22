@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.3.5] - 2026-12-22
+
+### Fixed
+
+- **DNS in the Linux and OpenWrt full tunnel** - names did not resolve if the DNS server of the network was behind the router, for example a server of the internet provider or the office. The route to such a server leads into the VPN, where it often does not answer. The client now sends queries to all DNS servers from the system settings to the DNS servers inside the VPN. This also covers networks whose only DNS server has an IPv6 address. Queries that a program sends to another server through the VPN stay unchanged.
+
 ## [1.3.4] - 2026-12-22
 
 ### Added
