@@ -193,6 +193,7 @@ impl KillSwitch {
         {
             crate::tunnel::Tunnel::clear_crashed_ipv6_guards()?;
             crate::network_helper::clear_owned_routes()?;
+            crate::network_helper::clear_dns();
             _lease.set_len(0)?;
             _lease.sync_all()?;
         }
@@ -302,6 +303,18 @@ impl KillSwitch {
                 .map(String::from)
                 .collect(),
             ];
+            // Перенаправленный на локальный релей запрос DNS в этой цепочке еще
+            // числится за прежним интерфейсом. Наружу такой адрес не уходит.
+            for (family, loopback) in [("ip", "127.0.0.0/8"), ("ip6", "::1")] {
+                rules.push(
+                    [
+                        "add", "rule", "inet", "aivpn_ks", "output", family, "daddr", loopback,
+                        "accept",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                );
+            }
             // Marked traffic — the transport's own sockets (see `mark`).
             if let Some(m) = self.mark {
                 rules.push(
@@ -401,8 +414,15 @@ impl KillSwitch {
             // -D may legitimately fail (no pre-existing jump rule); ignore its result.
             run(ipt, &["-D", "OUTPUT", "-j", "AIVPN_KS"]);
             let mark_arg = self.mark.map(|m| format!("0x{m:x}"));
+            // Адрес релея DNS, см. правила nft выше.
+            let loopback = if ipt == "ip6tables" {
+                "::1"
+            } else {
+                "127.0.0.0/8"
+            };
             let mut cmds: Vec<Vec<&str>> = vec![
                 vec![ipt, "-A", "AIVPN_KS", "-o", "lo", "-j", "ACCEPT"],
+                vec![ipt, "-A", "AIVPN_KS", "-d", loopback, "-j", "ACCEPT"],
                 vec![ipt, "-A", "AIVPN_KS", "-o", tun, "-j", "ACCEPT"],
             ];
             if ipt == server_family {

@@ -488,6 +488,14 @@ impl PathInfo {
     }
 }
 
+/// Строка протокола: список маршрутов или настройка DNS туннеля.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Request {
+    Routes(Vec<Route>),
+    Dns(crate::macos_dns::Settings),
+}
+
 pub(crate) struct RouteGuard {
     child: Child,
     input: Option<ChildStdin>,
@@ -538,7 +546,24 @@ impl RouteGuard {
         if routes.is_empty() {
             return Ok(());
         }
-        let mut message = serde_json::to_vec(&routes).map_err(io::Error::other)?;
+        self.send(&Request::Routes(routes))
+    }
+
+    /// Настройкой DNS тоже владеет отдельный процесс: он вернет систему в
+    /// прежнее состояние и после аварийного завершения клиента.
+    pub(crate) fn set_dns(
+        &mut self,
+        interface: String,
+        servers: Vec<std::net::Ipv4Addr>,
+    ) -> io::Result<()> {
+        self.send(&Request::Dns(crate::macos_dns::Settings {
+            interface,
+            servers,
+        }))
+    }
+
+    fn send(&mut self, request: &Request) -> io::Result<()> {
+        let mut message = serde_json::to_vec(request).map_err(io::Error::other)?;
         message.push(b'\n');
         self.input.as_mut().unwrap().write_all(&message)?;
         self.ack()
@@ -721,14 +746,23 @@ pub(crate) fn run_guard() -> io::Result<()> {
             Err(error) => return Err(error),
         };
     cleanup(&mut socket, &mut routes)?;
+    // Правила прошлого запуска остаются только после SIGKILL этого процесса.
+    crate::macos_dns::clear_stale();
+    let mut dns = None;
 
     let mut output = io::stdout().lock();
     let serve = (|| {
         writeln!(output, "ok")?;
         output.flush()?;
         for line in io::stdin().lock().lines() {
-            let requested = serde_json::from_str(&line?).map_err(io::Error::other)?;
-            match update(&mut socket, &mut routes, requested) {
+            let result = match serde_json::from_str(&line?).map_err(io::Error::other)? {
+                Request::Routes(requested) => update(&mut socket, &mut routes, requested),
+                Request::Dns(settings) => {
+                    drop(dns.take());
+                    crate::macos_dns::TunnelDns::apply(&settings).map(|active| dns = active)
+                }
+            };
+            match result {
                 Ok(()) => writeln!(output, "ok")?,
                 Err(error) => {
                     // После ошибки установки клиент завершает попытку, а
@@ -740,6 +774,7 @@ pub(crate) fn run_guard() -> io::Result<()> {
         }
         Ok::<(), io::Error>(())
     })();
+    drop(dns);
     cleanup(&mut socket, &mut routes).and(serve)
 }
 

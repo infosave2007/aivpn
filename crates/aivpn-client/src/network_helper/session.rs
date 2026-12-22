@@ -54,6 +54,8 @@ struct Resources {
     owner_uid: u32,
     privileged_owner: bool,
     firewall_lease: Option<std::fs::File>,
+    // Правила DNS ведут на релей клиента и живут не дольше его TUN.
+    dns: Option<super::dns::Redirect>,
 }
 
 fn run_request(
@@ -69,6 +71,7 @@ fn run_request(
         owner_uid,
         privileged_owner,
         firewall_lease,
+        dns,
     } = state;
     let assigned_mark = crate::network_session::assigned_transport_mark(*owner_uid)?;
     let expected = usize::from(matches!(request, Request::MarkSocket { .. }));
@@ -133,6 +136,7 @@ fn run_request(
                 ));
             }
             ip.clear()?;
+            super::dns::clear_stale();
             let c_name = std::ffi::CString::new(name.as_str()).map_err(io::Error::other)?;
             if unsafe { libc::if_nametoindex(c_name.as_ptr()) } != 0 {
                 return Err(io::Error::new(
@@ -179,6 +183,7 @@ fn run_request(
             Ok((Vec::new(), None))
         }
         Request::Release {} => {
+            *dns = None;
             let removed = ip.clear();
             *routes = None;
             *device = None;
@@ -226,12 +231,31 @@ fn run_request(
             *firewall_lease = None;
             Ok((Vec::new(), None))
         }
+        Request::Dns {
+            name,
+            ipv4,
+            ipv6,
+            mark,
+        } => {
+            if !device.as_ref().is_some_and(|value| value.name == name)
+                || (!*privileged_owner && mark.is_some_and(|m| m != assigned_mark))
+            {
+                return Err(invalid("DNS не принадлежит открытому TUN"));
+            }
+            *dns = None;
+            *dns = Some(super::dns::Redirect::install(&name, ipv4, ipv6, mark)?);
+            Ok((Vec::new(), None))
+        }
+        Request::ClearDns {} => {
+            *dns = None;
+            Ok((Vec::new(), None))
+        }
         Request::Stop {} => Ok((Vec::new(), None)),
     }
 }
 
-pub(crate) fn acquire_firewall(uid: Option<u32>) -> io::Result<std::fs::File> {
-    use std::io::{Read, Seek, Write};
+/// Файл в защищенном каталоге root с исключительной блокировкой владельца.
+pub(super) fn open_lease(name: &str, busy: &'static str) -> io::Result<std::fs::File> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let directory = Path::new("/run/aivpn-network");
     match std::fs::DirBuilder::new().mode(0o711).create(directory) {
@@ -241,23 +265,29 @@ pub(crate) fn acquire_firewall(uid: Option<u32>) -> io::Result<std::fs::File> {
     }
     let meta = std::fs::symlink_metadata(directory)?;
     if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
-        return Err(invalid("Небезопасный журнал firewall"));
+        return Err(invalid("Небезопасный журнал сетевого помощника"));
     }
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(directory.join("firewall.lock"))?;
+        .open(directory.join(name))?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.uid() != 0 || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
-        return Err(invalid("Небезопасный владелец firewall"));
+        return Err(invalid("Небезопасный владелец сетевых правил"));
     }
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
-        return Err(io::Error::other("Firewall принадлежит работающему сеансу"));
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, busy));
     }
+    Ok(file)
+}
+
+pub(crate) fn acquire_firewall(uid: Option<u32>) -> io::Result<std::fs::File> {
+    use std::io::{Read, Seek, Write};
+    let mut file = open_lease("firewall.lock", "Firewall принадлежит работающему сеансу")?;
     let mut previous = String::new();
     Read::by_ref(&mut file)
         .take(32)
@@ -395,6 +425,7 @@ fn serve_stream(
         owner_uid,
         privileged_owner,
         firewall_lease: None,
+        dns: None,
     };
     loop {
         if unsafe { libc::getppid() } != parent {

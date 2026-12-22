@@ -1,7 +1,13 @@
 //! Локальные слушатели общего DNS. Путь задает текущая capability, а не имя интерфейса.
 
 use super::exchange::{self, udp_answer, DnsSocketRoute};
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tokio::{
     io::AsyncReadExt,
     net::{TcpListener, TcpStream, UdpSocket},
@@ -14,6 +20,11 @@ const MAX_IN_FLIGHT: usize = 256;
 const MAX_CONNECTIONS: usize = 64;
 const BYTE_BUDGET: usize = 32 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
+/// Срок ответа сервера, после которого запрос получает следующий.
+const UPSTREAM_PATIENCE: Duration = Duration::from_millis(1500);
+/// Через это время снова пробуется первый сервер списка.
+const PREFERENCE_LIFETIME: Duration = Duration::from_secs(300);
+const MAX_UPSTREAMS: usize = 8;
 
 pub struct DnsRelayGate<R>(watch::Sender<Option<Arc<R>>>);
 impl<R> Clone for DnsRelayGate<R> {
@@ -104,19 +115,70 @@ pub async fn bind<R: DnsSocketRoute + 'static>(
     upstream: SocketAddr,
     gate: &DnsRelayGate<R>,
 ) -> io::Result<DnsRelayHandle> {
-    bind_configured(addresses, upstream, gate, true).await
+    bind_configured(addresses, &[upstream], gate, true).await
 }
 
-pub(super) async fn bind_configured<R: DnsSocketRoute + 'static>(
+/// Серверы DNS по порядку предпочтения. Ответивший запасной сервер остается
+/// первым на ограниченное время, чтобы не ждать недоступный в каждом запросе.
+struct Upstreams {
+    servers: Vec<SocketAddr>,
+    fallback: Mutex<Option<(usize, Instant)>>,
+}
+impl Upstreams {
+    fn first(&self) -> usize {
+        self.fallback
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .filter(|(_, since)| since.elapsed() < PREFERENCE_LIFETIME)
+            .map_or(0, |(index, _)| index)
+    }
+    async fn ask<F>(&self, mut request: impl FnMut(SocketAddr) -> F) -> io::Result<Vec<u8>>
+    where
+        F: Future<Output = io::Result<Vec<u8>>>,
+    {
+        let count = self.servers.len();
+        let first = self.first();
+        let mut failure = io::Error::from(io::ErrorKind::TimedOut);
+        for attempt in 0..count {
+            let index = (first + attempt) % count;
+            let answer = request(self.servers[index]);
+            let answer = if attempt + 1 == count {
+                answer.await
+            } else {
+                tokio::time::timeout(UPSTREAM_PATIENCE, answer)
+                    .await
+                    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+            };
+            match answer {
+                Ok(answer) => {
+                    if attempt > 0 {
+                        *self
+                            .fallback
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner()) =
+                            (index > 0).then(|| (index, Instant::now()));
+                    }
+                    return Ok(answer);
+                }
+                Err(error) => failure = error,
+            }
+        }
+        Err(failure)
+    }
+}
+
+pub(crate) async fn bind_configured<R: DnsSocketRoute + 'static>(
     addresses: &[SocketAddr],
-    upstream: SocketAddr,
+    upstreams: &[SocketAddr],
     gate: &DnsRelayGate<R>,
     local_only: bool,
 ) -> io::Result<DnsRelayHandle> {
     if addresses.is_empty()
         || addresses.len() > 2
         || (local_only && addresses.iter().any(|address| !address.ip().is_loopback()))
-        || upstream.port() == 0
+        || upstreams.is_empty()
+        || upstreams.len() > MAX_UPSTREAMS
+        || upstreams.iter().any(|upstream| upstream.port() == 0)
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -131,7 +193,11 @@ pub(super) async fn bind_configured<R: DnsSocketRoute + 'static>(
     }
     let ready = gate.0.subscribe();
     let (stop, stopped) = watch::channel(false);
-    let task = tokio::spawn(serve(listeners.clone(), upstream, ready, stopped));
+    let upstreams = Arc::new(Upstreams {
+        servers: upstreams.to_vec(),
+        fallback: Mutex::new(None),
+    });
+    let task = tokio::spawn(serve(listeners.clone(), upstreams, ready, stopped));
     Ok(DnsRelayHandle {
         task: Some(task),
         addresses: bound,
@@ -263,7 +329,7 @@ async fn drain(jobs: &mut JoinSet<Job>) {
 
 async fn serve<R: DnsSocketRoute + 'static>(
     listeners: Listeners,
-    upstream: SocketAddr,
+    upstreams: Arc<Upstreams>,
     mut ready: watch::Receiver<Option<Arc<R>>>,
     mut stop: watch::Receiver<bool>,
 ) -> io::Result<()> {
@@ -295,11 +361,12 @@ async fn serve<R: DnsSocketRoute + 'static>(
                     continue;
                 };
                 let epoch = ready.clone();
+                let upstreams = upstreams.clone();
                 jobs.spawn(async move {
                     let _permit = permit;
                     let _ = tokio::time::timeout(
                         DEADLINE,
-                        udp_query(listener, peer, wire, upstream, epoch, route),
+                        udp_query(listener, peer, wire, upstreams, epoch, route),
                     )
                     .await;
                     Job::Finished
@@ -315,9 +382,10 @@ async fn serve<R: DnsSocketRoute + 'static>(
                 };
                 let budget = budget.clone();
                 let epoch = ready.clone();
+                let upstreams = upstreams.clone();
                 jobs.spawn(async move {
                     let _permit = permit;
-                    tcp_queries(stream, upstream, epoch, route, budget).await;
+                    tcp_queries(stream, upstreams, epoch, route, budget).await;
                     Job::Finished
                 });
             }
@@ -362,11 +430,13 @@ async fn udp_query<R: DnsSocketRoute>(
     output: Arc<UdpSocket>,
     peer: SocketAddr,
     wire: Vec<u8>,
-    upstream: SocketAddr,
+    upstreams: Arc<Upstreams>,
     epoch: watch::Receiver<Option<Arc<R>>>,
     route: Arc<R>,
 ) -> io::Result<()> {
-    let answer = exchange::exchange(route.as_ref(), upstream, &wire).await?;
+    let answer = upstreams
+        .ask(|upstream| exchange::exchange(route.as_ref(), upstream, &wire))
+        .await?;
     let answer = udp_answer(&wire, answer)?;
     loop {
         output.writable().await?;
@@ -387,7 +457,7 @@ async fn udp_query<R: DnsSocketRoute>(
 
 async fn tcp_queries<R: DnsSocketRoute>(
     mut stream: TcpStream,
-    upstream: SocketAddr,
+    upstreams: Arc<Upstreams>,
     epoch: watch::Receiver<Option<Arc<R>>>,
     route: Arc<R>,
     budget: Arc<Budget>,
@@ -401,7 +471,9 @@ async fn tcp_queries<R: DnsSocketRoute>(
             let _query = budget.query(size).ok_or(io::ErrorKind::WouldBlock)?;
             let mut wire = vec![0; size];
             stream.read_exact(&mut wire).await?;
-            let answer = exchange::exchange_tcp(route.as_ref(), upstream, &wire).await?;
+            let answer = upstreams
+                .ask(|upstream| exchange::exchange_tcp(route.as_ref(), upstream, &wire))
+                .await?;
             write_tcp(&stream, &answer, &epoch, &route).await
         })
         .await;
@@ -534,6 +606,57 @@ mod tests {
             let mut expected = query(22);
             expected[2] |= 0x80;
             assert_eq!(&bytes[..size], expected);
+            relay.shutdown().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn silent_server_is_skipped_and_the_working_one_is_remembered() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            // Первый сервер принимает запросы и молчит, как при блокировке DNS.
+            let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let working = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let gate = DnsRelayGate::default();
+            let relay = bind_configured(
+                &["127.0.0.1:0".parse().unwrap()],
+                &[silent.local_addr().unwrap(), working.local_addr().unwrap()],
+                &gate,
+                true,
+            )
+            .await
+            .unwrap();
+            gate.publish(LocalRoute {
+                active: Arc::new(AtomicUsize::new(0)),
+                opened: AtomicUsize::new(0),
+            });
+            let server = tokio::spawn(async move {
+                let mut bytes = [0; 2048];
+                loop {
+                    let (size, peer) = working.recv_from(&mut bytes).await.unwrap();
+                    bytes[2] |= 0x80;
+                    working.send_to(&bytes[..size], peer).await.unwrap();
+                }
+            });
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut elapsed = Vec::new();
+            for id in [31, 32] {
+                let started = Instant::now();
+                client
+                    .send_to(&query(id), relay.addresses()[0])
+                    .await
+                    .unwrap();
+                let mut bytes = [0; 2048];
+                let size = client.recv(&mut bytes).await.unwrap();
+                let mut expected = query(id);
+                expected[2] |= 0x80;
+                assert_eq!(&bytes[..size], expected);
+                elapsed.push(started.elapsed());
+            }
+            assert!(elapsed[0] >= UPSTREAM_PATIENCE, "{elapsed:?}");
+            assert!(elapsed[1] < Duration::from_millis(500), "{elapsed:?}");
+            server.abort();
             relay.shutdown().await.unwrap();
         })
         .await

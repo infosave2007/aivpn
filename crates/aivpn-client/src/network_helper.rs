@@ -1,5 +1,6 @@
 //! Встроенные сетевые операции с фиксированными режимами и ограниченным вводом.
 mod batch;
+mod dns;
 mod owned;
 mod session;
 
@@ -24,6 +25,10 @@ pub fn run(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> std::proc
 
 pub(crate) fn clear_owned_routes() -> std::io::Result<()> {
     owned::clear_stale()
+}
+
+pub(crate) fn clear_dns() {
+    dns::clear();
 }
 
 pub(crate) fn acquire_firewall(uid: Option<u32>) -> std::io::Result<std::fs::File> {

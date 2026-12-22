@@ -113,7 +113,7 @@ async fn tunnel_socket_requires_a_real_interface() {
     );
 }
 
-/// DNS полного туннеля Windows. Запросы выходят в сеть через VPN сервер.
+/// DNS полного туннеля. Запросы выходят в сеть через VPN сервер.
 pub const DEFAULT_TUNNEL_DNS: [std::net::Ipv4Addr; 2] = [
     std::net::Ipv4Addr::new(1, 1, 1, 1),
     std::net::Ipv4Addr::new(8, 8, 8, 8),
@@ -144,7 +144,7 @@ pub fn parse_tunnel_dns(text: &str) -> std::result::Result<Vec<std::net::Ipv4Add
 /// Tunnel configuration
 #[derive(Debug, Clone)]
 pub struct TunnelConfig {
-    /// DNS серверы полного туннеля Windows. `None` выбирает серверы по
+    /// DNS серверы полного туннеля. `None` выбирает серверы по
     /// умолчанию, пустой список оставляет системный DNS без изменений.
     pub tunnel_dns: Option<Vec<std::net::Ipv4Addr>>,
     pub tun_name: String,
@@ -305,6 +305,11 @@ pub struct Tunnel {
     wintun_if_index: Option<String>,
     #[cfg(target_os = "windows")]
     windows_dns: Option<windows_dns::TunnelDns>,
+    #[cfg(target_os = "linux")]
+    redirected_dns: Option<crate::tunnel_dns::RedirectedDns>,
+    /// Серверы, для которых DNS уже настроен или настройка не удалась.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    dns_requested: Vec<std::net::Ipv4Addr>,
     #[cfg(target_os = "windows")]
     owned_windows_split_routes: windows_routes::OwnedSplitRoutes,
     #[cfg(target_os = "windows")]
@@ -397,6 +402,10 @@ impl Tunnel {
             wintun_if_index: None,
             #[cfg(target_os = "windows")]
             windows_dns: None,
+            #[cfg(target_os = "linux")]
+            redirected_dns: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            dns_requested: Vec::new(),
             #[cfg(target_os = "windows")]
             owned_windows_split_routes: windows_routes::OwnedSplitRoutes::default(),
             #[cfg(target_os = "windows")]
@@ -645,7 +654,7 @@ impl Tunnel {
                 network.prefix_len,
             )?;
             self.configure_windows()?;
-            if self.windows_dns_servers().is_empty() {
+            if self.dns_servers().is_empty() {
                 if let Err(error) = windows_dns::TunnelDns::reset(index) {
                     warn!("Не удалось сбросить DNS адаптера Wintun: {error}");
                 }
@@ -1315,8 +1324,8 @@ impl Tunnel {
     }
 
     /// Пустой список: полный туннель выключен или DNS оставлен системе.
-    #[cfg(target_os = "windows")]
-    fn windows_dns_servers(&self) -> Vec<std::net::Ipv4Addr> {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn dns_servers(&self) -> Vec<std::net::Ipv4Addr> {
         if !self.config.full_tunnel {
             return Vec::new();
         }
@@ -1328,11 +1337,54 @@ impl Tunnel {
         })
     }
 
+    /// Направляет системный DNS в подтвержденный полный туннель. Ошибка не
+    /// прерывает подключение: туннель работает, а DNS остается прежним.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) async fn start_dns(&mut self) {
+        let servers = self.dns_servers();
+        if servers == self.dns_requested {
+            return;
+        }
+        self.dns_requested.clone_from(&servers);
+        let list = servers
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        match self.apply_dns(servers).await {
+            Ok(()) => info!("DNS goes through the VPN: {list}"),
+            Err(error) => {
+                warn!("DNS stays with the system and may bypass the VPN: {error}")
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn apply_dns(&mut self, servers: Vec<std::net::Ipv4Addr>) -> io::Result<()> {
+        // Прежние правила снимаются до закрытия их релея.
+        self.redirected_dns = None;
+        self.redirected_dns = Some(
+            crate::tunnel_dns::RedirectedDns::start(
+                &self.config.tun_name,
+                &servers,
+                self.transport_mark,
+            )
+            .await?,
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn apply_dns(&mut self, servers: Vec<std::net::Ipv4Addr>) -> io::Result<()> {
+        let interface = self.config.tun_name.clone();
+        self.macos_routes()?.set_dns(interface, servers)
+    }
+
     /// Ошибка не прерывает подключение: туннель работает, а DNS остается
     /// прежним. Это видно в журнале.
     #[cfg(target_os = "windows")]
     fn configure_windows_dns(&mut self, index: u32) {
-        let servers = self.windows_dns_servers();
+        let servers = self.dns_servers();
         if servers.is_empty() {
             return;
         }
@@ -1393,7 +1445,7 @@ impl Tunnel {
             "store=active",
         ];
         // Windows сначала спрашивает DNS адаптера с наименьшей метрикой.
-        if !self.windows_dns_servers().is_empty() {
+        if !self.dns_servers().is_empty() {
             args.push("metric=1");
         }
         Self::run_windows_netsh(&args)
@@ -2501,6 +2553,8 @@ impl Drop for Tunnel {
         // and on unwinding panics, just not on SIGKILL of this process.
         #[cfg(target_os = "linux")]
         kill_orphaned_pkexec_child();
+        #[cfg(target_os = "linux")]
+        drop(self.redirected_dns.take());
 
         #[cfg(target_os = "macos")]
         drop(self.macos_routes.take());
